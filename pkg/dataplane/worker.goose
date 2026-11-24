@@ -23,9 +23,7 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.free_slots.clear();
     w.limiters.clear();
     w.telem_queue.clear();
-    let wid_salt = core::mul_sat_u64(worker_id as u64, 0xBF58476D1CE4E5B9);
     for pi in TARGET_INDEX_CAP {
-        w.target_rng_state[pi] = 0x9E3779B97F4A7C15 ^ wid_salt ^ (pi as u64);
         for ti in TARGET_INDEX_CAP {
             w.target_active_conns[pi][ti] = 0;
         }
@@ -53,16 +51,80 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     return true;
 }
 
-// Reconciles worker state when `snap.config_version` changes (releases stale route limiters
-// and resynchronizes per-worker live connection counts into the active snapshot clusters).
-fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
-    if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
+fn find_snapshot_listener_idx(snap: const state::RuntimeSnapshot&, name: const u8[:]) -> i32 {
+    for &l, i in snap.listeners {
+        if l.name[..] == name {
+            return i as i32;
+        }
+    }
+    return -1;
+}
+
+fn find_snapshot_pool_target_idx(pool: const state::SnapshotPool&, tid: const u8[:]) -> i32 {
+    for &id, i in pool.target_ids {
+        if id[..] == tid {
+            return i as i32;
+        }
+    }
+    return -1;
+}
+
+fn find_snapshot_route_idx(snap: const state::RuntimeSnapshot&, name: const u8[:]) -> i32 {
+    for &r, i in snap.routes {
+        if r.name[..] == name {
+            return i as i32;
+        }
+    }
+    return -1;
+}
+
+fn remap_slot_snapshot_indices(
+    w:    WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+    slot: ConnSlot&,
+) {
+    if slot.listener_name.len > 0 {
+        slot.listener_idx = find_snapshot_listener_idx(snap, slot.listener_name[..]);
+    }
+    guard slot.pool_name.len > 0 else { return; };
+
+    let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
+    let new_ti = if new_pi >= 0 {
+        find_snapshot_pool_target_idx(snap.pools[new_pi], slot.target_id[..])
+    } else {
+        -1
+    };
+    let new_ri = if slot.route_name.len > 0 {
+        find_snapshot_route_idx(snap, slot.route_name[..])
+    } else {
+        -1
+    };
+    if new_pi < 0 || new_ti < 0 {
+        slot.indices_orphaned = true;
+        slot.counted_target_active = false;
+        slot.upstream_keep_alive = false;
+        slot.allow_retry_connect = false;
+        slot.pool_idx = -1;
+        slot.target_idx = -1;
+        slot.route_idx = -1;
         return;
     }
-    for &lim in w.limiters {
-        security::release_edge_rate_limiter(lim);
+
+    slot.indices_orphaned = false;
+    slot.pool_idx = new_pi;
+    slot.target_idx = new_ti;
+    slot.route_idx = new_ri;
+    if new_ri < 0 {
+        slot.allow_retry_connect = false;
     }
-    w.limiters.clear();
+    slot.tried_target_mask = core::shl_sat_u64(1, new_ti as u32) as u16;
+    if slot.counted_target_active && new_pi < TARGET_INDEX_CAP && new_ti < TARGET_INDEX_CAP {
+        let cur = w.target_active_conns[new_pi][new_ti];
+        w.target_active_conns[new_pi][new_ti] = core::add_sat_i64(cur, 1) as i32;
+    }
+}
+
+fn sync_snapshot_pool_active_conns(w: const WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     for pi in snap.pools.len {
         guard pi < TARGET_INDEX_CAP else { break; };
         let cl .= snap.pools[pi].cluster;
@@ -71,6 +133,29 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
             cl.targets[ti].active_conns = w.target_active_conns[pi][ti];
         }
     }
+}
+
+// Reconciles worker state when `snap.config_version` changes (releases stale route limiters,
+// remaps live connections by pool/target/route/listener identity, and resynchronizes counts).
+fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
+    if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
+        return;
+    }
+    for &lim in w.limiters {
+        security::release_edge_rate_limiter(lim);
+    }
+    w.limiters.clear();
+    for pi in TARGET_INDEX_CAP {
+        for ti in TARGET_INDEX_CAP {
+            w.target_active_conns[pi][ti] = 0;
+        }
+    }
+    for &slot in w.conns {
+        if slot.in_use {
+            remap_slot_snapshot_indices(w, snap, slot);
+        }
+    }
+    sync_snapshot_pool_active_conns(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
 }
@@ -92,6 +177,8 @@ fn worker_close(w: WorkerRuntime&) {
     w.conns.clear();
     w.free_slots.clear();
     w.telem_queue.clear();
+    w.upstream_trust_store = tls::TrustAnchorStore { .. };
+    w.upstream_insecure_skip_verify = false;
     w.active_conn_count = 0;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
@@ -115,6 +202,7 @@ fn worker_accept_conn(
     guard ok_alloc else { return false; };
     let slot .= w.conns[conn_idx];
     slot.listener_idx = listener_idx;
+    let _ = slot.listener_name.try_set(snap.listeners[listener_idx].name[..]);
     slot.client_fd = fd;
     let _ = net::tcp_set_nonblocking(fd, true);
     let _ = net::tcp_set_nodelay(fd, true);
@@ -135,7 +223,11 @@ fn worker_accept_conn(
         slot.stage = ConnStage.ReadClientHead;
     }
     slot.deadline_ns = calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
-    sync_conn_poll_interests(w, conn_idx, slot);
+    let ok_c, _ = sync_conn_poll_interests(w, conn_idx, slot);
+    if !ok_c {
+        release_aborted_accept_slot(w, conn_idx);
+        return false;
+    }
     return true;
 }
 
@@ -144,10 +236,12 @@ inline fn apply_poller_side_flags(
     readable: bool&,
     writable: bool&,
     errored:  bool&,
+    hup:      bool&,
 ) {
     if (ev.events & core::POLL_READ) != 0 || ev.is_eof { readable = true; }
     if (ev.events & core::POLL_WRITE) != 0 { writable = true; }
-    if (ev.events & (core::POLL_ERROR | core::POLL_HANGUP)) != 0 { errored = true; }
+    if (ev.events & core::POLL_ERROR) != 0 { errored = true; }
+    if (ev.events & core::POLL_HANGUP) != 0 { hup = true; }
 }
 
 fn dispatch_poller_ready_events(
@@ -164,11 +258,13 @@ fn dispatch_poller_ready_events(
         if !slot.in_use { continue; }
         if (ev.tag & 1) != 0 {
             apply_poller_side_flags(
-                ev, slot.upstream_readable, slot.upstream_writable, slot.upstream_err,
+                ev, slot.upstream_readable, slot.upstream_writable,
+                slot.upstream_err, slot.upstream_hup,
             );
         } else {
             apply_poller_side_flags(
-                ev, slot.client_readable, slot.client_writable, slot.client_err,
+                ev, slot.client_readable, slot.client_writable,
+                slot.client_err, slot.client_hup,
             );
         }
     }
@@ -178,16 +274,41 @@ fn slot_needs_step(slot: const ConnSlot&, now_ns: u64) -> bool {
     if !slot.in_use {
         return false;
     }
-    if slot.client_readable || slot.client_writable || slot.client_err {
+    if slot.client_readable || slot.client_writable || slot.client_err || slot.client_hup {
         return true;
     }
-    if slot.upstream_readable || slot.upstream_writable || slot.upstream_err {
+    if slot.upstream_readable || slot.upstream_writable || slot.upstream_err || slot.upstream_hup {
         return true;
     }
     if slot.deadline_ns > 0 && now_ns >= slot.deadline_ns {
         return true;
     }
     return conn_slot_has_pending_local_work(slot);
+}
+
+fn calc_effective_poll_timeout_ms(
+    w:          const WorkerRuntime&,
+    timeout_ms: u32,
+    now_ns:     u64,
+) -> i64 {
+    var min_ms: i64 = timeout_ms;
+    for i in w.conns.len {
+        let s .= w.conns[i];
+        if !s.in_use { continue; }
+        if conn_slot_has_pending_local_work(s) {
+            return 0;
+        }
+        if s.deadline_ns > 0 {
+            if now_ns >= s.deadline_ns {
+                return 0;
+            }
+            let rem_ns = core::sub_sat_u64(s.deadline_ns, now_ns);
+            let ceil_ns = core::add_sat_u64(rem_ns, 999999);
+            let rem_ms = core::mulhi_u64(ceil_ns, NS_TO_MS_MULHI_RECIP);
+            min_ms = min(min_ms, rem_ms as i64);
+        }
+    }
+    return max(min_ms, 0);
 }
 
 // Advances all ready or timed-out connections once and updates poller registrations.
@@ -201,15 +322,7 @@ fn worker_step_once(
 ) -> i32 {
     worker_reconcile_snapshot(w, snap);
 
-    var any_local = false;
-    for i in w.conns.len {
-        if w.conns[i].in_use && conn_slot_has_pending_local_work(w.conns[i]) {
-            any_local = true;
-            break;
-        }
-    }
-
-    let eff_timeout: i64 = if any_local { 0 } else { timeout_ms };
+    let eff_timeout = calc_effective_poll_timeout_ms(w, timeout_ms, now_ns);
     var events: core::PollReadyEvent[..64] = [];
     let ready_n = net::poll_events(w.poller, eff_timeout, now_ns, events);
     if ready_n > 0 {
