@@ -97,6 +97,19 @@ inline fn serialize_control_parse_error(
     };
 }
 
+// RFC 9112 Section 9.6: Tear-down - half-closes write side and drains already-buffered
+// inbound bytes non-blockingly so `tcp_close` does not emit TCP RST over a pending response.
+fn drain_and_shutdown_plain_tcp(conn_fd: i64) {
+    guard conn_fd > 0 else { return; }
+    let _ = net::tcp_shutdown(conn_fd, net::SHUT_WR);
+    var sink: u8[4096] = [0; 4096];
+    defer core::secure_zeroize_slice(sink[..]);
+    for _ in 32 {
+        let nr = net::tcp_recv_nonblocking_slice(conn_fd, sink[..]);
+        if nr <= 0 { break; }
+    }
+}
+
 fn read_control_wire_request(
     tr:       net::Transport,
     in_buf:   u8[>..]&,
@@ -106,8 +119,12 @@ fn read_control_wire_request(
     var chunk: u8[4096] = [0; 4096];
     defer core::secure_zeroize_slice(chunk[..]);
 
+    let dl = core::deadline_after(core::Duration { nanos: (CONTROL_RECV_TIMEOUT_MS as i64) * 1000000 });
     for _ in 64 {
-        let recvd = tr.recv_slice(chunk[..], CONTROL_RECV_TIMEOUT_MS);
+        let rem_ns = dl.remaining().nanos;
+        guard rem_ns > 0 else { break; }
+        let rem_ms = min(div_euclid(core::add_sat_i64(rem_ns, 999999), 1000000), 0x7FFFFFFF) as! u32;
+        let recvd = tr.recv_slice(chunk[..], rem_ms);
         if recvd <= 0 {
             if in_buf.len > 0 {
                 serialize_control_parse_error(server::H1WireParseStatus.BadRequest, wire_out);
@@ -136,8 +153,10 @@ fn read_control_wire_request(
             return false;
         }
     }
-    serialize_control_parse_error(server::H1WireParseStatus.BadRequest, wire_out);
-    let _ = send_all_transport(tr, wire_out[..]);
+    if in_buf.len > 0 {
+        serialize_control_parse_error(server::H1WireParseStatus.BadRequest, wire_out);
+        let _ = send_all_transport(tr, wire_out[..]);
+    }
     return false;
 }
 
@@ -175,7 +194,12 @@ fn serve_control_connection<Exec>(
     } else {
         tr = net::Transport.Tcp { fd: conn_fd };
     }
-    defer tr.close();
+    defer {
+        if !use_tls {
+            drain_and_shutdown_plain_tcp(conn_fd);
+        }
+        tr.close();
+    };
 
     var in_buf:   u8[>..] = [];
     var wire_out: u8[>..] = [];

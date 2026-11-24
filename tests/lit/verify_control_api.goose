@@ -266,19 +266,22 @@ fn test_command_mapping_and_validation_edge_cases() {
         assert(res.status_code == 400 && ex.calls == 1);
     }
 
-    // Wrong field types -> 400 without calling exec
-    dispatch_req(
-        "POST", "/_lb/pools/api/targets", auth[..], "{\"id\":123,\"host\":\"127.0.0.1\",\"port\":8080}",
-        res, TEST_TOKEN, false, ex,
-    );
-    assert(res.status_code == 400 && ex.calls == 1);
-    dispatch_req(
-        "POST", "/_lb/pools/api/targets", auth[..], "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":\"8080\"}",
-        res, TEST_TOKEN, false, ex,
-    );
-    assert(res.status_code == 400 && ex.calls == 1);
+    // Wrong field types & unknown JSON keys & invalid target_id segment -> 400 without calling exec
+    let bad_add_types: (const u8[:])[7] = [
+        "{\"id\":123,\"host\":\"127.0.0.1\",\"port\":8080}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":\"8080\"}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":8080,\"unknown\":true}",
+        "{\"id\":\"..\",\"host\":\"127.0.0.1\",\"port\":8080}",
+        "{\"id\":\"a/b\",\"host\":\"127.0.0.1\",\"port\":8080}",
+        "{\"id\":\"a%2fb\",\"host\":\"127.0.0.1\",\"port\":8080}",
+        "{\"id\":\"bad id\",\"host\":\"127.0.0.1\",\"port\":8080}",
+    ];
+    for bad_t in bad_add_types {
+        dispatch_req("POST", "/_lb/pools/api/targets", auth[..], bad_t, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 400 && ex.calls == 1);
+    }
 
-    // 2. DeleteTarget with ?force=1, ?force=true, ?force=0, missing force, and invalid ?force=bogus
+    // 2. DeleteTarget with ?force=1, ?force=true, ?force=0, missing force, invalid & oversize ?force=
     dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force=1", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200 && ex.calls == 2);
     assert(ex.last_cmd.op == state::ControlOp.DeleteTarget);
@@ -299,7 +302,17 @@ fn test_command_mapping_and_validation_edge_cases() {
     dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force=bogus", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 400 && ex.calls == 5);
 
-    // 3. SetDrain (target & global)
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 5);
+
+    dispatch_req(
+        "DELETE",
+        "/_lb/pools/api/targets/n1?force=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        auth[..], "", res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 400 && ex.calls == 5);
+
+    // 3. SetDrain (target & global), including rejecting unknown JSON keys like {"draining": false}
     dispatch_req("POST", "/_lb/pools/api/targets/n1/drain", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200 && ex.calls == 6);
     assert(ex.last_cmd.op == state::ControlOp.SetDrain && ex.last_cmd.draining);
@@ -316,12 +329,18 @@ fn test_command_mapping_and_validation_edge_cases() {
     );
     assert(res.status_code == 400 && ex.calls == 7);
 
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets/n1/drain", auth[..], "{\"draining\":false}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 400 && ex.calls == 7);
+
     dispatch_req("POST", "/_lb/drain", auth[..], "{\"drain\":true}", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200 && ex.calls == 8);
     assert(ex.last_cmd.op == state::ControlOp.SetDrain &&
         ex.last_cmd.pool_name.len == 0 && ex.last_cmd.target_id.len == 0 && ex.last_cmd.draining);
 
-    // 4. SetWeight (1..1000)
+    // 4. SetWeight (1..1000), including rejecting unknown JSON keys
     dispatch_req(
         "POST", "/_lb/pools/api/targets/n1/weight", auth[..], "{\"weight\":777}",
         res, TEST_TOKEN, false, ex,
@@ -329,8 +348,9 @@ fn test_command_mapping_and_validation_edge_cases() {
     assert(res.status_code == 200 && ex.calls == 9);
     assert(ex.last_cmd.op == state::ControlOp.SetWeight && ex.last_cmd.weight == 777);
 
-    let bad_weights: (const u8[:])[6] = [
+    let bad_weights: (const u8[:])[7] = [
         "", "{}", "{\"weight\":0}", "{\"weight\":1001}", "{\"weight\":\"50\"}", "{bad",
+        "{\"weight\":50,\"extra\":1}",
     ];
     for wb in bad_weights {
         dispatch_req("POST", "/_lb/pools/api/targets/n1/weight", auth[..], wb, res, TEST_TOKEN, false, ex);
@@ -361,14 +381,23 @@ fn test_command_mapping_and_validation_edge_cases() {
     dispatch_req("POST", "/_lb/reload", auth[..], "{}", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 400 && ex.calls == 12);
 
-    // 6. Unknown paths (404), wrong methods (405), invalid path segments (400), executor unavailable (503)
+    // 6. Unknown paths (404), trailing slash consistency (404), wrong methods (405), invalid path segments (400), executor unavailable (503)
     dispatch_req("GET", "/_lb/nonexistent", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 404 && ex.calls == 12);
+
+    dispatch_req("DELETE", "/_lb/pools/api/targets/", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 404 && ex.calls == 12);
+
+    dispatch_req("POST", "/_lb/pools//targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
     assert(res.status_code == 404 && ex.calls == 12);
 
     dispatch_req("POST", "/_lb/status", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 405 && ex.calls == 12);
 
     dispatch_req("POST", "/_lb/pools/../targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 12);
+
+    dispatch_req("POST", "/_lb/pools/%2e%2e/targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
     assert(res.status_code == 400 && ex.calls == 12);
 
     ex.fail_transport = true;
@@ -551,6 +580,46 @@ fn test_listener_security_and_live_tcp_tls() {
     roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_hdr_req[..], rx);
     assert(core::starts_with(rx[..], "HTTP/1.1 431 "));
     assert(ex.calls == 1);
+
+    // Oversize Content-Length (> 65536) returns 413 Content Too Large cleanly
+    var big_cl_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    big_cl_req.append(TEST_TOKEN);
+    big_cl_req.append("\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n");
+    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_cl_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
+    assert(ex.calls == 1);
+
+    // Oversize chunked body (> 65536 bytes actually sent on wire) returns 413 Content Too Large
+    var big_chunk_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    big_chunk_req.append(TEST_TOKEN);
+    big_chunk_req.append("\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n101d0\r\n");
+    for _ in 66000 { big_chunk_req.push(' '); }
+    big_chunk_req.append("\r\n0\r\n\r\n");
+    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_chunk_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
+    assert(ex.calls == 1);
+
+    // Max-size 8192-byte header (across two <= 4096B headers) + 65536-byte body succeeds cleanly (200)
+    var max_hdr: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    max_hdr.append(TEST_TOKEN);
+    max_hdr.append("\r\nContent-Length: 65536\r\nConnection: close\r\nX-Pad1: ");
+    for _ in 4000 { max_hdr.push('p'); }
+    max_hdr.append("\r\nX-Pad2: ");
+    let pad_need = 8192 - max_hdr.len - 4;
+    assert(pad_need > 0 && pad_need <= 4096);
+    for _ in pad_need { max_hdr.push('q'); }
+    max_hdr.append("\r\n\r\n");
+    assert(max_hdr.len == 8192);
+    var max_body: u8[>..] = "{\"listeners\":[],\"pools\":[],\"pad\":\"";
+    for _ in (65536 - max_body.len - 2) { max_body.push('z'); }
+    max_body.append("\"}");
+    assert(max_body.len == 65536);
+    var max_req: u8[>..] = [];
+    max_req.append(max_hdr[..]);
+    max_req.append(max_body[..]);
+    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, max_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"live\":true"));
+    assert(ex.calls == 2);
 
     net::tcp_close(lfd);
 

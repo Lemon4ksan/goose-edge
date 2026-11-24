@@ -11,7 +11,7 @@ import state from "../state";
 
 const MAX_CONTROL_HEADER_BYTES: i64         = config::MAX_HEADER_BYTES_LIMIT;
 const MAX_CONTROL_BODY_BYTES:   i64         = 65536;
-const MAX_CONTROL_WIRE_BYTES:   i64         = MAX_CONTROL_HEADER_BYTES + MAX_CONTROL_BODY_BYTES;
+const MAX_CONTROL_WIRE_BYTES:   i64         = MAX_CONTROL_HEADER_BYTES + MAX_CONTROL_BODY_BYTES + 1024;
 const CONTROL_RECV_TIMEOUT_MS:  u32         = 5000;
 const CONTROL_SERVER_NAME:      const u8[:] = "goose-edge-control";
 
@@ -39,16 +39,22 @@ inline fn is_valid_control_segment(seg: const u8[:]) -> bool {
     guard seg.len > 0 && seg.len <= 64 else { return false; }
     guard seg != "." && seg != ".." else { return false; }
     for b in seg {
-        guard b > 0x20 && b < 0x7F && b != '/' && b != '\\' && b != '?' && b != '#' else {
+        guard b > 0x20 && b < 0x7F && b != '/' && b != '\\' && b != '?' && b != '#' && b != '%' else {
             return false;
         }
     }
     return true;
 }
 
+// Parses the portion of a control URL after `"/_lb/pools/"` into `out_route`.
+// Returns `false` (`NotFound` on missing/empty segments or `InvalidSegment` on malformed segments).
+//
+// Example:
+//   rest = "api/targets/n1/drain"
+//   returns: true, out_route = { kind: TargetDrain, pool_name: "api", target_id: "n1" }
 fn parse_pool_target_route(rest: const u8[:], out_route: ParsedControlRoute&) -> bool {
     let pool_name, after_pool, has_slash = rest.split_once_byte('/');
-    guard has_slash else { return false; }
+    guard has_slash && pool_name.len > 0 else { return false; }
     guard is_valid_control_segment(pool_name) && out_route.pool_name.try_set(pool_name) else {
         out_route.kind = ControlRouteKind.InvalidSegment;
         return false;
@@ -58,7 +64,7 @@ fn parse_pool_target_route(rest: const u8[:], out_route: ParsedControlRoute&) ->
         return true;
     }
     let target_rest, is_target_sub = after_pool.strip_prefix("targets/");
-    guard is_target_sub else { return false; }
+    guard is_target_sub && target_rest.len > 0 else { return false; }
     let target_id, action, has_act = target_rest.split_once_byte('/');
     if !has_act {
         guard is_valid_control_segment(target_rest) && out_route.target_id.try_set(target_rest) else {
@@ -68,6 +74,7 @@ fn parse_pool_target_route(rest: const u8[:], out_route: ParsedControlRoute&) ->
         out_route.kind = ControlRouteKind.DeleteTarget;
         return true;
     }
+    guard target_id.len > 0 else { return false; }
     guard is_valid_control_segment(target_id) && out_route.target_id.try_set(target_id) else {
         out_route.kind = ControlRouteKind.InvalidSegment;
         return false;
@@ -217,7 +224,7 @@ fn parse_add_target_body(body: const u8[:], cmd: state::ControlCmd&) -> bool {
     json::each_member(r) { key =>
         if key == "id" {
             read_ctrl_json_str(r, cmd.target_id, had_err);
-            if cmd.target_id.len == 0 { had_err = true; }
+            if !is_valid_control_segment(cmd.target_id[..]) { had_err = true; }
             has_id = true;
         } else if key == "host" {
             read_ctrl_json_str(r, cmd.host, had_err);
@@ -235,10 +242,23 @@ fn parse_add_target_body(body: const u8[:], cmd: state::ControlCmd&) -> bool {
         } else if key == "sni_host" {
             read_ctrl_json_str(r, cmd.sni_host, had_err);
         } else {
+            had_err = true;
             json::skip(r);
         }
     };
     return json::finish(r) && r.error.len == 0 && !had_err && has_id && has_host && has_port;
+}
+
+inline fn parse_force_bool_str(val: const u8[:], out_force: bool&) -> bool {
+    if val == "1" || val.eq_ascii_fold("true") {
+        out_force = true;
+        return true;
+    }
+    if val == "0" || val.eq_ascii_fold("false") {
+        out_force = false;
+        return true;
+    }
+    return false;
 }
 
 // Parses optional `?force=1|true|0|false` query parameter for `DeleteTarget`.
@@ -253,29 +273,14 @@ fn parse_delete_force_flag(
 ) -> bool {
     out_force = false;
     var val: u8[..32] = [];
-    if raw_query.len > 0 {
+    if raw_query.len > 0 && core::has_query_param_fast(raw_query, "force") {
         let m = core::get_query_param_fast(raw_query, "force", val);
-        if m == core::QueryParamMatch.Valueless { return false; }
-        if m == core::QueryParamMatch.Value {
-            if val[..] == "1" || val[..].eq_ascii_fold("true") {
-                out_force = true;
-                return true;
-            }
-            if val[..] == "0" || val[..].eq_ascii_fold("false") {
-                return true;
-            }
-            return false;
-        }
+        guard m == core::QueryParamMatch.Value else { return false; }
+        return parse_force_bool_str(val[..], out_force);
     }
-    if http::query_param(req, "force", val) {
-        if val[..] == "1" || val[..].eq_ascii_fold("true") {
-            out_force = true;
-            return true;
-        }
-        if val[..] == "0" || val[..].eq_ascii_fold("false") {
-            return true;
-        }
-        return false;
+    if http::has_query_param(req, "force") {
+        guard http::query_param(req, "force", val) && val.len > 0 else { return false; }
+        return parse_force_bool_str(val[..], out_force);
     }
     return true;
 }
@@ -298,6 +303,7 @@ fn parse_set_drain_body(body: const u8[:], out_draining: bool&) -> bool {
         if key == "drain" {
             out_draining = read_ctrl_json_bool(r, had_err);
         } else {
+            had_err = true;
             json::skip(r);
         }
     };
@@ -325,6 +331,7 @@ fn parse_set_weight_body(body: const u8[:], out_weight: i32&) -> bool {
             ) as! i32;
             has_weight = true;
         } else {
+            had_err = true;
             json::skip(r);
         }
     };
