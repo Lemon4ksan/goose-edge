@@ -105,6 +105,76 @@ fn test_spsc_framed_messaging() {
     let cnt_full = core::spsc_count(ring);
     assert(!state::spsc_send_framed_msg(ring, 89, "0123456789abcdef"));
     assert(core::spsc_count(ring) == cnt_full);
+
+    // Drain pad frames before split-frame reassembly tests.
+    while core::spsc_count(ring) > 0 {
+        assert(state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+        assert(rx_tag == 88 && rx_buf[..] == "pad-word");
+    }
+
+    // Corrupted oversize header must fail cleanly without creating partial slot state.
+    let bad_hdr: u64 = ((0xDEAD as u64) << 32) | 0x0FFFFFFF;
+    assert(core::spsc_push(ring, bad_hdr));
+    assert(rx_buf.try_set("stale-before-bad"));
+    assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 0 && rx_buf.len == 0);
+
+    // Deterministic split-frame reassembly across two interleaved rings:
+    // hdr_word only -> half payload -> concurrent ring2 partial -> complete -> normal frame.
+    var ring2, ok_r2 = core::spsc_init(8);
+    assert(ok_r2);
+    defer core::spsc_close(ring2);
+
+    let split_msg: const u8[:] = "split-payload-part1-part2!!";
+    assert(split_msg.len == 27);
+    let split_hdr: u64 = ((0xCAFE as u64) << 32) | (split_msg.len as u64);
+    let w0 = core::read_le_u64(split_msg, 0);
+    let w1 = core::read_le_u64(split_msg, 8);
+    let w2 = core::read_le_u64(split_msg, 16);
+    var w3: u64 = 0;
+    for b, i in split_msg[24..] {
+        w3 |= (b as u64) << ((i as u64) * 8);
+    }
+
+    assert(core::spsc_push(ring, split_hdr));
+    assert(rx_buf.try_set("stale-secret"));
+    assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 0 && rx_buf.len == 0);
+
+    assert(core::spsc_push(ring, w0));
+    assert(core::spsc_push(ring, w1));
+    assert(rx_buf.try_set("stale-secret-2"));
+    assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 0 && rx_buf.len == 0);
+
+    let msg2: const u8[:] = "two-ring-spsc";
+    let hdr2: u64         = ((0xD00D as u64) << 32) | (msg2.len as u64);
+    let u0 = core::read_le_u64(msg2, 0);
+    var u1: u64 = 0;
+    for b, i in msg2[8..] {
+        u1 |= (b as u64) << ((i as u64) * 8);
+    }
+    assert(core::spsc_push(ring2, hdr2));
+    assert(core::spsc_push(ring2, u0));
+    assert(!state::spsc_try_recv_framed_msg(ring2, rx_tag, rx_buf));
+    assert(rx_tag == 0 && rx_buf.len == 0);
+
+    assert(core::spsc_push(ring, w2));
+    assert(core::spsc_push(ring, w3));
+    assert(state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 0xCAFE && rx_buf[..] == split_msg);
+
+    assert(core::spsc_push(ring2, u1));
+    assert(state::spsc_try_recv_framed_msg(ring2, rx_tag, rx_buf));
+    assert(rx_tag == 0xD00D && rx_buf[..] == msg2);
+
+    assert(state::spsc_send_framed_msg(ring, 0xBEEF, "after-split-ok"));
+    assert(state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 0xBEEF && rx_buf[..] == "after-split-ok");
+
+    assert(state::spsc_send_framed_msg(ring2, 0xF00D, "ring2-ok"));
+    assert(state::spsc_try_recv_framed_msg(ring2, rx_tag, rx_buf));
+    assert(rx_tag == 0xF00D && rx_buf[..] == "ring2-ok");
 }
 
 fn test_control_mutations_and_metrics() {

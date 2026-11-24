@@ -15,6 +15,7 @@ const SNAPSHOT_FORMAT_VERSION: u16 = 1;
 const MAX_ACME_CHALLENGES:     i64 = 32;
 const MAX_SNI_CERT_ENTRIES:    i64 = 64;
 const MAX_SPSC_FRAME_BYTES:    i64 = 16777216;
+const MAX_SPSC_PARTIAL_SLOTS:  i64 = 128;
 const MIN_TARGET_WEIGHT:       i32 = 1;
 const MAX_TARGET_WEIGHT:       i32 = 1000;
 
@@ -299,6 +300,22 @@ inline fn unpack_word_le(word: u64, take: i64, out: u8[>..]&) {
     }
 }
 
+struct SpscPartialSlot {
+    ring_handle: u64  = 0,
+    tag:         u32  = 0,
+    payload_len: u32  = 0,
+    data_words:  u64  = 0,
+    words_read:  u64  = 0,
+    buf_off:     i64  = 0,
+    buf_cap:     i64  = 0,
+    buf_len:     i64  = 0,
+    in_use:      bool = false,
+}
+
+// Separate top-level resizable arrays match `server/sni.goose` for `thread_fn` compatibility.
+var g_spsc_partial_slots: SpscPartialSlot[>..] = [];
+var g_spsc_partial_bytes: u8[>..]              = [];
+
 inline fn scrub_payload_buf(buf: u8[>..]&) {
     if buf.len > 0 {
         core::secure_zeroize_slice(buf[..]);
@@ -306,21 +323,161 @@ inline fn scrub_payload_buf(buf: u8[>..]&) {
     buf.clear();
 }
 
-fn pop_word_in_flight(ring: const core::SpscRing&, out_word: u64&) -> bool {
-    for spin in 1024 {
-        if core::spsc_pop(ring, out_word) { return true; }
-        let _ = spin;
+fn find_spsc_partial_slot(ring_handle: u64) -> i64 {
+    for &slot, idx in g_spsc_partial_slots {
+        if slot.in_use && slot.ring_handle == ring_handle {
+            return idx;
+        }
     }
-    for _ in 250 {
-        sleep_ms(1);
-        if core::spsc_pop(ring, out_word) { return true; }
+    return -1;
+}
+
+fn release_spsc_partial_slot(slot_idx: i64) {
+    guard slot_idx >= 0 && slot_idx < g_spsc_partial_slots.len else { return; }
+    let slot .= g_spsc_partial_slots[slot_idx];
+    if slot.buf_off >= 0 && slot.buf_cap > 0 {
+        let end_off = min(
+            core::add_sat_i64(slot.buf_off, slot.buf_cap),
+            g_spsc_partial_bytes.len,
+        );
+        if end_off > slot.buf_off {
+            core::secure_zeroize_slice(g_spsc_partial_bytes[slot.buf_off..end_off]);
+        }
     }
-    return false;
+    slot.in_use = false;
+    slot.ring_handle = 0;
+    slot.tag = 0;
+    slot.payload_len = 0;
+    slot.data_words = 0;
+    slot.words_read = 0;
+    slot.buf_len = 0;
+
+    for &other in g_spsc_partial_slots {
+        if other.in_use { return; }
+    }
+    if g_spsc_partial_bytes.len > 0 {
+        core::secure_zeroize_slice(g_spsc_partial_bytes[..]);
+        g_spsc_partial_bytes.clear();
+    }
+    for &other in g_spsc_partial_slots {
+        other.buf_off = 0;
+        other.buf_cap = 0;
+    }
+}
+
+fn alloc_spsc_partial_slot(need_bytes: i64) -> i64 {
+    guard need_bytes > 0 && need_bytes <= MAX_SPSC_FRAME_BYTES else { return -1; }
+    var free_idx: i64 = -1;
+    for &slot, idx in g_spsc_partial_slots {
+        if slot.in_use { continue; }
+        if slot.buf_cap >= need_bytes { return idx; }
+        if free_idx < 0 { free_idx = idx; }
+    }
+    if free_idx >= 0 { return free_idx; }
+    guard g_spsc_partial_slots.len < MAX_SPSC_PARTIAL_SLOTS else { return -1; }
+    g_spsc_partial_slots.push(SpscPartialSlot { .. });
+    return g_spsc_partial_slots.len - 1;
+}
+
+inline fn spsc_slot_is_valid(slot: const SpscPartialSlot&, ring: const core::SpscRing&) -> bool {
+    guard slot.in_use && slot.ring_handle == ring.handle else { return false; }
+    guard slot.payload_len > 0 && slot.payload_len <= MAX_SPSC_FRAME_BYTES else { return false; }
+    let expect_words = ((slot.payload_len as u64) + 7) >> 3;
+    guard slot.data_words == expect_words && slot.words_read < slot.data_words else {
+        return false;
+    }
+    guard core::add_sat_u64(1, slot.data_words) <= ring.capacity else { return false; }
+    let cap_end = core::add_sat_i64(slot.buf_off, slot.buf_cap);
+    return slot.buf_off >= 0 && slot.buf_len >= 0 &&
+        slot.buf_len <= slot.payload_len &&
+        slot.payload_len <= slot.buf_cap &&
+        cap_end <= g_spsc_partial_bytes.len;
+}
+
+inline fn write_word_le_into_partial(word: u64, take: i64, dst_off: i64) {
+    for i in take {
+        g_spsc_partial_bytes[dst_off + i] = ((word >> ((i as u64) * 8)) & 0xFF) as! u8;
+    }
+}
+
+fn save_spsc_partial_frame(
+    ring_handle: u64,
+    tag:         u32,
+    payload_len: u32,
+    data_words:  u64,
+    words_read:  u64,
+    partial:     const u8[:],
+) -> bool {
+    let need = payload_len as i64;
+    guard need > 0 && partial.len <= need && words_read < data_words else { return false; }
+    let slot_idx = alloc_spsc_partial_slot(need);
+    guard slot_idx >= 0 else { return false; }
+
+    let slot .= g_spsc_partial_slots[slot_idx];
+    if slot.buf_cap < need {
+        slot.buf_off = g_spsc_partial_bytes.len;
+        for _ in need {
+            g_spsc_partial_bytes.push(0);
+        }
+        slot.buf_cap = need;
+    }
+    guard slot.buf_off >= 0 &&
+        core::add_sat_i64(slot.buf_off, need) <= g_spsc_partial_bytes.len else {
+        return false;
+    }
+    for b, idx in partial {
+        g_spsc_partial_bytes[slot.buf_off + idx] = b;
+    }
+    slot.ring_handle = ring_handle;
+    slot.tag = tag;
+    slot.payload_len = payload_len;
+    slot.data_words = data_words;
+    slot.words_read = words_read;
+    slot.buf_len = partial.len;
+    slot.in_use = true;
+    return true;
+}
+
+fn resume_spsc_partial_frame(
+    ring:        const core::SpscRing&,
+    slot_idx:    i64,
+    out_tag:     u32&,
+    out_payload: u8[>..]&,
+) -> bool {
+    let slot .= g_spsc_partial_slots[slot_idx];
+    guard spsc_slot_is_valid(slot, ring) else {
+        release_spsc_partial_slot(slot_idx);
+        return false;
+    }
+
+    while slot.words_read < slot.data_words && core::spsc_count(ring) > 0 {
+        var word: u64 = 0;
+        if !core::spsc_pop(ring, word) { break; }
+        let rem = core::sub_sat_i64(slot.payload_len, slot.buf_len);
+        let take = min(rem, 8);
+        let dst_off = core::add_sat_i64(slot.buf_off, slot.buf_len);
+        guard take > 0 && core::add_sat_i64(dst_off, take) <= g_spsc_partial_bytes.len else {
+            release_spsc_partial_slot(slot_idx);
+            return false;
+        }
+        write_word_le_into_partial(word, take, dst_off);
+        slot.buf_len = core::add_sat_i64(slot.buf_len, take);
+        slot.words_read = core::add_sat_u64(slot.words_read, 1);
+    }
+
+    guard slot.words_read == slot.data_words &&
+        slot.buf_len == slot.payload_len else {
+        return false;
+    }
+    let end_off = core::add_sat_i64(slot.buf_off, slot.buf_len);
+    out_payload.append(g_spsc_partial_bytes[slot.buf_off..end_off]);
+    out_tag = slot.tag;
+    release_spsc_partial_slot(slot_idx);
+    return true;
 }
 
 // Packs `[tag: u32, payload_len: u32]` followed by 8-byte-padded little-endian payload words
-// into `ring`. Never pushes a partial frame when free capacity is insufficient; pushes all words
-// in a single burst so a concurrent consumer finishing an in-flight frame can drain cleanly.
+// into `ring`. Never pushes a partial frame when free capacity is insufficient.
 //
 // Example:
 //   tag = 1, payload = "hello"
@@ -350,8 +507,9 @@ fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8
     return true;
 }
 
-// Receives one framed message from `ring` into `out_tag` and `out_payload`.
-// Scrubs and clears `out_payload` on entry and on any framing failure.
+// Non-blockingly receives one framed message from `ring` into `out_tag` and `out_payload`.
+// Buffers in-flight partial words per `ring.handle` without losing framing if the ring drains
+// mid-frame, and scrubs `out_payload` on entry and whenever false is returned.
 //
 // Example:
 //   ring contains [header(1, 5), "hello\0\0\0"]
@@ -364,8 +522,13 @@ fn spsc_try_recv_framed_msg(
     out_tag = 0;
     scrub_payload_buf(out_payload);
     guard ring.is_open && ring.handle != 0 else { return false; }
-    guard core::spsc_count(ring) >= 1 else { return false; }
 
+    let partial_idx = find_spsc_partial_slot(ring.handle);
+    if partial_idx >= 0 {
+        return resume_spsc_partial_frame(ring, partial_idx, out_tag, out_payload);
+    }
+
+    guard core::spsc_count(ring) >= 1 else { return false; }
     var hdr_word: u64 = 0;
     guard core::spsc_pop(ring, hdr_word) else { return false; }
 
@@ -375,6 +538,10 @@ fn spsc_try_recv_framed_msg(
 
     let data_words = ((payload_len as u64) + 7) >> 3;
     guard core::add_sat_u64(1, data_words) <= ring.capacity else { return false; }
+    if data_words == 0 {
+        out_tag = tag;
+        return true;
+    }
 
     var committed = false;
     defer if !committed {
@@ -384,13 +551,19 @@ fn spsc_try_recv_framed_msg(
 
     var rem = payload_len as i64;
     var w_idx: u64 = 0;
-    while w_idx < data_words {
+    while w_idx < data_words && core::spsc_count(ring) > 0 {
         var word: u64 = 0;
-        guard pop_word_in_flight(ring, word) else { return false; }
+        if !core::spsc_pop(ring, word) { break; }
         let take = min(rem, 8);
         unpack_word_le(word, take, out_payload);
         rem = core::sub_sat_i64(rem, take);
         w_idx = core::add_sat_u64(w_idx, 1);
+    }
+    if w_idx < data_words {
+        let _ = save_spsc_partial_frame(
+            ring.handle, tag, payload_len, data_words, w_idx, out_payload[..],
+        );
+        return false;
     }
     out_tag = tag;
     committed = true;
