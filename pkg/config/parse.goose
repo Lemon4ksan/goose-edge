@@ -166,6 +166,7 @@ inline fn parse_sni_certs_arr(r: json::Reader&, l: ListenerConfig&, had_err: boo
         had_err = true;
         return;
     }
+    l.sni_certs.clear();
     json::each_element(r) {
         parse_sni_cert_item(r, l, had_err);
     };
@@ -223,7 +224,7 @@ inline fn parse_listener_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&
         had_err = true;
         return;
     }
-    guard out.listeners.len < out.listeners.cap else {
+    guard out.listeners.len < MAX_LISTENERS else {
         json::skip(r);
         had_err = true;
         return;
@@ -245,6 +246,7 @@ inline fn parse_listeners_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&
         had_err = true;
         return;
     }
+    out.listeners.clear();
     json::each_element(r) {
         parse_listener_item(r, out, had_err);
     };
@@ -281,6 +283,7 @@ inline fn parse_acme_domains_arr(r: json::Reader&, acme: AcmeConfig&, had_err: b
         had_err = true;
         return;
     }
+    acme.domains.clear();
     json::each_element(r) {
         var dom: u8[..255] = [];
         read_json_str(r, dom, had_err);
@@ -396,6 +399,7 @@ inline fn parse_targets_arr(r: json::Reader&, pool: PoolConfig&, had_err: bool&)
         had_err = true;
         return;
     }
+    pool.targets.clear();
     json::each_element(r) {
         parse_target_item(r, pool, had_err);
     };
@@ -440,7 +444,7 @@ inline fn parse_pool_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
         had_err = true;
         return;
     }
-    guard out.pools.len < out.pools.cap else {
+    guard out.pools.len < MAX_POOLS else {
         json::skip(r);
         had_err = true;
         return;
@@ -458,6 +462,7 @@ inline fn parse_pools_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
         had_err = true;
         return;
     }
+    out.pools.clear();
     json::each_element(r) {
         parse_pool_item(r, out, had_err);
     };
@@ -526,7 +531,7 @@ inline fn parse_route_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
         had_err = true;
         return;
     }
-    guard out.routes.len < out.routes.cap else {
+    guard out.routes.len < MAX_ROUTES else {
         json::skip(r);
         had_err = true;
         return;
@@ -544,6 +549,7 @@ inline fn parse_routes_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
         had_err = true;
         return;
     }
+    out.routes.clear();
     json::each_element(r) {
         parse_route_item(r, out, had_err);
     };

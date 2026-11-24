@@ -134,7 +134,7 @@ struct RouteConfig {
     disable_response_buffering:       bool            = false,
     max_body_bytes:                   i64             = 1048576,
     rate_limit:                       RateLimitConfig = RateLimitConfig { .. },
-    retry_idempotent_on_connect_fail: u8              = 0,
+    retry_idempotent_on_connect_fail: u8              = 1,
 }
 
 struct RuntimeConfig {
@@ -148,12 +148,12 @@ struct RuntimeConfig {
     log_path:             u8[..256] = [],
 }
 
-struct EdgeConfig {
-    listeners: ListenerConfig[..16] = [],
+root struct EdgeConfig {
+    listeners: ListenerConfig[>..<] = [],
     control:   ControlConfig        = ControlConfig { .. },
     acme:      AcmeConfig           = AcmeConfig { .. },
-    pools:     PoolConfig[..16]     = [],
-    routes:    RouteConfig[..64]    = [],
+    pools:     PoolConfig[>..<]     = [],
+    routes:    RouteConfig[>..<]    = [],
     runtime:   RuntimeConfig        = RuntimeConfig { .. },
 }
 

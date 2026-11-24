@@ -27,19 +27,31 @@ fn load_config_file(path: const u8[:], out: EdgeConfig&) -> bool {
 }
 
 // Applies `EDGE_CONTROL_TOKEN` and `EDGE_LOG_LEVEL` environment variable overrides onto `cfg`.
+// Validates all present environment overrides before mutating `cfg` (transactional).
 fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     var env_token: u8[>..] = [];
     defer {
         core::secure_zeroize_slice(env_token[..]);
         env_token.clear();
     };
-    if env("EDGE_CONTROL_TOKEN", env_token) && env_token.len > 0 {
-        guard cfg.control.bearer_token.try_set(env_token[..]) else { return false; }
+    let has_token = env("EDGE_CONTROL_TOKEN", env_token) && env_token.len > 0;
+    if has_token {
+        guard env_token.len <= cfg.control.bearer_token.cap else { return false; }
     }
 
     var env_level: u8[>..] = [];
-    if env("EDGE_LOG_LEVEL", env_level) && env_level.len > 0 {
-        guard is_valid_log_level(env_level[..]) else { return false; }
+    let has_level = env("EDGE_LOG_LEVEL", env_level) && env_level.len > 0;
+    if has_level {
+        guard is_valid_log_level(env_level[..]) && env_level.len <= cfg.runtime.log_level.cap else {
+            return false;
+        }
+    }
+
+    if has_token {
+        core::secure_zeroize_slice(cfg.control.bearer_token[..]);
+        guard cfg.control.bearer_token.try_set(env_token[..]) else { return false; }
+    }
+    if has_level {
         guard cfg.runtime.log_level.try_set(env_level[..]) else { return false; }
     }
     return true;

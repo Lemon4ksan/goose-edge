@@ -26,6 +26,7 @@ fn test_valid_configs(cfg: config::EdgeConfig&) {
     assert(cfg.control.bind_port == 9090);
     assert(cfg.runtime.workers == 4);
     assert(cfg.runtime.max_header_bytes == 8192);
+    assert(cfg.routes[0].retry_idempotent_on_connect_fail == 1);
 
     assert(config::parse_config_json(make_full_valid_json(), cfg));
     assert(config::validate_config(cfg));
@@ -100,13 +101,55 @@ fn test_rejections(cfg: config::EdgeConfig&) {
     cfg.routes[0].retry_idempotent_on_connect_fail = 3;
     assert(!config::validate_config(cfg));
 
-    // 7. HTTPS listener without default cert/key when acme_enabled == false
+    // 7. HTTPS listener without default cert/key when acme_enabled == false,
+    //    and HTTPS listener with acme_enabled == true when acme.enabled == false vs true
     assert(config::parse_config_json(make_minimal_valid_json(), cfg));
     cfg.listeners[0].protocol = config::ListenerProtocol.Https;
     cfg.listeners[0].acme_enabled = false;
     assert(!config::validate_config(cfg));
+
     cfg.listeners[0].acme_enabled = true;
+    assert(!config::validate_config(cfg));
+
+    cfg.acme.enabled = true;
+    let _ = cfg.acme.directory_url.try_set("https://acme-v02.api.letsencrypt.org/directory");
+    let _ = cfg.acme.contact_email.try_set("ops@example.com");
+    let _ = cfg.acme.storage_dir.try_set("/var/lib/goose-edge/acme");
+    let acme_dom: u8[..255] = "example.com";
+    assert(cfg.acme.domains.try_push(acme_dom));
+    cfg.acme.accept_tos = true;
     assert(config::validate_config(cfg));
+
+    // 8. redirect_to_https == true rejected on HTTPS listener
+    cfg.listeners[0].redirect_to_https = true;
+    assert(!config::validate_config(cfg));
+
+    // 9. Duplicate (bind_host, bind_port) rejected across listeners
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    var dup_l = cfg.listeners[0];
+    let _ = dup_l.name.try_set("http-in-dup");
+    cfg.listeners.push(dup_l);
+    assert(!config::validate_config(cfg));
+}
+
+fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
+    // Malformed JSON syntax
+    assert(!config::parse_config_json("{\"listeners\":[", cfg));
+    // Trailing bytes after root object
+    assert(!config::parse_config_json("{\"listeners\":[]} trailing", cfg));
+    // Wrong JSON field types (string for bind_port, float for bind_port)
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":\"8080\"}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80.5}]}", cfg));
+    // Out-of-range / negative integer port
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":-1}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":70000}]}", cfg));
+    // Over-capacity string (> 32 bytes for via_pseudonym)
+    assert(!config::parse_config_json("{\"runtime\":{\"via_pseudonym\":\"012345678901234567890123456789012\"}}", cfg));
+    // Over-capacity array (> 4 ALPN protocols)
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"alpn_protocols\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}]}", cfg));
+    // Mid-parse failure must wipe/clear bearer_token parsed earlier
+    assert(!config::parse_config_json("{\"control\":{\"bearer_token\":\"secret-token-before-fail-1234\"},\"listeners\":[{\"name\":\"bad\",\"bind_port\":\"oops\"}]}", cfg));
+    assert(cfg.control.bearer_token.len == 0);
 }
 
 fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
@@ -134,6 +177,7 @@ fn main() {
     test_valid_configs(cfg);
     test_hash_key_sources();
     test_rejections(cfg);
+    test_negative_json_parsing(cfg);
     test_zeroize_and_file_load(cfg);
     print("EDGE_CONFIG_OK\n");
 }

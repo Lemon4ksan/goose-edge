@@ -40,15 +40,18 @@ fn is_valid_bind_host(host: const u8[:]) -> bool {
     return ok;
 }
 
-fn validate_listener(l: const ListenerConfig&) -> bool {
+fn validate_listener(l: const ListenerConfig&, acme: const AcmeConfig&) -> bool {
     guard l.name.len > 0 && is_valid_bind_host(l.bind_host[..]) && l.bind_port > 0 else {
+        return false;
+    }
+    if l.protocol == ListenerProtocol.Https && l.redirect_to_https {
         return false;
     }
     let has_cert = l.tls.cert_file.len > 0;
     let has_key = l.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
-    if l.protocol == ListenerProtocol.Https && !l.acme_enabled {
-        guard has_cert && has_key else { return false; }
+    if l.protocol == ListenerProtocol.Https && !has_cert {
+        guard l.acme_enabled && acme.enabled && acme.domains.len > 0 else { return false; }
     }
     for &sni in l.sni_certs {
         guard sni.domain.len > 0 && sni.cert_file.len > 0 && sni.key_file.len > 0 else {
@@ -61,12 +64,16 @@ fn validate_listener(l: const ListenerConfig&) -> bool {
     return true;
 }
 
-fn validate_listeners(listeners: const ListenerConfig[:]) -> bool {
-    guard listeners.len > 0 else { return false; }
+fn validate_listeners(listeners: const ListenerConfig[:], acme: const AcmeConfig&) -> bool {
+    guard listeners.len > 0 && listeners.len <= MAX_LISTENERS else { return false; }
     for &l, i in listeners {
-        guard validate_listener(l) else { return false; }
+        guard validate_listener(l, acme) else { return false; }
         for j in i {
             if listeners[j].name[..] == l.name[..] { return false; }
+            if listeners[j].bind_port == l.bind_port &&
+               listeners[j].bind_host[..] == l.bind_host[..] {
+                return false;
+            }
         }
     }
     return true;
@@ -133,7 +140,7 @@ fn validate_pool(pool: const PoolConfig&) -> bool {
 }
 
 fn validate_pools(pools: const PoolConfig[:]) -> bool {
-    guard pools.len > 0 else { return false; }
+    guard pools.len > 0 && pools.len <= MAX_POOLS else { return false; }
     for &p, i in pools {
         guard validate_pool(p) else { return false; }
         for j in i {
@@ -151,7 +158,7 @@ fn pool_exists(pools: const PoolConfig[:], name: const u8[:]) -> bool {
 }
 
 fn validate_routes(routes: const RouteConfig[:], pools: const PoolConfig[:]) -> bool {
-    guard routes.len > 0 else { return false; }
+    guard routes.len > 0 && routes.len <= MAX_ROUTES else { return false; }
     for &rt in routes {
         guard rt.name.len > 0 && rt.host.len > 0 && rt.pool.len > 0 else { return false; }
         guard rt.path_prefix.len > 0 && rt.path_prefix[0] == '/' else { return false; }
@@ -185,7 +192,7 @@ fn validate_runtime(rt: const RuntimeConfig&) -> bool {
 
 // Validates semantic invariants, cross-references, and security bounds on `cfg`.
 fn validate_config(cfg: const EdgeConfig&) -> bool {
-    guard validate_listeners(cfg.listeners[..]) else { return false; }
+    guard validate_listeners(cfg.listeners[..], cfg.acme) else { return false; }
     guard validate_control(cfg.control) else { return false; }
     guard validate_acme(cfg.acme) else { return false; }
     guard validate_pools(cfg.pools[..]) else { return false; }
