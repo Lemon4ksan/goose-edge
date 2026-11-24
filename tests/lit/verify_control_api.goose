@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: Apache-2.0
+// RUN: goose --offline %s | %FileCheck %s
+// CHECK: EDGE_CONTROL_OK
+
+import std;
+import json;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
+import config from "../../pkg/config";
+import state from "../../pkg/state";
+import control from "../../pkg/control";
+
+const TEST_TOKEN: const u8[:] = "control-secret-token-0123456789";
+
+struct RecordingExec {
+    calls:          i64               = 0,
+    fail_transport: bool              = false,
+    last_cmd:       state::ControlCmd = state::ControlCmd { .. },
+}
+
+fn reset_recording_exec(ex: RecordingExec&) {
+    ex.calls = 0;
+    ex.fail_transport = false;
+    state::zeroize_control_cmd(ex.last_cmd);
+    ex.last_cmd = state::ControlCmd { .. };
+}
+
+fn control::exec_control_cmd(
+    ex:        RecordingExec&,
+    cmd:       const state::ControlCmd&,
+    out_reply: state::ControlReply&,
+) -> bool {
+    ex.calls += 1;
+    ex.last_cmd = state::ControlCmd {
+        req_id:      cmd.req_id,
+        op:          cmd.op,
+        pool_name:   cmd.pool_name,
+        target_id:   cmd.target_id,
+        host:        cmd.host,
+        port:        cmd.port,
+        weight:      cmd.weight,
+        use_tls:     cmd.use_tls,
+        sni_host:    cmd.sni_host,
+        draining:    cmd.draining,
+        force:       cmd.force,
+        config_path: cmd.config_path,
+        ..
+    };
+    ex.last_cmd.config_json.append(cmd.config_json[..]);
+    if ex.fail_transport {
+        return false;
+    }
+    out_reply.req_id = cmd.req_id;
+    out_reply.status_code = 200;
+    let _ = out_reply.content_type.try_set("application/json");
+    out_reply.body.clear();
+    out_reply.body.append("{\"ok\":true}");
+    return true;
+}
+
+var g_coord_test_st: state::CoordinatorState = state::CoordinatorState { .. };
+
+struct CoordExec {
+    calls:      i64 = 0,
+    live_conns: i32 = 0,
+}
+
+fn control::exec_control_cmd(
+    ex:        CoordExec&,
+    cmd:       const state::ControlCmd&,
+    out_reply: state::ControlReply&,
+) -> bool {
+    ex.calls += 1;
+    let _ = state::apply_control_cmd(g_coord_test_st, cmd, ex.live_conns, 1050, out_reply);
+    return true;
+}
+
+fn make_http_req(
+    method: const u8[:],
+    url:    const u8[:],
+    auth:   const u8[:] = "",
+    body:   const u8[:] = "",
+) -> http::Request {
+    var req = http::new_request(method, url);
+    if auth.len > 0 {
+        http::set_header(req, "Authorization", auth);
+    }
+    if body.len > 0 {
+        req.body.append(body);
+    }
+    return req;
+}
+
+fn dispatch_req<Exec>(
+    method:   const u8[:],
+    url:      const u8[:],
+    auth:     const u8[:],
+    body:     const u8[:],
+    res:      http::Response&,
+    tok:      const u8[:],
+    draining: bool,
+    ex:       Exec&,
+) {
+    let req = make_http_req(method, url, auth, body);
+    control::dispatch_control_http(req, res, tok, draining, ex);
+}
+
+fn make_bearer_val(tok: const u8[:], scheme: const u8[:] = "Bearer ") -> u8[..512] {
+    var out: u8[..512] = [];
+    assert(out.try_append(scheme) && out.try_append(tok));
+    return out;
+}
+
+fn test_healthz_endpoint() {
+    var ex = RecordingExec { .. };
+    defer reset_recording_exec(ex);
+    var res = http::Response { .. };
+
+    // Active -> 200 without Authorization
+    let req_ok = make_http_req("GET", "/healthz");
+    control::dispatch_control_http(req_ok, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200);
+    assert(core::contains(res.body[..], "ok"));
+    assert(ex.calls == 0);
+
+    // Draining -> 503 without Authorization
+    control::dispatch_control_http(req_ok, res, TEST_TOKEN, true, ex);
+    assert(res.status_code == 503);
+    assert(core::contains(res.body[..], "draining"));
+    assert(ex.calls == 0);
+
+    // Wrong method on /healthz -> 405
+    let req_post = make_http_req("POST", "/healthz");
+    control::dispatch_control_http(req_post, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 405);
+    assert(ex.calls == 0);
+}
+
+fn test_bearer_auth_matrix() {
+    var ex = RecordingExec { .. };
+    defer reset_recording_exec(ex);
+    var res = http::Response { .. };
+
+    let valid_auth = make_bearer_val(TEST_TOKEN);
+    let lower_auth = make_bearer_val(TEST_TOKEN, "bearer ");
+
+    // 1-byte mutated variants (first, middle, last byte) + truncated + extended
+    var tok_first: u8[..64] = [];
+    assert(tok_first.try_set(TEST_TOKEN));
+    tok_first[0] = tok_first[0] ^ 1;
+    let bad_first = make_bearer_val(tok_first[..]);
+
+    var tok_mid: u8[..64] = [];
+    assert(tok_mid.try_set(TEST_TOKEN));
+    tok_mid[15] = tok_mid[15] ^ 1;
+    let bad_mid = make_bearer_val(tok_mid[..]);
+
+    var tok_last: u8[..64] = [];
+    assert(tok_last.try_set(TEST_TOKEN));
+    tok_last[tok_last.len - 1] = tok_last[tok_last.len - 1] ^ 1;
+    let bad_last = make_bearer_val(tok_last[..]);
+
+    let bad_short = make_bearer_val(TEST_TOKEN[..TEST_TOKEN.len - 1]);
+    var tok_long: u8[..64] = [];
+    assert(tok_long.try_set(TEST_TOKEN) && tok_long.try_push('x'));
+    let bad_long = make_bearer_val(tok_long[..]);
+
+    let endpoints_m: (const u8[:])[7] = [
+        "GET", "GET", "POST", "DELETE", "POST", "POST", "POST",
+    ];
+    let endpoints_u: (const u8[:])[7] = [
+        "/_lb/status",
+        "/metrics",
+        "/_lb/pools/api/targets",
+        "/_lb/pools/api/targets/n1",
+        "/_lb/pools/api/targets/n1/drain",
+        "/_lb/pools/api/targets/n1/weight",
+        "/_lb/reload",
+    ];
+    let endpoints_b: (const u8[:])[7] = [
+        "",
+        "",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":8081,\"weight\":10}",
+        "",
+        "{\"drain\":true}",
+        "{\"weight\":50}",
+        "",
+    ];
+
+    for i in 7 {
+        let m = endpoints_m[i];
+        let u = endpoints_u[i];
+        let b = endpoints_b[i];
+        let before = ex.calls;
+
+        // Missing header -> 401
+        dispatch_req(m, u, "", b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+
+        // Wrong scheme / empty bearer -> 401
+        dispatch_req(m, u, "Basic YWRtaW46MTIz", b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+        dispatch_req(m, u, "Bearer ", b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+
+        // 1-byte off & length off -> 401
+        dispatch_req(m, u, bad_first[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+        dispatch_req(m, u, bad_mid[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+        dispatch_req(m, u, bad_last[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+        dispatch_req(m, u, bad_short[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+        dispatch_req(m, u, bad_long[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+
+        // Exact token -> 200
+        dispatch_req(m, u, valid_auth[..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 200 && ex.calls == before + 1);
+    }
+
+    // Case-insensitive "bearer " scheme succeeds; empty configured token fails closed
+    dispatch_req("GET", "/_lb/status", lower_auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200);
+
+    let calls_before_empty = ex.calls;
+    dispatch_req("GET", "/_lb/status", "Bearer ", "", res, "", false, ex);
+    assert(res.status_code == 401 && ex.calls == calls_before_empty);
+}
+
+fn test_command_mapping_and_validation_edge_cases() {
+    var ex = RecordingExec { .. };
+    defer reset_recording_exec(ex);
+    var res = http::Response { .. };
+    let auth = make_bearer_val(TEST_TOKEN);
+
+    // 1. AddTarget parses all fields cleanly
+    let add_json = "{\"id\":\"t9\",\"host\":\"10.0.0.9\",\"port\":8443,\"weight\":42,\"use_tls\":true,\"sni_host\":\"svc.internal\"}";
+    dispatch_req("POST", "/_lb/pools/api/targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 1);
+    assert(ex.last_cmd.op == state::ControlOp.AddTarget);
+    assert(ex.last_cmd.pool_name[..] == "api");
+    assert(ex.last_cmd.target_id[..] == "t9");
+    assert(ex.last_cmd.host[..] == "10.0.0.9");
+    assert(ex.last_cmd.port == 8443);
+    assert(ex.last_cmd.weight == 42);
+    assert(ex.last_cmd.use_tls);
+    assert(ex.last_cmd.sni_host[..] == "svc.internal");
+
+    // Malformed AddTarget inputs MUST return 400 without calling exec
+    let bad_adds: (const u8[:])[10] = [
+        "",
+        "{broken",
+        "[]",
+        "{\"host\":\"127.0.0.1\",\"port\":8080}",
+        "{\"id\":\"n1\",\"port\":8080}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\"}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":0}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":65536}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":8080,\"weight\":0}",
+        "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":8080,\"weight\":1001}",
+    ];
+    for body in bad_adds {
+        dispatch_req("POST", "/_lb/pools/api/targets", auth[..], body, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 400 && ex.calls == 1);
+    }
+
+    // Wrong field types -> 400 without calling exec
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets", auth[..], "{\"id\":123,\"host\":\"127.0.0.1\",\"port\":8080}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 400 && ex.calls == 1);
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets", auth[..], "{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":\"8080\"}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 400 && ex.calls == 1);
+
+    // 2. DeleteTarget with ?force=1, ?force=true, ?force=0, missing force, and invalid ?force=bogus
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force=1", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 2);
+    assert(ex.last_cmd.op == state::ControlOp.DeleteTarget);
+    assert(ex.last_cmd.pool_name[..] == "api" && ex.last_cmd.target_id[..] == "n1" && ex.last_cmd.force);
+
+    dispatch_req(
+        "DELETE", "/_lb/pools/api/targets/n1?foo=bar&force=true#frag", auth[..], "",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 200 && ex.calls == 3 && ex.last_cmd.force);
+
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n1", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 4 && !ex.last_cmd.force);
+
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force=0", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 5 && !ex.last_cmd.force);
+
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n1?force=bogus", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 5);
+
+    // 3. SetDrain (target & global)
+    dispatch_req("POST", "/_lb/pools/api/targets/n1/drain", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 6);
+    assert(ex.last_cmd.op == state::ControlOp.SetDrain && ex.last_cmd.draining);
+
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets/n1/drain", auth[..], "{\"drain\":false}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 200 && ex.calls == 7 && !ex.last_cmd.draining);
+
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets/n1/drain", auth[..], "{\"drain\":\"yes\"}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 400 && ex.calls == 7);
+
+    dispatch_req("POST", "/_lb/drain", auth[..], "{\"drain\":true}", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 8);
+    assert(ex.last_cmd.op == state::ControlOp.SetDrain &&
+        ex.last_cmd.pool_name.len == 0 && ex.last_cmd.target_id.len == 0 && ex.last_cmd.draining);
+
+    // 4. SetWeight (1..1000)
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets/n1/weight", auth[..], "{\"weight\":777}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 200 && ex.calls == 9);
+    assert(ex.last_cmd.op == state::ControlOp.SetWeight && ex.last_cmd.weight == 777);
+
+    let bad_weights: (const u8[:])[6] = [
+        "", "{}", "{\"weight\":0}", "{\"weight\":1001}", "{\"weight\":\"50\"}", "{bad",
+    ];
+    for wb in bad_weights {
+        dispatch_req("POST", "/_lb/pools/api/targets/n1/weight", auth[..], wb, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 400 && ex.calls == 9);
+    }
+
+    // 5. ReloadConfig: empty body, {"config_path":...}, raw config JSON, and malformed JSON
+    dispatch_req("POST", "/_lb/reload", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 10);
+    assert(ex.last_cmd.op == state::ControlOp.ReloadConfig &&
+        ex.last_cmd.config_path.len == 0 && ex.last_cmd.config_json.len == 0);
+
+    dispatch_req(
+        "POST", "/_lb/reload", auth[..], "{\"config_path\":\"/etc/edge/next.json\"}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 200 && ex.calls == 11);
+    assert(ex.last_cmd.config_path[..] == "/etc/edge/next.json" && ex.last_cmd.config_json.len == 0);
+
+    let raw_reload_json = "{\"listeners\":[],\"pools\":[]}";
+    dispatch_req("POST", "/_lb/reload", auth[..], raw_reload_json, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == 12);
+    assert(ex.last_cmd.config_path.len == 0 && ex.last_cmd.config_json[..] == raw_reload_json);
+
+    dispatch_req("POST", "/_lb/reload", auth[..], "{bad", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 12);
+
+    dispatch_req("POST", "/_lb/reload", auth[..], "{}", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 12);
+
+    // 6. Unknown paths (404), wrong methods (405), invalid path segments (400), executor unavailable (503)
+    dispatch_req("GET", "/_lb/nonexistent", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 404 && ex.calls == 12);
+
+    dispatch_req("POST", "/_lb/status", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 405 && ex.calls == 12);
+
+    dispatch_req("POST", "/_lb/pools/../targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 400 && ex.calls == 12);
+
+    ex.fail_transport = true;
+    dispatch_req("GET", "/_lb/status", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 503 && ex.calls == 13);
+    ex.fail_transport = false;
+}
+
+fn test_coordinator_integration() {
+    let base_cfg = "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"control-secret-token-0123456789\"},\"pools\":[{\"name\":\"api\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19101,\"weight\":10}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"api\"}]}";
+    var cfg = config::EdgeConfig { .. };
+    defer config::reset_edge_config(cfg);
+    assert(config::parse_config_json(base_cfg, cfg));
+    assert(config::validate_config(cfg));
+
+    var ex = CoordExec { .. };
+    defer state::zeroize_coordinator_state(g_coord_test_st);
+    assert(state::init_coordinator_state(cfg, 1000, g_coord_test_st));
+
+    var res = http::Response { .. };
+    let auth = make_bearer_val(TEST_TOKEN);
+
+    dispatch_req(
+        "POST", "/_lb/pools/api/targets", auth[..],
+        "{\"id\":\"n2\",\"host\":\"127.0.0.1\",\"port\":19102,\"weight\":25}",
+        res, TEST_TOKEN, false, ex,
+    );
+    assert(res.status_code == 200);
+    assert(g_coord_test_st.pools[0].cluster.targets.len == 2);
+
+    dispatch_req("GET", "/_lb/status", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200);
+    assert(core::contains(res.body[..], "\"n2\""));
+
+    dispatch_req("GET", "/metrics", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200);
+    assert(core::contains(res.body[..], "edge_target_health{pool=\"api\",target=\"n2\"} 1"));
+
+    // Active connection conflict -> 409; ?force=1 -> 200
+    ex.live_conns = 2;
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n2", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 409);
+
+    dispatch_req("DELETE", "/_lb/pools/api/targets/n2?force=1", auth[..], "", res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200);
+    assert(g_coord_test_st.pools[0].cluster.targets.len == 1);
+}
+
+var g_ctrl_stop_calls: i64 = 0;
+
+fn stop_after_one_conn() -> bool {
+    g_ctrl_stop_calls += 1;
+    return g_ctrl_stop_calls > 1;
+}
+
+struct LiveLoopExec {
+    calls: i64 = 0,
+}
+
+fn control::exec_control_cmd(
+    ex:        LiveLoopExec&,
+    cmd:       const state::ControlCmd&,
+    out_reply: state::ControlReply&,
+) -> bool {
+    ex.calls += 1;
+    out_reply.req_id = cmd.req_id;
+    out_reply.status_code = 200;
+    let _ = out_reply.content_type.try_set("application/json");
+    out_reply.body.clear();
+    out_reply.body.append("{\"live\":true}");
+    return true;
+}
+
+fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
+    out.append("-----BEGIN ");
+    out.append(label);
+    out.append("-----\n");
+    var b64: u8[>..] = [];
+    core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        out.append(b64[pos..end]);
+        out.push('\n');
+        pos = end;
+    }
+    out.append("-----END ");
+    out.append(label);
+    out.append("-----\n");
+}
+
+fn roundtrip_loopback_ctrl(
+    lfd:     i64,
+    port:    u16,
+    cfg:     const config::ControlConfig&,
+    ex:      LiveLoopExec&,
+    raw_req: const u8[:],
+    out_rx:  u8[..4096]&,
+) {
+    out_rx.clear();
+    let cfd = net::tcp_connect("127.0.0.1", port, 4000);
+    assert(cfd > 0);
+    assert(net::tcp_send(cfd, raw_req) == raw_req.len as i32);
+
+    g_ctrl_stop_calls = 0;
+    assert(control::serve_control_listener(lfd, cfg, ex, stop_after_one_conn));
+
+    var chunk: u8[1024] = [0; 1024];
+    for _ in 8 {
+        let n = net::tcp_recv_slice(cfd, chunk[..], 2000);
+        if n <= 0 { break; }
+        assert(out_rx.try_append(chunk[..n]));
+    }
+    net::tcp_close(cfd);
+}
+
+fn test_listener_security_and_live_tcp_tls() {
+    // 1. Non-loopback bind without TLS MUST fail closed
+    var bad_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(bad_cfg.bind_host.try_set("0.0.0.0"));
+    assert(bad_cfg.bearer_token.try_set(TEST_TOKEN));
+    assert(control::listen_control_socket(bad_cfg) < 0);
+
+    var bad_ex = LiveLoopExec { .. };
+    assert(!control::run_control_listener(bad_cfg, bad_ex, stop_after_one_conn));
+
+    // 2. Short bearer token MUST fail closed
+    var short_tok_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(short_tok_cfg.bearer_token.try_set("too-short"));
+    assert(control::listen_control_socket(short_tok_cfg) < 0);
+
+    // 3. Asymmetric or missing TLS files MUST fail closed
+    var half_tls_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(half_tls_cfg.bearer_token.try_set(TEST_TOKEN));
+    assert(half_tls_cfg.tls.cert_file.try_set("build/nonexistent.crt"));
+    assert(control::listen_control_socket(half_tls_cfg) < 0);
+    assert(half_tls_cfg.tls.key_file.try_set("build/nonexistent.key"));
+    assert(control::listen_control_socket(half_tls_cfg) < 0);
+
+    // 4. Live plain HTTP/1.1 on loopback (pre-queued TCP requests in JIT mode)
+    var plain_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(plain_cfg.bind_host.try_set("127.0.0.1"));
+    assert(plain_cfg.bearer_token.try_set(TEST_TOKEN));
+    let lfd = control::listen_control_socket(plain_cfg);
+    assert(lfd > 0);
+    let port = net::tcp_getsockname_port(lfd);
+    assert(port > 0);
+
+    var ex = LiveLoopExec { .. };
+    var rx: u8[..4096] = [];
+
+    roundtrip_loopback_ctrl(
+        lfd, port, plain_cfg, ex,
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        rx,
+    );
+    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"ok\""));
+    assert(ex.calls == 0);
+
+    roundtrip_loopback_ctrl(
+        lfd, port, plain_cfg, ex,
+        "GET /_lb/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        rx,
+    );
+    assert(core::starts_with(rx[..], "HTTP/1.1 401 Unauthorized\r\n"));
+    assert(ex.calls == 0);
+
+    var auth_req: u8[..512] = [];
+    assert(auth_req.try_append("GET /_lb/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer "));
+    assert(auth_req.try_append(TEST_TOKEN));
+    assert(auth_req.try_append("\r\nConnection: close\r\n\r\n"));
+    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, auth_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"live\":true"));
+    assert(ex.calls == 1);
+
+    // Oversize header (> 8192) returns 431 cleanly
+    var big_hdr_req: u8[>..] = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+    for _ in 8500 { big_hdr_req.push('a'); }
+    big_hdr_req.append("\r\n\r\n");
+    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_hdr_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 431 "));
+    assert(ex.calls == 1);
+
+    net::tcp_close(lfd);
+
+    // 5. Valid TLS cert+key files pass security validation and bind TLS control socket
+    let _ = make_dir("build");
+    let cert_path = "build/test_ctrl_tls.crt";
+    let key_path = "build/test_ctrl_tls.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+
+    let seed: u8[32] = [0x5A; 32];
+    var cert_der: u8[..2048] = [];
+    assert(tls::build_test_ed25519_cert_der(seed, "localhost", "localhost", "127.0.0.1", cert_der));
+    var cert_pem: u8[>..] = [];
+    append_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    var key_der: u8[>..] = [
+        0x30, 0x2E, 0x02, 0x01, 0x00,
+        0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+        0x04, 0x22, 0x04, 0x20,
+    ];
+    for i in 32 { key_der.push(seed[i]); }
+    var key_pem: u8[>..] = [];
+    append_pem_block("PRIVATE KEY", key_der[..], key_pem);
+    core::secure_zeroize_slice(key_der[..]);
+    assert(write_file(cert_path, cert_pem[..]));
+    assert(write_file(key_path, key_pem[..]));
+    core::secure_zeroize_slice(key_pem[..]);
+
+    var tls_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(tls_cfg.bind_host.try_set("127.0.0.1"));
+    assert(tls_cfg.bearer_token.try_set(TEST_TOKEN));
+    assert(tls_cfg.tls.cert_file.try_set(cert_path));
+    assert(tls_cfg.tls.key_file.try_set(key_path));
+
+    let tls_lfd = control::listen_control_socket(tls_cfg);
+    assert(tls_lfd > 0);
+    net::tcp_close(tls_lfd);
+}
+
+fn main() {
+    test_healthz_endpoint();
+    test_bearer_auth_matrix();
+    test_command_mapping_and_validation_edge_cases();
+    test_coordinator_integration();
+    test_listener_security_and_live_tcp_tls();
+    print("EDGE_CONTROL_OK\n");
+}

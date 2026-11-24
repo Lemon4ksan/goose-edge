@@ -26,10 +26,11 @@ test:
     goose --offline --cc gcc tests/lit/verify_config.goose
     goose --offline --cc gcc tests/lit/verify_router.goose
     goose --offline --cc gcc tests/lit/verify_state_coordinator.goose
+    goose --offline --cc gcc tests/lit/verify_control_api.goose
 
 [windows]
 test:
-    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose --offline --cc $cc tests/lit/verify_config.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_router.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_state_coordinator.goose
+    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose --offline --cc $cc tests/lit/verify_config.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_router.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_state_coordinator.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_control_api.goose
 
 # Build the goose-edge gateway binary into build/
 [unix]
