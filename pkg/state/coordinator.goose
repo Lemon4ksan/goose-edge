@@ -24,7 +24,10 @@ fn parse_leaf_cert_expiry_unix(cert_pem: const u8[:]) -> i64, bool {
         guard tls::pem_next_block(cert_pem, idx, label, der) else { return 0, false; }
         if label[..] == "CERTIFICATE" {
             var parsed = tls::ParsedCert { .. };
-            guard tls::parse_x509_certificate(der[..], parsed) else { return 0, false; }
+            guard tls::parse_x509_certificate(der[..], parsed) &&
+                parsed.validity_not_after > 0 else {
+                return 0, false;
+            }
             return parsed.validity_not_after, true;
         }
     }
@@ -70,15 +73,33 @@ fn upsert_sni_cert_storage(
         key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
         return false;
     }
+
+    let norm_domain = if is_default { "" } else { tls::x509_strip_trailing_dot(domain) };
     if !is_default {
-        guard server::add_sni_registry_entry(st.sni, domain, cert_pem, key_pem) else {
+        guard norm_domain.len > 0 && norm_domain.len <= 255 else { return false; }
+    }
+    let expiry, ok_leaf = parse_leaf_cert_expiry_unix(cert_pem);
+    guard ok_leaf else { return false; }
+
+    let existing = find_sni_meta_index(st.sni_certs[..], norm_domain, listener_idx, is_default);
+    if existing < 0 {
+        guard st.sni_certs.len < MAX_SNI_CERT_ENTRIES else { return false; }
+    }
+
+    var meta = SniCertMeta {
+        not_after_unix: expiry,
+        listener_idx:   listener_idx,
+        is_default:     is_default,
+        from_acme:      from_acme,
+        ..
+    };
+    guard meta.domain.try_set(norm_domain) else { return false; }
+
+    if !is_default {
+        guard server::add_sni_registry_entry(st.sni, norm_domain, cert_pem, key_pem) else {
             return false;
         }
     }
-
-    let expiry, has_expiry = parse_leaf_cert_expiry_unix(cert_pem);
-    let not_after = if has_expiry { expiry } else { 0 };
-    let existing = find_sni_meta_index(st.sni_certs[..], domain, listener_idx, is_default);
 
     let cert_off = st.sni_cert_arena.len;
     st.sni_cert_arena.append(cert_pem);
@@ -92,30 +113,15 @@ fn upsert_sni_cert_storage(
         slot.cert_len = cert_pem.len;
         slot.key_off = key_off;
         slot.key_len = key_pem.len;
-        slot.not_after_unix = not_after;
+        slot.not_after_unix = expiry;
         slot.from_acme = from_acme;
         return true;
     }
 
-    guard st.sni_certs.len < MAX_SNI_CERT_ENTRIES else {
-        zeroize_arena_span(st.sni_key_arena, key_off, key_pem.len);
-        return false;
-    }
-    var meta = SniCertMeta {
-        cert_off:       cert_off,
-        cert_len:       cert_pem.len,
-        key_off:        key_off,
-        key_len:        key_pem.len,
-        not_after_unix: not_after,
-        listener_idx:   listener_idx,
-        is_default:     is_default,
-        from_acme:      from_acme,
-        ..
-    };
-    guard meta.domain.try_set(domain) else {
-        zeroize_arena_span(st.sni_key_arena, key_off, key_pem.len);
-        return false;
-    }
+    meta.cert_off = cert_off;
+    meta.cert_len = cert_pem.len;
+    meta.key_off = key_off;
+    meta.key_len = key_pem.len;
     st.sni_certs.push(meta);
     return true;
 }
@@ -128,8 +134,11 @@ fn load_pem_pair_from_disk(
     listener_idx: i32,
     is_default:   bool,
 ) -> bool {
-    guard cert_path.len > 0 && key_path.len > 0 else { return true; }
-    guard file_exists(cert_path) && file_exists(key_path) else { return true; }
+    if is_default && cert_path.len == 0 && key_path.len == 0 {
+        return true;
+    }
+    guard cert_path.len > 0 && key_path.len > 0 else { return false; }
+    guard file_exists(cert_path) && file_exists(key_path) else { return false; }
 
     var cert_raw: u8[>..] = [];
     var key_raw:  u8[>..] = [];
@@ -139,8 +148,6 @@ fn load_pem_pair_from_disk(
         cert_raw.clear();
     };
     guard read_file(cert_path, cert_raw) && read_file(key_path, key_raw) else { return false; }
-    let _, ok_leaf = parse_leaf_cert_expiry_unix(cert_raw[..]);
-    guard ok_leaf else { return false; }
     return upsert_sni_cert_storage(
         st, domain, cert_raw[..], key_raw[..], listener_idx, is_default, false,
     );

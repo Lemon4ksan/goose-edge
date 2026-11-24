@@ -299,13 +299,19 @@ inline fn unpack_word_le(word: u64, take: i64, out: u8[>..]&) {
     }
 }
 
+inline fn scrub_payload_buf(buf: u8[>..]&) {
+    if buf.len > 0 {
+        core::secure_zeroize_slice(buf[..]);
+    }
+    buf.clear();
+}
+
 fn pop_word_in_flight(ring: const core::SpscRing&, out_word: u64&) -> bool {
     for spin in 1024 {
         if core::spsc_pop(ring, out_word) { return true; }
         let _ = spin;
     }
-    for _ in 50 {
-        guard ring.is_open else { return false; }
+    for _ in 250 {
         sleep_ms(1);
         if core::spsc_pop(ring, out_word) { return true; }
     }
@@ -313,7 +319,8 @@ fn pop_word_in_flight(ring: const core::SpscRing&, out_word: u64&) -> bool {
 }
 
 // Packs `[tag: u32, payload_len: u32]` followed by 8-byte-padded little-endian payload words
-// into `ring`. Never pushes a partial frame when free capacity is insufficient.
+// into `ring`. Never pushes a partial frame when free capacity is insufficient; pushes all words
+// in a single burst so a concurrent consumer finishing an in-flight frame can drain cleanly.
 //
 // Example:
 //   tag = 1, payload = "hello"
@@ -344,7 +351,7 @@ fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8
 }
 
 // Receives one framed message from `ring` into `out_tag` and `out_payload`.
-// Returns false and clears `out_payload` if empty or malformed.
+// Scrubs and clears `out_payload` on entry and on any framing failure.
 //
 // Example:
 //   ring contains [header(1, 5), "hello\0\0\0"]
@@ -355,8 +362,9 @@ fn spsc_try_recv_framed_msg(
     out_payload: u8[>..]&,
 ) -> bool {
     out_tag = 0;
-    out_payload.clear();
+    scrub_payload_buf(out_payload);
     guard ring.is_open && ring.handle != 0 else { return false; }
+    guard core::spsc_count(ring) >= 1 else { return false; }
 
     var hdr_word: u64 = 0;
     guard core::spsc_pop(ring, hdr_word) else { return false; }
@@ -368,27 +376,32 @@ fn spsc_try_recv_framed_msg(
     let data_words = ((payload_len as u64) + 7) >> 3;
     guard core::add_sat_u64(1, data_words) <= ring.capacity else { return false; }
 
+    var committed = false;
+    defer if !committed {
+        out_tag = 0;
+        scrub_payload_buf(out_payload);
+    };
+
     var rem = payload_len as i64;
     var w_idx: u64 = 0;
     while w_idx < data_words {
         var word: u64 = 0;
-        guard pop_word_in_flight(ring, word) else {
-            out_payload.clear();
-            return false;
-        }
+        guard pop_word_in_flight(ring, word) else { return false; }
         let take = min(rem, 8);
         unpack_word_le(word, take, out_payload);
         rem = core::sub_sat_i64(rem, take);
         w_idx = core::add_sat_u64(w_idx, 1);
     }
     out_tag = tag;
+    committed = true;
     return true;
 }
 
 fn sync_snapshot_sni(snap: RuntimeSnapshot&) -> bool {
     server::clear_sni_registry(snap.sni);
     for &meta in snap.sni_certs {
-        if meta.is_default || meta.domain.len == 0 { continue; }
+        if meta.is_default { continue; }
+        guard meta.domain.len > 0 else { return false; }
         let c_end = core::add_sat_i64(meta.cert_off, meta.cert_len);
         let k_end = core::add_sat_i64(meta.key_off, meta.key_len);
         guard meta.cert_off >= 0 && meta.cert_len > 0 && c_end <= snap.sni_cert_arena.len &&
@@ -407,12 +420,13 @@ fn sync_snapshot_sni(snap: RuntimeSnapshot&) -> bool {
     return true;
 }
 
-fn resolve_snapshot_route_pools(out: RuntimeSnapshot&) {
+fn resolve_snapshot_route_pools(out: RuntimeSnapshot&) -> bool {
     out.route_pool_indices.clear();
     for &rt in out.routes {
         let p_idx = find_snapshot_pool_index(out, rt.pool[..]);
-        let _ = out.route_pool_indices.try_push(p_idx);
+        guard out.route_pool_indices.try_push(p_idx) else { return false; }
     }
+    return true;
 }
 
 // Builds an immutable worker `RuntimeSnapshot` from `st` and populates `out.sni`
@@ -444,7 +458,7 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
     for &rt in st.routes {
         out.routes.push(rt);
     }
-    resolve_snapshot_route_pools(out);
+    guard resolve_snapshot_route_pools(out) else { return false; }
 
     for &sc in st.sni_certs {
         out.sni_certs.push(sc);
@@ -663,9 +677,12 @@ inline fn encode_snapshot_sni_certs(b: core::ByteBuilder&, snap: const RuntimeSn
     for &meta in snap.sni_certs {
         let c_end = core::add_sat_i64(meta.cert_off, meta.cert_len);
         let k_end = core::add_sat_i64(meta.key_off, meta.key_len);
-        guard meta.cert_off >= 0 && meta.cert_len >= 0 && c_end <= snap.sni_cert_arena.len &&
-            meta.key_off >= 0 && meta.key_len >= 0 && k_end <= snap.sni_key_arena.len else {
+        guard meta.cert_off >= 0 && meta.cert_len > 0 && c_end <= snap.sni_cert_arena.len &&
+            meta.key_off >= 0 && meta.key_len > 0 && k_end <= snap.sni_key_arena.len else {
             return false;
+        }
+        if !meta.is_default {
+            guard meta.domain.len > 0 else { return false; }
         }
         guard put_str_u16(b, meta.domain[..]) else { return false; }
         b.put_u32(meta.listener_idx as! u32);
@@ -816,6 +833,53 @@ inline fn decode_snapshot_target(c: core::ByteCursor&, p: SnapshotPool&) -> bool
     return p.target_ids.try_push(tid) && p.cluster.targets.try_push(tgt);
 }
 
+inline fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: SnapshotPool&) -> u16, bool {
+    let mf_u, ok_mf = c.read_u32();
+    let mc_u, ok_mc = c.read_u32();
+    let co_b, ok_co = c.read_u8();
+    let rr_u, ok_rr = c.read_u32();
+    let rng_u, ok_rng = read_u64_be(c);
+    let t_conn, ok_tc = read_u64_be(c);
+    let t_read, ok_tr = read_u64_be(c);
+    let t_write, ok_tw = read_u64_be(c);
+    let t_idle, ok_ti = read_u64_be(c);
+    guard ok_mf && ok_mc && ok_co && ok_rr && ok_rng &&
+        ok_tc && ok_tr && ok_tw && ok_ti else {
+        return 0, false;
+    }
+    p.cluster.max_fails = mf_u as! i32;
+    p.max_conns_per_target = mc_u as! i32;
+    p.cluster.circuit_open = co_b != 0;
+    p.cluster.rr_index = rr_u as! i32;
+    p.cluster.rng_state = rng_u;
+    p.timeouts = config::PoolTimeouts {
+        connect_ms: t_conn,
+        read_ms:    t_read,
+        write_ms:   t_write,
+        idle_ms:    t_idle,
+    };
+
+    let hc_en, ok_he = c.read_u8();
+    guard ok_he && read_str_u8_into(c, p.health_check.path) else { return 0, false; }
+    let hc_iv, ok_hi = read_u64_be(c);
+    let hc_to, ok_ht = read_u64_be(c);
+    let hc_hs, ok_hh = c.read_u32();
+    let hc_uh, ok_hu = c.read_u32();
+    let hc_st, ok_hx = c.read_u16();
+    let t_cnt, ok_tn = c.read_u16();
+    guard ok_hi && ok_ht && ok_hh && ok_hu && ok_hx && ok_tn &&
+        t_cnt <= config::MAX_TARGETS_PER_POOL else {
+        return 0, false;
+    }
+    p.health_check.enabled = hc_en != 0;
+    p.health_check.interval_ms = hc_iv;
+    p.health_check.timeout_ms = hc_to;
+    p.health_check.healthy_threshold = hc_hs;
+    p.health_check.unhealthy_threshold = hc_uh;
+    p.health_check.expected_status = hc_st;
+    return t_cnt, true;
+}
+
 inline fn decode_snapshot_pool(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
     guard out.pools.len < config::MAX_POOLS else { return false; }
     out.pools.push(SnapshotPool { .. });
@@ -832,49 +896,8 @@ inline fn decode_snapshot_pool(c: core::ByteCursor&, out: RuntimeSnapshot&) -> b
     p.cluster.policy = pol;
     p.hash_key.kind = hk;
 
-    let mf_u, ok_mf = c.read_u32();
-    let mc_u, ok_mc = c.read_u32();
-    let co_b, ok_co = c.read_u8();
-    let rr_u, ok_rr = c.read_u32();
-    let rng_u, ok_rng = read_u64_be(c);
-    let t_conn, ok_tc = read_u64_be(c);
-    let t_read, ok_tr = read_u64_be(c);
-    let t_write, ok_tw = read_u64_be(c);
-    let t_idle, ok_ti = read_u64_be(c);
-    guard ok_mf && ok_mc && ok_co && ok_rr && ok_rng &&
-        ok_tc && ok_tr && ok_tw && ok_ti else {
-        return false;
-    }
-    p.cluster.max_fails = mf_u as! i32;
-    p.max_conns_per_target = mc_u as! i32;
-    p.cluster.circuit_open = co_b != 0;
-    p.cluster.rr_index = rr_u as! i32;
-    p.cluster.rng_state = rng_u;
-    p.timeouts = config::PoolTimeouts {
-        connect_ms: t_conn,
-        read_ms:    t_read,
-        write_ms:   t_write,
-        idle_ms:    t_idle,
-    };
-
-    let hc_en, ok_he = c.read_u8();
-    guard ok_he && read_str_u8_into(c, p.health_check.path) else { return false; }
-    let hc_iv, ok_hi = read_u64_be(c);
-    let hc_to, ok_ht = read_u64_be(c);
-    let hc_hs, ok_hh = c.read_u32();
-    let hc_uh, ok_hu = c.read_u32();
-    let hc_st, ok_hx = c.read_u16();
-    let t_cnt, ok_tn = c.read_u16();
-    guard ok_hi && ok_ht && ok_hh && ok_hu && ok_hx && ok_tn &&
-        t_cnt <= config::MAX_TARGETS_PER_POOL else {
-        return false;
-    }
-    p.health_check.enabled = hc_en != 0;
-    p.health_check.interval_ms = hc_iv;
-    p.health_check.timeout_ms = hc_to;
-    p.health_check.healthy_threshold = hc_hs;
-    p.health_check.unhealthy_threshold = hc_uh;
-    p.health_check.expected_status = hc_st;
+    let t_cnt, ok_meta = decode_pool_timeouts_and_hc(c, p);
+    guard ok_meta else { return false; }
 
     for _ in (t_cnt as i64) {
         guard decode_snapshot_target(c, p) else { return false; }
@@ -909,6 +932,8 @@ inline fn decode_snapshot_route(c: core::ByteCursor&, out: RuntimeSnapshot&) -> 
     guard ok_ph && ok_ws && ok_db && ok_mb && ok_re && ok_rr && ok_rb && ok_rt && ok_pi else {
         return false;
     }
+    let pid = pid_u as! i32;
+    guard pid == -1 || (pid >= 0 && pid < out.pools.len) else { return false; }
     rt.preserve_host = ph != 0;
     rt.allow_websocket = ws != 0;
     rt.disable_response_buffering = db != 0;
@@ -919,7 +944,7 @@ inline fn decode_snapshot_route(c: core::ByteCursor&, out: RuntimeSnapshot&) -> 
         burst:   rl_bst,
     };
     rt.retry_idempotent_on_connect_fail = ret;
-    return out.route_pool_indices.try_push(pid_u as! i32);
+    return out.route_pool_indices.try_push(pid);
 }
 
 inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
@@ -936,14 +961,21 @@ inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: RuntimeSnapshot&)
         let cert_pem, ok_cp = c.read_u24_prefixed();
         let key_pem, ok_kp = c.read_u24_prefixed();
         guard ok_cp && ok_kp &&
-            cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
-            key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
+            cert_pem.len > 0 && cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
+            key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
             return false;
         }
         meta.listener_idx = l_idx_u as! i32;
         meta.is_default = is_def_b != 0;
         meta.from_acme = acme_b != 0;
         meta.not_after_unix = exp_u as! i64;
+        if meta.is_default {
+            guard meta.listener_idx >= 0 && meta.listener_idx < out.listeners.len else {
+                return false;
+            }
+        } else {
+            guard meta.domain.len > 0 else { return false; }
+        }
         meta.cert_off = out.sni_cert_arena.len;
         meta.cert_len = cert_pem.len;
         out.sni_cert_arena.append(cert_pem);
@@ -955,17 +987,7 @@ inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: RuntimeSnapshot&)
     return sync_snapshot_sni(out);
 }
 
-// Decodes a serialized snapshot payload into `out` and populates worker-local `out.sni`.
-// On any framing, range, or SNI error, rolls back and zeroizes `out`.
-//
-// Example:
-//   decode_runtime_snapshot(wire_bytes, worker_snap) -> true
-fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
-    zeroize_runtime_snapshot(out);
-    var committed = false;
-    defer if !committed { zeroize_runtime_snapshot(out); };
-
-    var c = core::cursor_from(raw);
+inline fn decode_snapshot_header_and_runtime(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
     let magic, ok_m = c.read_u32();
     let fmt_ver, ok_fv = c.read_u16();
     let cfg_ver, ok_cv = read_u64_be(c);
@@ -988,11 +1010,37 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     out.runtime.drain_timeout_sec = dts_u as! i32;
     out.runtime.max_header_bytes = mhb_u as! i64;
     out.runtime.trust_xff = xff_b != 0;
-    guard read_str_u8_into(c, out.runtime.via_pseudonym) &&
+    return read_str_u8_into(c, out.runtime.via_pseudonym) &&
         read_str_u8_into(c, out.runtime.log_level) &&
-        read_str_u16_into(c, out.runtime.log_path) else {
-        return false;
+        read_str_u16_into(c, out.runtime.log_path);
+}
+
+inline fn decode_snapshot_acme_challenges(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+    let ch_cnt, ok_cc = c.read_u16();
+    guard ok_cc && ch_cnt <= MAX_ACME_CHALLENGES else { return false; }
+    for _ in (ch_cnt as i64) {
+        var ch = auth::AcmeChallenge { .. };
+        guard read_str_u8_into(c, ch.token) &&
+            read_str_u16_into(c, ch.key_auth) &&
+            out.acme_challenges.try_push(ch) else {
+            return false;
+        }
     }
+    return true;
+}
+
+// Decodes a serialized snapshot payload into `out` and populates worker-local `out.sni`.
+// On any framing, range, or SNI error, rolls back and zeroizes `out`.
+//
+// Example:
+//   decode_runtime_snapshot(wire_bytes, worker_snap) -> true
+fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
+    zeroize_runtime_snapshot(out);
+    var committed = false;
+    defer if !committed { zeroize_runtime_snapshot(out); };
+
+    var c = core::cursor_from(raw);
+    guard decode_snapshot_header_and_runtime(c, out) else { return false; }
 
     let l_cnt, ok_lc = c.read_u16();
     guard ok_lc && l_cnt <= config::MAX_LISTENERS else { return false; }
@@ -1012,17 +1060,7 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
         guard decode_snapshot_route(c, out) else { return false; }
     }
 
-    let ch_cnt, ok_cc = c.read_u16();
-    guard ok_cc && ch_cnt <= MAX_ACME_CHALLENGES else { return false; }
-    for _ in (ch_cnt as i64) {
-        var ch = auth::AcmeChallenge { .. };
-        guard read_str_u8_into(c, ch.token) &&
-            read_str_u16_into(c, ch.key_auth) &&
-            out.acme_challenges.try_push(ch) else {
-            return false;
-        }
-    }
-
+    guard decode_snapshot_acme_challenges(c, out) else { return false; }
     guard decode_snapshot_sni_certs(c, out) else { return false; }
     guard c.buf.len == 0 else { return false; }
     committed = true;

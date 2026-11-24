@@ -274,6 +274,29 @@ fn test_control_mutations_and_metrics() {
     assert(reply.status_code == 200 && st.config_version == 7);
     assert(!st.pools[0].cluster.targets[0].draining);
 
+    // Global SetDrain (empty pool_name & target_id) toggles st.is_draining, snapshot, and metrics
+    var global_drain = state::ControlCmd {
+        op:       state::ControlOp.SetDrain,
+        draining: true,
+        ..
+    };
+    assert(state::apply_control_cmd(st, global_drain, 0, 1011, reply));
+    assert(reply.status_code == 200 && st.config_version == 8 && st.is_draining);
+    assert(state::build_runtime_snapshot(st, snap_tx));
+    assert(snap_tx.is_draining);
+    var drain_wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap_tx, drain_wire));
+    assert(state::decode_runtime_snapshot(drain_wire[..], snap_rx));
+    assert(snap_rx.is_draining);
+    state::render_prometheus_metrics(st, 1011, prom);
+    assert(core::contains(prom[..], "edge_gateway_draining 1"));
+
+    global_drain.draining = false;
+    assert(state::apply_control_cmd(st, global_drain, 0, 1011, reply));
+    assert(reply.status_code == 200 && st.config_version == 9 && !st.is_draining);
+    state::render_prometheus_metrics(st, 1011, prom);
+    assert(core::contains(prom[..], "edge_gateway_draining 0"));
+
     // 6. SetWeight validation (1..1000) and rejection of 0 / 1001
     var w_cmd = state::ControlCmd {
         op:     state::ControlOp.SetWeight,
@@ -283,16 +306,16 @@ fn test_control_mutations_and_metrics() {
     assert(w_cmd.pool_name.try_set("app"));
     assert(w_cmd.target_id.try_set("n2"));
     assert(state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
-    assert(reply.status_code == 200 && st.config_version == 8);
+    assert(reply.status_code == 200 && st.config_version == 10);
     assert(st.pools[0].cluster.targets[1].weight == 250);
 
     w_cmd.weight = 0;
     assert(!state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
-    assert(reply.status_code == 400 && st.config_version == 8);
+    assert(reply.status_code == 400 && st.config_version == 10);
 
     w_cmd.weight = 1001;
     assert(!state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
-    assert(reply.status_code == 400 && st.config_version == 8);
+    assert(reply.status_code == 400 && st.config_version == 10);
     assert(st.pools[0].cluster.targets[1].weight == 250);
 
     // 7. DeleteTarget: 409 when live_target_conns == 1 && !force, 200 when 0 or force
@@ -304,11 +327,11 @@ fn test_control_mutations_and_metrics() {
     assert(del_cmd.pool_name.try_set("app"));
     assert(del_cmd.target_id.try_set("n1"));
     assert(!state::apply_control_cmd(st, del_cmd, 1, 1013, reply));
-    assert(reply.status_code == 409 && st.config_version == 8);
+    assert(reply.status_code == 409 && st.config_version == 10);
     assert(st.pools[0].cluster.targets.len == 2);
 
     assert(state::apply_control_cmd(st, del_cmd, 0, 1014, reply));
-    assert(reply.status_code == 200 && st.config_version == 9);
+    assert(reply.status_code == 200 && st.config_version == 11);
     assert(st.pools[0].cluster.targets.len == 1);
     assert(st.pools[0].health_checker.slots.len == 1);
     assert(st.pools[0].health_checker.slots[0].target_idx == 0);
@@ -317,31 +340,38 @@ fn test_control_mutations_and_metrics() {
     // Add n3 and delete with force == true while live_target_conns == 3
     assert(add_cmd.target_id.try_set("n3"));
     assert(state::apply_control_cmd(st, add_cmd, 0, 1015, reply));
-    assert(st.pools[0].cluster.targets.len == 2 && st.config_version == 10);
+    assert(st.pools[0].cluster.targets.len == 2 && st.config_version == 12);
     assert(del_cmd.target_id.try_set("n3"));
     del_cmd.force = true;
     assert(state::apply_control_cmd(st, del_cmd, 3, 1016, reply));
-    assert(reply.status_code == 200 && st.config_version == 11);
+    assert(reply.status_code == 200 && st.config_version == 13);
     assert(st.pools[0].cluster.targets.len == 1);
 
     // 8. ReloadConfig: invalid JSON / invalid semantic config returns 400 and keeps state
     var bad_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(bad_reload.config_json.try_set("{broken json"));
     assert(!state::apply_control_cmd(st, bad_reload, 0, 1017, reply));
-    assert(reply.status_code == 400 && st.config_version == 11);
+    assert(reply.status_code == 400 && st.config_version == 13);
     assert(st.pools[0].name[..] == "app");
 
     let bad_sem_cfg = "{\"listeners\":[],\"control\":{\"bearer_token\":\"short\"},\"pools\":[],\"routes\":[]}";
     assert(bad_reload.config_json.try_set(bad_sem_cfg));
     assert(!state::apply_control_cmd(st, bad_reload, 0, 1018, reply));
-    assert(reply.status_code == 400 && st.config_version == 11);
+    assert(reply.status_code == 400 && st.config_version == 13);
+    assert(st.pools[0].name[..] == "app" && st.pools[0].target_ids[0][..] == "n2");
+
+    // ReloadConfig with missing TLS cert/key files on disk must fail closed (400)
+    let missing_cert_cfg = "{\"listeners\":[{\"name\":\"https-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,\"protocol\":\"https\",\"tls\":{\"cert_file\":\"build/does_not_exist_999.crt\",\"key_file\":\"build/does_not_exist_999.key\"}}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"newp\",\"targets\":[{\"id\":\"x1\",\"host\":\"127.0.0.1\",\"port\":19005}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"newp\"}]}";
+    assert(bad_reload.config_json.try_set(missing_cert_cfg));
+    assert(!state::apply_control_cmd(st, bad_reload, 0, 1018, reply));
+    assert(reply.status_code == 400 && st.config_version == 13);
     assert(st.pools[0].name[..] == "app" && st.pools[0].target_ids[0][..] == "n2");
 
     // Valid ReloadConfig replaces pools, preserves ACME SNI cert, and bumps config_version
     var good_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(good_reload.config_json.try_set(reloaded_config_json()));
     assert(state::apply_control_cmd(st, good_reload, 0, 1019, reply));
-    assert(reply.status_code == 200 && st.config_version == 12);
+    assert(reply.status_code == 200 && st.config_version == 14);
     assert(st.pools[0].name[..] == "v2pool" && st.pools[0].target_ids[0][..] == "b1");
     let preserved_sni, ok_pres = server::resolve_sni_registry(st.sni, "api.example.test");
     assert(ok_pres && preserved_sni.cert_pem.len > 0);
@@ -354,12 +384,12 @@ fn test_control_mutations_and_metrics() {
     var path_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(path_reload.config_path.try_set(reload_path));
     assert(state::apply_control_cmd(st, path_reload, 0, 1020, reply));
-    assert(reply.status_code == 200 && st.config_version == 13);
+    assert(reply.status_code == 200 && st.config_version == 15);
     assert(st.pools[0].name[..] == "app" && st.config_path[..] == reload_path);
 
     var sighup_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(state::apply_control_cmd(st, sighup_reload, 0, 1021, reply));
-    assert(reply.status_code == 200 && st.config_version == 14);
+    assert(reply.status_code == 200 && st.config_version == 16);
 }
 
 fn test_active_health_stepping() {
@@ -486,6 +516,114 @@ fn test_disk_certs_and_snapshot_default_cert() {
     assert(ok_def && def_creds.cert_pem == def_cert[..] && def_creds.key_pem == def_key[..]);
     let wild_creds, ok_wild = server::resolve_sni_registry(snap.sni, "edge.wild.example.test");
     assert(ok_wild && wild_creds.cert_pem == sni_cert[..] && wild_creds.key_pem == sni_key[..]);
+
+    // Missing disk cert/key paths must fail init_coordinator_state
+    var missing_cfg = config::EdgeConfig { .. };
+    var missing_l = config::ListenerConfig {
+        name:      "https-missing",
+        bind_port: 8444,
+        protocol:  config::ListenerProtocol.Https,
+        ..
+    };
+    assert(missing_l.tls.cert_file.try_set("build/nonexistent_cert_999.crt"));
+    assert(missing_l.tls.key_file.try_set("build/nonexistent_key_999.key"));
+    missing_cfg.listeners.push(missing_l);
+    var bad_st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(bad_st);
+    assert(!state::init_coordinator_state(missing_cfg, 3000, bad_st));
+}
+
+fn test_sni_trailing_dot_and_capacity_rollback() {
+    let _ = make_dir("build");
+    let cert_path = "build/test_cap_def.crt";
+    let key_path = "build/test_cap_def.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+
+    var def_cert: u8[>..]    = [];
+    var def_key:  u8[..8192] = [];
+    let seed0: u8[32] = [0x12; 32];
+    build_test_ed25519_pem_pair(seed0, "def.example.test", def_cert, def_key);
+    assert(write_file(cert_path, def_cert[..]));
+    assert(write_file(key_path, def_key[..]));
+
+    var cfg = config::EdgeConfig { .. };
+    var l = config::ListenerConfig {
+        name:      "https-cap",
+        bind_port: 8445,
+        protocol:  config::ListenerProtocol.Https,
+        ..
+    };
+    assert(l.tls.cert_file.try_set(cert_path));
+    assert(l.tls.key_file.try_set(key_path));
+    cfg.listeners.push(l);
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 4000, st));
+    assert(st.sni_certs.len == 1 && server::sni_registry_count(st.sni) == 0);
+
+    // Non-X.509 garbage cert PEM must be rejected cleanly on InstallSniCert
+    var bad_ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(bad_ev.domain.try_set("bad.example.test"));
+    assert(bad_ev.cert_pem.try_set("NOT-A-VALID-CERT-PEM"));
+    assert(bad_ev.key_pem.try_set(def_key[..]));
+    assert(!state::apply_acme_event(st, bad_ev));
+    assert(st.sni_certs.len == 1 && server::sni_registry_count(st.sni) == 0);
+
+    // Trailing-dot deduplication: "dup.example.test." then "dup.example.test" updates in place
+    var ev_dot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_dot.domain.try_set("dup.example.test."));
+    let seed_a: u8[32] = [0x41; 32];
+    build_test_ed25519_pem_pair(seed_a, "dup.example.test", ev_dot.cert_pem, ev_dot.key_pem);
+    assert(state::apply_acme_event(st, ev_dot));
+    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
+    assert(st.sni_certs[1].domain[..] == "dup.example.test");
+
+    var ev_nodot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_nodot.domain.try_set("dup.example.test"));
+    let seed_b: u8[32] = [0x42; 32];
+    build_test_ed25519_pem_pair(seed_b, "dup.example.test", ev_nodot.cert_pem, ev_nodot.key_pem);
+    assert(state::apply_acme_event(st, ev_nodot));
+    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
+    let resolved_dup, ok_dup = server::resolve_sni_registry(st.sni, "dup.example.test");
+    assert(ok_dup && resolved_dup.cert_pem == ev_nodot.cert_pem[..]);
+
+    // Fill remaining 62 SNI slots (1 default + 63 SNI = 64 total MAX_SNI_CERT_ENTRIES)
+    for idx in 62 {
+        var ev_i = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+        var dom: u8[>..] = [];
+        dom.append("host");
+        idx.format_i64_dec(dom);
+        dom.append(".example.test");
+        assert(ev_i.domain.try_set(dom[..]));
+        assert(ev_i.cert_pem.try_set(ev_nodot.cert_pem[..]));
+        assert(ev_i.key_pem.try_set(ev_nodot.key_pem[..]));
+        assert(state::apply_acme_event(st, ev_i));
+    }
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+
+    // 65th entry MUST fail before mutating st.sni, keeping st.sni_certs and st.sni in sync
+    let ver_before = st.config_version;
+    var ev_over = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_over.domain.try_set("overflow.example.test"));
+    assert(ev_over.cert_pem.try_set(ev_nodot.cert_pem[..]));
+    assert(ev_over.key_pem.try_set(ev_nodot.key_pem[..]));
+    assert(!state::apply_acme_event(st, ev_over));
+    assert(st.config_version == ver_before);
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    let _, ok_over = server::resolve_sni_registry(st.sni, "overflow.example.test");
+    assert(!ok_over);
+
+    // Updating an existing entry at capacity still succeeds
+    assert(state::apply_acme_event(st, ev_dot));
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    state::zeroize_acme_event(bad_ev);
+    state::zeroize_acme_event(ev_dot);
+    state::zeroize_acme_event(ev_nodot);
+    state::zeroize_acme_event(ev_over);
 }
 
 fn main() {
@@ -493,5 +631,6 @@ fn main() {
     test_control_mutations_and_metrics();
     test_active_health_stepping();
     test_disk_certs_and_snapshot_default_cert();
+    test_sni_trailing_dot_and_capacity_rollback();
     print("EDGE_STATE_OK\n");
 }
