@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: Apache-2.0
+// RUN: goose --offline %s | %FileCheck %s
+// CHECK: EDGE_ROUTER_OK
+
+import std;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import config from "../../pkg/config";
+import router from "../../pkg/router";
+
+fn make_route(
+    name:         const u8[:],
+    host:         const u8[:],
+    path_prefix:  const u8[:],
+    strip_prefix: const u8[:],
+    pool:         const u8[:],
+) -> config::RouteConfig {
+    var rt = config::RouteConfig { .. };
+    assert(rt.name.try_set(name));
+    assert(rt.host.try_set(host));
+    assert(rt.path_prefix.try_set(path_prefix));
+    assert(rt.strip_prefix.try_set(strip_prefix));
+    assert(rt.pool.try_set(pool));
+    return rt;
+}
+
+fn test_normalize_host() {
+    var out: u8[..255] = [];
+
+    assert(router::normalize_host_header("API.Example.COM.:443", out));
+    assert(out[..] == "api.example.com");
+
+    assert(router::normalize_host_header("example.com", out));
+    assert(out[..] == "example.com");
+
+    assert(router::normalize_host_header("example.com..:8080", out));
+    assert(out[..] == "example.com");
+
+    assert(router::normalize_host_header("[::1]:8443", out));
+    assert(out[..] == "::1");
+
+    assert(router::normalize_host_header("[::1]", out));
+    assert(out[..] == "::1");
+
+    assert(router::normalize_host_header("[2001:DB8::1]:443", out));
+    assert(out[..] == "2001:db8::1");
+
+    // Negative cases must return false and clear out_host
+    assert(out.try_set("stale.example.com"));
+    assert(!router::normalize_host_header("", out));
+    assert(out.len == 0);
+
+    assert(out.try_set("stale.example.com"));
+    assert(!router::normalize_host_header(".", out));
+    assert(out.len == 0);
+
+    assert(!router::normalize_host_header(":443", out));
+    assert(!router::normalize_host_header("example.com:", out));
+    assert(!router::normalize_host_header("example.com:0", out));
+    assert(!router::normalize_host_header("example.com:70000", out));
+    assert(!router::normalize_host_header("example.com:abc", out));
+    assert(!router::normalize_host_header("user@example.com", out));
+    assert(!router::normalize_host_header("example.com/path", out));
+    assert(!router::normalize_host_header("bad host", out));
+    assert(!router::normalize_host_header("bad\r\nhost", out));
+    assert(!router::normalize_host_header("[::1", out));
+    assert(!router::normalize_host_header("::1", out));
+    assert(!router::normalize_host_header("[not-ipv6]", out));
+    assert(!router::normalize_host_header(".example.com", out));
+    assert(!router::normalize_host_header("a..b", out));
+    assert(out.len == 0);
+}
+
+fn test_route_matching() {
+    var routes: config::RouteConfig[..8] = [];
+    assert(routes.try_push(make_route("catch-all", "*", "/", "", "fallback")));
+    assert(routes.try_push(make_route("wild-api", "*.example.com", "/api", "/api", "wild-api")));
+    assert(routes.try_push(make_route("wild-v2", "*.example.com", "/api/v2", "/api/v2", "wild-v2")));
+    assert(routes.try_push(make_route("exact-api", "api.example.com", "/api", "/api", "exact-api")));
+    assert(routes.try_push(make_route("exact-v1", "api.example.com", "/api/v1", "/api", "exact-v1")));
+    assert(routes.try_push(make_route("v6-route", "[::1]", "/ipv6", "", "v6-pool")));
+
+    var m = router::RouteMatch { .. };
+
+    // Exact host + longest prefix wins over wildcard and catch-all; query preserved
+    assert(router::match_route(routes[..], "API.Example.COM.:443", "/api/v1?a=1", m));
+    assert(m.route_idx == 4);
+    assert(m.pool_idx == -1);
+    assert(m.rewritten_uri[..] == "/v1?a=1");
+
+    // strip_prefix "/api" rewrites "/api" -> "/" and "/api/" -> "/"
+    assert(router::match_route(routes[..], "api.example.com", "/api", m));
+    assert(m.route_idx == 3);
+    assert(m.rewritten_uri[..] == "/");
+
+    assert(router::match_route(routes[..], "api.example.com", "/api/", m));
+    assert(m.route_idx == 3);
+    assert(m.rewritten_uri[..] == "/");
+
+    // Double-slash open-redirect guard after strip_prefix
+    assert(router::match_route(routes[..], "api.example.com", "/api//evil.com", m));
+    assert(m.route_idx == 3);
+    assert(m.rewritten_uri[..] == "/evil.com");
+
+    assert(router::match_route(routes[..], "api.example.com", "/api///evil.com?next=1", m));
+    assert(m.route_idx == 3);
+    assert(m.rewritten_uri[..] == "/evil.com?next=1");
+
+    // Segment boundary: "/api2" must NOT match "/api"; falls back to catch-all "/"
+    assert(router::match_route(routes[..], "api.example.com", "/api2", m));
+    assert(m.route_idx == 0);
+    assert(m.rewritten_uri[..] == "/api2");
+
+    // Wildcard host matches multi-label and single-label subdomains
+    assert(router::match_route(routes[..], "sub.example.com:8443", "/api/v2/items?limit=10", m));
+    assert(m.route_idx == 2);
+    assert(m.rewritten_uri[..] == "/items?limit=10");
+
+    assert(router::match_route(routes[..], "a.b.example.com", "/api/users", m));
+    assert(m.route_idx == 1);
+    assert(m.rewritten_uri[..] == "/users");
+
+    // Bare apex domain does NOT match "*.example.com"
+    assert(router::match_route(routes[..], "example.com", "/api/users", m));
+    assert(m.route_idx == 0);
+    assert(m.rewritten_uri[..] == "/api/users");
+
+    // IPv6 host match
+    assert(router::match_route(routes[..], "[::1]:8443", "/ipv6/status", m));
+    assert(m.route_idx == 5);
+    assert(m.rewritten_uri[..] == "/ipv6/status");
+
+    // Negative cases reset out_match cleanly
+    assert(!router::match_route(routes[..], "bad/host", "/api", m));
+    assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
+
+    assert(router::match_route(routes[..], "api.example.com", "/api", m));
+    assert(!router::match_route(routes[..], "api.example.com", "no-leading-slash", m));
+    assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
+
+    assert(!router::match_route(routes[..], "api.example.com", "/bad\r\npath", m));
+    assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
+
+    // No match when no catch-all exists
+    var strict_routes: config::RouteConfig[..2] = [];
+    assert(strict_routes.try_push(make_route("only-api", "api.example.com", "/api", "", "p1")));
+    assert(!router::match_route(strict_routes[..], "other.example.com", "/api", m));
+    assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
+
+    // Over-capacity rewritten_uri (> 2048 bytes) fails and resets out_match
+    var huge_uri: u8[..2100] = [];
+    assert(huge_uri.try_push('/'));
+    for _ in 2050 {
+        assert(huge_uri.try_push('a'));
+    }
+    assert(router::match_route(routes[..], "api.example.com", "/api", m));
+    assert(!router::match_route(routes[..], "api.example.com", huge_uri[..], m));
+    assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
+}
+
+fn test_extract_hash_key() {
+    var hdrs = http::HeaderMap { .. };
+    assert(http::append_header(hdrs, "x-tenant-id", "tenant-42"));
+    assert(http::append_header(hdrs, "X-Empty", ""));
+
+    var key: u8[..256] = [];
+
+    // 1. client_ip
+    let ip_spec = config::HashKeySpec { kind: config::HashKeyKind.ClientIp, .. };
+    assert(router::extract_hash_key(ip_spec, "203.0.113.5", "/v1", hdrs, key));
+    assert(key[..] == "203.0.113.5");
+    assert(!router::extract_hash_key(ip_spec, "", "/v1", hdrs, key));
+    assert(key.len == 0);
+
+    // 2. header:X-Tenant-Id (case-insensitive)
+    var hdr_spec = config::HashKeySpec { kind: config::HashKeyKind.Header, .. };
+    assert(hdr_spec.param.try_set("X-Tenant-Id"));
+    assert(router::extract_hash_key(hdr_spec, "1.2.3.4", "/v1", hdrs, key));
+    assert(key[..] == "tenant-42");
+
+    var missing_hdr = config::HashKeySpec { kind: config::HashKeyKind.Header, .. };
+    assert(missing_hdr.param.try_set("X-Missing"));
+    assert(!router::extract_hash_key(missing_hdr, "1.2.3.4", "/v1", hdrs, key));
+    assert(key.len == 0);
+
+    var empty_hdr = config::HashKeySpec { kind: config::HashKeyKind.Header, .. };
+    assert(empty_hdr.param.try_set("X-Empty"));
+    assert(!router::extract_hash_key(empty_hdr, "1.2.3.4", "/v1", hdrs, key));
+    assert(key.len == 0);
+
+    // 3. query:shard
+    var q_spec = config::HashKeySpec { kind: config::HashKeyKind.Query, .. };
+    assert(q_spec.param.try_set("shard"));
+    assert(router::extract_hash_key(q_spec, "1.2.3.4", "/items?foo=1&shard=s3&bar=2", hdrs, key));
+    assert(key[..] == "s3");
+    assert(router::extract_hash_key(q_spec, "1.2.3.4", "/items?shard=team%2D1", hdrs, key));
+    assert(key[..] == "team-1");
+
+    var long_ip: u8[..260] = [];
+    for _ in 257 {
+        assert(long_ip.try_push('1'));
+    }
+    assert(!router::extract_hash_key(ip_spec, long_ip[..], "/v1", hdrs, key));
+    assert(key.len == 0);
+
+    assert(!router::extract_hash_key(q_spec, "1.2.3.4", "/items?foo=1", hdrs, key));
+    assert(key.len == 0);
+    assert(!router::extract_hash_key(q_spec, "1.2.3.4", "/items?shard", hdrs, key));
+    assert(key.len == 0);
+    assert(!router::extract_hash_key(q_spec, "1.2.3.4", "/items?shard=", hdrs, key));
+    assert(key.len == 0);
+    assert(!router::extract_hash_key(q_spec, "1.2.3.4", "/items", hdrs, key));
+    assert(key.len == 0);
+
+    // 4. path (strips ?query)
+    let path_spec = config::HashKeySpec { kind: config::HashKeyKind.Path, .. };
+    assert(router::extract_hash_key(path_spec, "1.2.3.4", "/v1/orders?page=2", hdrs, key));
+    assert(key[..] == "/v1/orders");
+    assert(!router::extract_hash_key(path_spec, "1.2.3.4", "", hdrs, key));
+    assert(key.len == 0);
+
+    // 5. none
+    let none_spec = config::HashKeySpec { kind: config::HashKeyKind.None, .. };
+    assert(!router::extract_hash_key(none_spec, "1.2.3.4", "/v1", hdrs, key));
+    assert(key.len == 0);
+}
+
+fn main() {
+    test_normalize_host();
+    test_route_matching();
+    test_extract_hash_key();
+    print("EDGE_ROUTER_OK\n");
+}
