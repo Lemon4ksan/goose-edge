@@ -3,11 +3,19 @@
 // Protocol-neutral edge request policy, routing, rate limiting, and upstream head preparation.
 namespace dataplane;
 
+fn is_valid_request_uri(uri: const u8[:]) -> bool {
+    guard uri.len > 0 && uri[0] == '/' else { return false; }
+    for b in uri {
+        guard core::is_ascii_vchar(b) && b != '#' else { return false; }
+    }
+    return true;
+}
+
 fn build_https_redirect_location(norm_host: const u8[:], uri: const u8[:], out_loc: u8[..2400]&) -> bool {
     var committed = false;
     defer if !committed { out_loc.clear(); };
     out_loc.clear();
-    guard norm_host.len > 0 && uri.len > 0 else { return false; }
+    guard norm_host.len > 0 && is_valid_request_uri(uri) else { return false; }
     guard out_loc.try_append("https://") else { return false; }
     if norm_host.contains_byte(':') {
         guard out_loc.try_push('[') else { return false; }
@@ -30,13 +38,14 @@ fn finalize_local_response(
 ) {
     out_dec.action = action;
     out_dec.status_code = res.status_code;
-    if !keep_alive {
-        http::set_header(res.headers, "Connection", "close");
-    }
+    // Preserve protocol-neutral headers for H2/H3 frontends before adding H1 Connection: close.
     out_dec.response_headers = res.headers;
     out_dec.response_body.clear();
     if res.body.len > 0 {
         out_dec.response_body.append(res.body[..]);
+    }
+    if !keep_alive {
+        http::set_header(res.headers, "Connection", "close");
     }
     out_dec.response_wire.clear();
     server::serialize_http1_response(res, via_name, out_dec.response_wire);
@@ -170,10 +179,41 @@ fn has_selectable_target(cluster: const proxy::UpstreamCluster&, worker_cap: i32
     return false;
 }
 
+fn mask_saturated_targets(cluster: proxy::UpstreamCluster&, worker_cap: i32) {
+    guard worker_cap > 0 else { return; }
+    for &t in cluster.targets {
+        if t.active_conns >= worker_cap {
+            t.draining = true;
+        }
+    }
+}
+
+fn sync_selected_cluster_state(
+    dst:   proxy::UpstreamCluster&,
+    src:   const proxy::UpstreamCluster&,
+    t_idx: i32,
+) {
+    dst.rr_index = src.rr_index;
+    dst.rng_state = src.rng_state;
+    for &t, i in dst.targets {
+        if i < src.targets.len {
+            t.wrr_current_weight = src.targets[i].wrr_current_weight;
+            t.health_state = src.targets[i].health_state;
+            t.is_healthy = src.targets[i].is_healthy;
+            t.ejected_until_ms = src.targets[i].ejected_until_ms;
+        }
+    }
+    if t_idx >= 0 && t_idx < dst.targets.len && t_idx < src.targets.len {
+        dst.targets[t_idx].active_conns = src.targets[t_idx].active_conns;
+        dst.targets[t_idx].total_requests = src.targets[t_idx].total_requests;
+    }
+}
+
 fn build_route_proxy_config(
     rt_cfg:   const config::RuntimeConfig&,
     pool:     const state::SnapshotPool&,
     rt:       const config::RouteConfig&,
+    allow_ws: bool,
     via_name: const u8[:],
 ) -> proxy::Config {
     var cfg = proxy::Config {
@@ -181,7 +221,7 @@ fn build_route_proxy_config(
         trust_incoming_xff:          rt_cfg.trust_xff,
         max_active_conns_per_target: calc_worker_target_cap(pool.max_conns_per_target, rt_cfg.workers),
         enable_rate_limiting:        false,
-        upgrade_policy: if rt.allow_websocket {
+        upgrade_policy: if allow_ws {
             proxy::UpgradePolicy.AllowWebSocket
         } else {
             proxy::UpgradePolicy.Strip
@@ -190,6 +230,23 @@ fn build_route_proxy_config(
     };
     let _ = cfg.via_pseudonym.try_set(via_name);
     return cfg;
+}
+
+fn build_forwarded_input_headers(
+    head:        const ProxyRequestHead&,
+    fwd_headers: http::HeaderMap&,
+    fwd_arena:   http::OverflowArena&,
+) -> bool {
+    if !http::has_header_spill(fwd_headers, fwd_arena, "Host") && head.host.len > 0 {
+        guard http::append_header_spill(fwd_headers, fwd_arena, "Host", head.host[..]) else {
+            return false;
+        }
+    }
+    guard head.body_mode == proxy::StreamBodyMode.Chunked else { return true; }
+    let has_te = http::has_header_spill(fwd_headers, fwd_arena, "transfer-encoding");
+    let has_cl = http::has_header_spill(fwd_headers, fwd_arena, "content-length");
+    guard !has_te && !has_cl else { return true; }
+    return http::append_header_spill(fwd_headers, fwd_arena, "Transfer-Encoding", "chunked");
 }
 
 fn prepare_route_upstream(
@@ -217,32 +274,37 @@ fn prepare_route_upstream(
     }
 
     var fwd_headers = head.headers;
-    if !http::has_header(fwd_headers, "Host") && head.host.len > 0 {
-        guard http::append_header(fwd_headers, "Host", head.host[..]) else {
-            return -1, rfc::STATUS_BAD_REQUEST;
-        }
+    var fwd_arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(fwd_arena);
+    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
+        return -1, rfc::STATUS_BAD_REQUEST;
     }
 
+    var sel_cluster = pool.cluster;
+    mask_saturated_targets(sel_cluster, worker_cap);
+    let allow_ws = rt.allow_websocket && head.is_ws_upgrade;
     var rp = proxy::ReverseProxy {
-        cluster: pool.cluster,
-        config:  build_route_proxy_config(snap.runtime, pool, rt, via_name),
+        cluster: sel_cluster,
+        config:  build_route_proxy_config(snap.runtime, pool, rt, allow_ws, via_name),
         ..
     };
-    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at(
+    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
         rp,
         head.method[..],
         rewritten_uri,
         fwd_headers,
+        fwd_arena,
         head.client_ip[..],
         eff_scheme,
         hash_key[..],
         out_dec.upstream_head,
         eff_now,
     );
-    snap.pools[pool_idx].cluster = rp.cluster;
+    let chosen = if ok_prep && t_idx >= 0 { t_idx } else { -1 };
+    sync_selected_cluster_state(snap.pools[pool_idx].cluster, rp.cluster, chosen);
 
-    if ok_prep && t_idx >= 0 {
-        return t_idx, rfc::STATUS_OK;
+    if chosen >= 0 {
+        return chosen, rfc::STATUS_OK;
     }
     if rp.total_overloaded > 0 || !has_selectable_target(snap.pools[pool_idx].cluster, worker_cap) {
         return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
@@ -382,7 +444,9 @@ fn evaluate_request_core(
     };
 
     var norm_host: u8[..255] = [];
-    guard head.method.len > 0 && head.uri.len > 0 && router::normalize_host_header(head.host[..], norm_host) else {
+    guard head.method.len > 0 &&
+          is_valid_request_uri(head.uri[..]) &&
+          router::normalize_host_header(head.host[..], norm_host) else {
         emit_error_decision(out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0);
         return true;
     }

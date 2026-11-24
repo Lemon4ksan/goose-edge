@@ -159,12 +159,38 @@ fn test_h1_request_head_parsing() {
     assert(dataplane::parse_http1_request_head(bad_te_combo, 8192, "10.0.0.2", false, head, body_off) == -1);
     assert(head.error_status == 400);
 
-    // Missing Host in HTTP/1.1, empty Host, bad Host -> 400.
+    // Missing Host in HTTP/1.1, empty Host, bad Host, trailing colon, duplicate Host -> 400.
     assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
     assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: \r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
     assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: bad/host\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test:\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    // Conflicting Content-Length, obs-fold, bare LF/CR, and protected Connection tokens -> 400.
+    assert(dataplane::parse_http1_request_head("POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\r\nX-Fold: a\r\n b\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\nHost: a.test\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\r\nX-Bad: a\rb\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\r\nConnection: host\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a.test\r\nConnection: content-length\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    // Unsupported CONNECT authority-form and OPTIONS * targets rejected upfront -> 400.
+    assert(dataplane::parse_http1_request_head("CONNECT attacker.com:443 HTTP/1.1\r\nHost: attacker.com:443\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("OPTIONS * HTTP/1.1\r\nHost: edge.test\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
 
     // Chunked & fixed-length POST body offsets.
@@ -188,11 +214,15 @@ fn test_h1_request_head_parsing() {
     assert(dataplane::parse_http1_request_head(raw_bad_exp, 8192, "10.0.0.3", false, head, body_off) == -1);
     assert(head.error_status == 417);
 
-    // WebSocket upgrade detection.
+    // WebSocket upgrade detection; Upgrade + non-zero Content-Length is NOT a valid WS upgrade.
     let raw_ws: const u8[:] = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_ws, 8192, "10.0.0.4", false, head, body_off) == 1);
     assert(head.is_ws_upgrade);
     assert(head.keep_alive);
+
+    let raw_ws_body: const u8[:] = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
+    assert(dataplane::parse_http1_request_head(raw_ws_body, 8192, "10.0.0.4", false, head, body_off) == 1);
+    assert(!head.is_ws_upgrade);
 }
 
 fn test_acme_before_https_redirect() {
@@ -243,12 +273,33 @@ fn test_acme_before_https_redirect() {
     assert(dec.action == dataplane::CoreAction.RedirectHttps);
     assert(dec.status_code == 308);
 
-    // IPv6 host keeps brackets in Location URL.
-    let raw_v6: const u8[:] = "GET /v6 HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+    // IPv6 host keeps brackets in Location URL; Connection: close stays out of response_headers for H2/H3.
+    let raw_v6: const u8[:] = "GET /v6 HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_v6, 8192, "::1", false, head, body_off) == 1);
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
     assert(dec.action == dataplane::CoreAction.RedirectHttps);
     assert(http::get_header(dec.response_headers, "Location") == "https://[::1]/v6");
+    assert(!http::has_header(dec.response_headers, "connection"));
+    assert(core::contains(dec.response_wire[..], "Connection: close\r\n"));
+
+    // POST to ACME challenge path must NOT return ServeAcme.
+    let raw_post_acme: const u8[:] = "POST /.well-known/acme-challenge/LoqXcYV8q5ONbJQxbmR7SC HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_post_acme, 8192, "198.51.100.1", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RedirectHttps);
+
+    // Non-origin-form or CTL uri in protocol-neutral ProxyRequestHead -> 400 before redirect/ACME.
+    let bad_uris: const u8[:][3] = [".attacker.com:443", "*", "/bad\r\nInjected: 1"];
+    for u in bad_uris {
+        var u_head = dataplane::ProxyRequestHead { .. };
+        assert(u_head.method.try_set("GET"));
+        assert(u_head.uri.try_set(u));
+        assert(u_head.host.try_set("example.com"));
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], u_head, 1000000000, dec));
+        assert(dec.action == dataplane::CoreAction.RespondError);
+        assert(dec.status_code == 400);
+        assert(!http::has_header(dec.response_headers, "connection"));
+    }
 }
 
 fn test_rate_limit_body_limit_and_errors() {
@@ -338,6 +389,8 @@ fn test_rate_limit_body_limit_and_errors() {
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], bad_head, 2000005000, dec));
     assert(dec.action == dataplane::CoreAction.RespondError);
     assert(dec.status_code == 400);
+    assert(!http::has_header(dec.response_headers, "connection"));
+    assert(core::contains(dec.response_wire[..], "Connection: close\r\n"));
 
     // Per-worker target concurrency cap ceil(10 / 3) == 4 (3 already active above).
     snap.runtime.workers = 3;
@@ -351,11 +404,61 @@ fn test_rate_limit_body_limit_and_errors() {
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000006000, dec));
     assert(dec.action == dataplane::CoreAction.RespondError);
     assert(dec.status_code == 503);
+    assert(!http::has_header(dec.response_headers, "connection"));
 
     proxy::release_upstream_connection(snap.pools[0].cluster, 0);
     assert(dataplane::parse_http1_request_head(raw_cap, 8192, "203.0.113.11", false, head, body_off) == 1);
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000006000, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+}
+
+fn test_multi_target_worker_cap_failover() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 2;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+
+    let lst = make_listener("http-rr", 8080, config::ListenerProtocol.Http, false, false);
+    snap.listeners.push(lst);
+
+    var p_rr = make_pool("rr-pool", proxy::LbPolicy.RoundRobin, config::HashKeyKind.None, "");
+    p_rr.max_conns_per_target = 4; // worker_cap = ceil(4 / 2) == 2
+    add_pool_target(p_rr, "t0", "127.0.0.1", 19301, true);
+    add_pool_target(p_rr, "t1", "127.0.0.1", 19302, true);
+    p_rr.cluster.targets[0].active_conns = 2; // Target 0 saturated, Target 1 idle.
+    p_rr.cluster.targets[1].active_conns = 0;
+    snap.pools.push(p_rr);
+
+    let rt = make_route("rr", "*", "/", "", "rr-pool");
+    snap.routes.push(rt);
+    wire_snapshot_routes(snap);
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    let raw: const u8[:] = "GET /work HTTP/1.1\r\nHost: svc.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw, 8192, "198.51.100.7", false, head, body_off) == 1);
+
+    // Must fail over to Target 1 without poisoning Target 0's draining flag.
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 4000000000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.target_idx == 1);
+    assert(!snap.pools[0].cluster.targets[0].draining);
+    assert(snap.pools[0].cluster.targets[1].active_conns == 1);
+
+    // Second request also hits Target 1 -> active_conns == 2; third hits 503.
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 4000000100, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.target_idx == 1);
+    assert(snap.pools[0].cluster.targets[1].active_conns == 2);
+
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 4000000200, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 503);
+    assert(!snap.pools[0].cluster.targets[0].draining);
+    assert(!snap.pools[0].cluster.targets[1].draining);
 }
 
 fn test_retry_ws_preserve_host_and_consistent_hash() {
@@ -456,6 +559,16 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
     assert(!dec.is_ws_upgrade);
     assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
 
+    // Invalid WS upgrade (Content-Length: 5) on allow_websocket == true route must STILL strip WS headers.
+    let raw_ws_body: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
+    assert(dataplane::parse_http1_request_head(raw_ws_body, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(!head.is_ws_upgrade);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000550, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.is_ws_upgrade);
+    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
+    assert(!core::contains(dec.upstream_head[..], "Sec-WebSocket-Key"));
+
     // ConsistentHash: identical X-Key maps deterministically to the same target; distinct keys cover both targets.
     var saw_t0 = false;
     var saw_t1 = false;
@@ -490,12 +603,51 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
     assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
+
+    // H2/H3 streaming POST/PUT/PATCH with body_mode == Chunked must preserve Transfer-Encoding: chunked.
+    let stream_methods: const u8[:][3] = ["POST", "PUT", "PATCH"];
+    for sm in stream_methods {
+        var h3_stream = dataplane::ProxyRequestHead { .. };
+        assert(h3_stream.method.try_set(sm));
+        assert(h3_stream.uri.try_set("/api/upload"));
+        assert(h3_stream.host.try_set("edge.test"));
+        assert(h3_stream.scheme.try_set("https"));
+        assert(h3_stream.client_ip.try_set("198.51.100.43"));
+        h3_stream.body_mode = proxy::StreamBodyMode.Chunked;
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], h3_stream, 3000000900, dec));
+        assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+        assert(core::contains(dec.upstream_head[..], "Transfer-Encoding: chunked\r\n"));
+        assert(!core::contains(dec.upstream_head[..], "Content-Length: 0"));
+    }
+
+    // Near-8 KiB ingress header map spills safely into OverflowArena when adding Via / X-Forwarded-*.
+    var big_head = dataplane::ProxyRequestHead { .. };
+    assert(big_head.method.try_set("GET"));
+    assert(big_head.uri.try_set("/strict"));
+    assert(big_head.host.try_set("edge.test"));
+    assert(big_head.scheme.try_set("https"));
+    assert(big_head.client_ip.try_set("198.51.100.44"));
+    var pad_val: u8[..240] = [];
+    for _ in 230 { assert(pad_val.try_push('a')); }
+    var hi: i64 = 0;
+    while hi < 31 {
+        var hn: u8[..32] = [];
+        assert(hn.try_set("X-Pad-"));
+        hi.format_i64_dec(hn);
+        assert(http::append_header(big_head.headers, hn[..], pad_val[..]));
+        hi += 1;
+    }
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], big_head, 3000001000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
+    assert(core::contains(dec.upstream_head[..], "Via: 1.1 goose-edge\r\n"));
 }
 
 fn main() {
     test_h1_request_head_parsing();
     test_acme_before_https_redirect();
     test_rate_limit_body_limit_and_errors();
+    test_multi_target_worker_cap_failover();
     test_retry_ws_preserve_host_and_consistent_hash();
     print("EDGE_PROXY_CORE_OK\n");
 }

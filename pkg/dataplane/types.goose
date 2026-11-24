@@ -52,8 +52,12 @@ root struct CoreDecision {
     is_ws_upgrade:       bool            = false,
 }
 
-// Clears `head` to protocol-neutral defaults before parsing or on error paths.
+// Clears `head` to protocol-neutral defaults after zeroizing header/URL buffers.
 fn reset_proxy_request_head(head: ProxyRequestHead&) {
+    core::secure_zeroize_slice(head.method[..]);
+    core::secure_zeroize_slice(head.uri[..]);
+    core::secure_zeroize_slice(head.host[..]);
+    core::secure_zeroize_slice(head.headers.raw_buf[..]);
     head.method.clear();
     head.uri.clear();
     head.host.clear();
@@ -69,8 +73,12 @@ fn reset_proxy_request_head(head: ProxyRequestHead&) {
     head.error_status = 0;
 }
 
-// Clears `dec` to clean initial state before evaluating a request across H1, H2, or H3.
+// Clears `dec` to initial state after zeroizing response/upstream buffers.
 fn reset_core_decision(dec: CoreDecision&) {
+    core::secure_zeroize_slice(dec.response_headers.raw_buf[..]);
+    core::secure_zeroize_slice(dec.response_body[..]);
+    core::secure_zeroize_slice(dec.response_wire[..]);
+    core::secure_zeroize_slice(dec.upstream_head[..]);
     dec.action = CoreAction.RespondError;
     dec.status_code = 500;
     dec.pool_idx = -1;

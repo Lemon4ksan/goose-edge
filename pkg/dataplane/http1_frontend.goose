@@ -16,29 +16,49 @@ struct H1ExpectPolicy {
     continue_100: bool = false,
 }
 
-fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 {
-    guard raw.len > 0 else { return 0, -1, H1_PARSE_INCOMPLETE, 0; }
-    guard raw[0] != ' ' && raw[0] != '\t' && raw[0] != '\n' else {
-        return 0, -1, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
-    }
-
-    var start_off: i64 = 0;
-    if raw[0] == '\r' {
-        guard raw.len > 1 else { return 0, -1, H1_PARSE_INCOMPLETE, 0; }
-        guard raw[1] == '\n' else { return 0, -1, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST; }
-        guard raw.len > 2 else { return 0, -1, H1_PARSE_INCOMPLETE, 0; }
-        let b2 = raw[2];
-        guard b2 != '\r' && b2 != '\n' && b2 != ' ' && b2 != '\t' else {
-            return 0, -1, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
+fn has_bare_lf_or_cr(s: const u8[:]) -> bool {
+    var prev_cr = false;
+    for b in s {
+        if b == '\n' {
+            if !prev_cr { return true; }
+            prev_cr = false;
+            continue;
         }
-        start_off = 2;
+        if prev_cr { return true; }
+        prev_cr = (b == '\r');
     }
+    return false;
+}
+
+fn skip_leading_h1_crlf(raw: const u8[:]) -> i64, i32, i32 {
+    guard raw.len > 0 else { return 0, H1_PARSE_INCOMPLETE, 0; }
+    guard raw[0] != ' ' && raw[0] != '\t' && raw[0] != '\n' else {
+        return 0, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
+    }
+    guard raw[0] == '\r' else { return 0, H1_PARSE_OK, 0; }
+    guard raw.len > 1 else { return 0, H1_PARSE_INCOMPLETE, 0; }
+    guard raw[1] == '\n' else { return 0, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST; }
+    guard raw.len > 2 else { return 0, H1_PARSE_INCOMPLETE, 0; }
+    let b2 = raw[2];
+    guard b2 != '\r' && b2 != '\n' && b2 != ' ' && b2 != '\t' else {
+        return 0, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
+    }
+    return 2, H1_PARSE_OK, 0;
+}
+
+fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 {
+    let start_off, pre_st, pre_err = skip_leading_h1_crlf(raw);
+    guard pre_st == H1_PARSE_OK else { return 0, -1, pre_st, pre_err; }
 
     let active = raw[start_off..];
     let hdr_rel = core::fast_find_crlfcrlf(active);
     let measured = if hdr_rel >= 0 { core::add_sat_i64(hdr_rel, H1_CRLF_TERM_LEN) } else { active.len };
     if measured > max_hdr {
         return 0, -1, H1_PARSE_ERROR, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
+    }
+    let scan_slice = if hdr_rel >= 0 { active[..measured] } else { active };
+    if has_bare_lf_or_cr(scan_slice) {
+        return 0, -1, H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
     }
     guard hdr_rel >= 0 else { return 0, -1, H1_PARSE_INCOMPLETE, 0; }
     return start_off, hdr_rel, H1_PARSE_OK, 0;
@@ -209,6 +229,11 @@ fn parse_h1_tmp_block(
     let req_line = head_block[..line_end];
     guard !req_line.contains_byte('\n') && !req_line.contains_byte('\r') else { return false; }
     guard server::parse_http1_request_line(req_line, tmp, server::RequestTargetMode.OriginOnly) else {
+        return false;
+    }
+    guard !tmp.method[..].eq_ascii_fold("CONNECT") &&
+          tmp.url.len > 0 &&
+          tmp.url[0] == '/' else {
         return false;
     }
     let hdr_off = core::add_sat_i64(line_end, 2);
