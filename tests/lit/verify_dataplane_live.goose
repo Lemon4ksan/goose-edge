@@ -187,6 +187,40 @@ fn encode_ext_entry<B>(out: B&, oid: const u8[:], critical: bool, val: const u8[
     der_append_tlv(out, rfc::ASN1_TAG_SEQUENCE, body[..]);
 }
 
+fn append_p256_spki<B>(subj_priv: const u8[32]&, tbs_body: B&) {
+    let subj_pub = core::ecdsa_p256_public_key(subj_priv);
+    var spki_alg: u8[..32] = [];
+    der_append_tlv(spki_alg, rfc::ASN1_TAG_OID, rfc::OID_EC_PUBLIC_KEY[..]);
+    der_append_tlv(spki_alg, rfc::ASN1_TAG_OID, rfc::OID_SECP256R1[..]);
+    var spki_body: u8[..120] = [];
+    der_append_tlv(spki_body, rfc::ASN1_TAG_SEQUENCE, spki_alg[..]);
+    var pk_bits: u8[66] = [0; 66];
+    for i in 65 { pk_bits[i + 1] = subj_pub[i]; }
+    der_append_tlv(spki_body, rfc::ASN1_TAG_BIT_STRING, pk_bits[..]);
+    der_append_tlv(tbs_body, rfc::ASN1_TAG_SEQUENCE, spki_body[..]);
+}
+
+fn append_cert_extensions<B>(is_ca: bool, dns_san: const u8[:], tbs_body: B&) {
+    var exts_body: u8[..1024] = [];
+    if is_ca {
+        let bc_true: u8[5] = [0x30, 0x03, 0x01, 0x01, 0xFF];
+        encode_ext_entry(exts_body, rfc::OID_BASIC_CONSTRAINTS[..], true, bc_true[..]);
+    } else {
+        let ku_dig: u8[4] = [0x03, 0x02, 0x07, 0x80];
+        encode_ext_entry(exts_body, rfc::OID_KEY_USAGE[..], false, ku_dig[..]);
+    }
+    if dns_san.len > 0 {
+        var san_inner: u8[..128] = [];
+        der_append_tlv(san_inner, 0x82, dns_san);
+        var san_seq: u8[..140] = [];
+        der_wrap(rfc::ASN1_TAG_SEQUENCE, san_inner[..], san_seq);
+        encode_ext_entry(exts_body, rfc::OID_SUBJECT_ALT_NAME[..], false, san_seq[..]);
+    }
+    var exts_seq: u8[..1080] = [];
+    der_wrap(rfc::ASN1_TAG_SEQUENCE, exts_body[..], exts_seq);
+    der_append_tlv(tbs_body, 0xA3, exts_seq[..]);
+}
+
 fn build_p256_cert_der<B>(
     issuer_priv: const u8[32]&,
     subj_priv:   const u8[32]&,
@@ -196,7 +230,6 @@ fn build_p256_cert_der<B>(
     dns_san:     const u8[:],
     out_der:     B&,
 ) {
-    let subj_pub = core::ecdsa_p256_public_key(subj_priv);
     var tbs_body: u8[..4096] = [];
     let ver_v3: u8[3] = [0x02, 0x01, 0x02];
     der_append_tlv(tbs_body, 0xA0, ver_v3[..]);
@@ -219,35 +252,8 @@ fn build_p256_cert_der<B>(
     var sub_dn: u8[..160] = [];
     encode_name_cn(subject_cn, sub_dn);
     assert(tbs_body.try_append(sub_dn[..]));
-
-    var spki_alg: u8[..32] = [];
-    der_append_tlv(spki_alg, rfc::ASN1_TAG_OID, rfc::OID_EC_PUBLIC_KEY[..]);
-    der_append_tlv(spki_alg, rfc::ASN1_TAG_OID, rfc::OID_SECP256R1[..]);
-    var spki_body: u8[..120] = [];
-    der_append_tlv(spki_body, rfc::ASN1_TAG_SEQUENCE, spki_alg[..]);
-    var pk_bits: u8[66] = [0; 66];
-    for i in 65 { pk_bits[i + 1] = subj_pub[i]; }
-    der_append_tlv(spki_body, rfc::ASN1_TAG_BIT_STRING, pk_bits[..]);
-    der_append_tlv(tbs_body, rfc::ASN1_TAG_SEQUENCE, spki_body[..]);
-
-    var exts_body: u8[..1024] = [];
-    if is_ca {
-        let bc_true: u8[5] = [0x30, 0x03, 0x01, 0x01, 0xFF];
-        encode_ext_entry(exts_body, rfc::OID_BASIC_CONSTRAINTS[..], true, bc_true[..]);
-    } else {
-        let ku_dig: u8[4] = [0x03, 0x02, 0x07, 0x80];
-        encode_ext_entry(exts_body, rfc::OID_KEY_USAGE[..], false, ku_dig[..]);
-    }
-    if dns_san.len > 0 {
-        var san_inner: u8[..128] = [];
-        der_append_tlv(san_inner, 0x82, dns_san);
-        var san_seq: u8[..140] = [];
-        der_wrap(rfc::ASN1_TAG_SEQUENCE, san_inner[..], san_seq);
-        encode_ext_entry(exts_body, rfc::OID_SUBJECT_ALT_NAME[..], false, san_seq[..]);
-    }
-    var exts_seq: u8[..1080] = [];
-    der_wrap(rfc::ASN1_TAG_SEQUENCE, exts_body[..], exts_seq);
-    der_append_tlv(tbs_body, 0xA3, exts_seq[..]);
+    append_p256_spki(subj_priv, tbs_body);
+    append_cert_extensions(is_ca, dns_san, tbs_body);
 
     var tbs_der: u8[..4040] = [];
     der_wrap(rfc::ASN1_TAG_SEQUENCE, tbs_body[..], tbs_der);
@@ -483,6 +489,10 @@ fn connect_client_blocking(port: u16) -> i64 {
     return fd;
 }
 
+// Extracts a decimal `Content-Length` value from a mock HTTP/1.1 request head slice.
+//
+// Example:
+//   head = "POST /x HTTP/1.1\r\nContent-Length: 16\r\n\r\n" -> returns: 16
 fn parse_content_length_simple(head: const u8[:]) -> i64 {
     let idx = head.index_of_fold("content-length:");
     if idx < 0 {
@@ -836,19 +846,110 @@ fn init_single_pool_config(
     cfg_json.append(",\"protocol\":\"");
     cfg_json.append(proto_str);
     if is_tls {
-        cfg_json.append("\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",\"domains\":[\"a.example.test\",\"*.b.example.test\"],\"accept_tos\":true},");
+        cfg_json.append("\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],");
+        cfg_json.append("\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",");
+        cfg_json.append("\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",");
+        cfg_json.append("\"domains\":[\"a.example.test\",\"*.b.example.test\"],\"accept_tos\":true},");
     } else {
         cfg_json.append("\",\"alpn_protocols\":[\"http/1.1\"]}],");
     }
     cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
-    cfg_json.append("\"pools\":[{\"name\":\"up\",\"max_fails\":5,\"max_conns_per_target\":64,\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":10000},\"targets\":[{\"id\":\"t0\",\"host\":\"127.0.0.1\",\"port\":");
+    cfg_json.append("\"pools\":[{\"name\":\"up\",\"max_fails\":5,\"max_conns_per_target\":64,");
+    cfg_json.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":10000},");
+    cfg_json.append("\"targets\":[{\"id\":\"t0\",\"host\":\"127.0.0.1\",\"port\":");
     core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append("}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"up\",\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":262144}],\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,\"max_header_bytes\":8192}}");
+    cfg_json.append("}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"up\",");
+    cfg_json.append("\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":262144}],");
+    cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,\"max_header_bytes\":8192}}");
     assert(config::parse_config_json(cfg_json[..], out_cfg));
     assert(config::validate_config(out_cfg));
 }
 
 // ---- Scenario 1: 4 SSE + 4 WS Echo + Concurrent 64 KiB Keep-Alive POSTs ----
+
+fn open_sse_streams_checked(
+    fe_port:  u16,
+    sse_fds:  i64[4]&,
+    sse_bufs: u8[..131072][4]&,
+) {
+    for i in SSE_COUNT {
+        let fd = connect_client_blocking(fe_port);
+        assert(fd >= 0);
+        sse_fds[i] = fd;
+        let req = "GET /sse HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+        assert(send_all_blocking(fd, req));
+        sse_bufs[i].clear();
+        assert(recv_until_pattern(fd, sse_bufs[i], "data: open\n\n"));
+        assert(core::contains(sse_bufs[i][..], "text/event-stream"));
+    }
+}
+
+fn open_ws_tunnels_checked(
+    fe_port: u16,
+    ws_fds:  i64[4]&,
+    ws_bufs: u8[..131072][4]&,
+) {
+    for i in WS_COUNT {
+        ws_bufs[i].clear();
+        let fd = connect_client_blocking(fe_port);
+        assert(fd >= 0);
+        ws_fds[i] = fd;
+        var ws_req: u8[..256] = [];
+        assert(ws_req.try_append("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"));
+        assert(ws_req.try_append("Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+        assert(ws_req.try_append("Sec-WebSocket-Version: 13\r\n\r\n"));
+        assert(send_all_blocking(fd, ws_req[..]));
+        assert(recv_until_pattern(fd, ws_bufs[i], "\r\n\r\n"));
+        assert(core::contains(ws_bufs[i][..], "101 Switching Protocols"));
+        ws_bufs[i].clear();
+    }
+    for i in WS_COUNT {
+        assert(send_all_blocking(ws_fds[i], "ws-ping-1"));
+        assert(recv_until_pattern(ws_fds[i], ws_bufs[i], "ws-ping-1"));
+        ws_bufs[i].clear();
+    }
+}
+
+fn run_keepalive_post_rounds(fe_port: u16) {
+    let ka_fd = connect_client_blocking(fe_port);
+    assert(ka_fd >= 0);
+    let big_body: u8[65536] = ['A'; 65536];
+    for _ in 2 {
+        var req_out: u8[..131072] = [];
+        assert(req_out.try_append(
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n",
+        ));
+        assert(req_out.try_append(big_body[..]));
+        assert(send_all_blocking(ka_fd, req_out[..]));
+
+        var resp_buf: u8[..131072] = [];
+        assert(recv_until_pattern(ka_fd, resp_buf, "\r\n\r\n"));
+        let hend = core::find(resp_buf[..], "\r\n\r\n") + 4;
+        assert(recv_exact_into(ka_fd, resp_buf, hend + POST_BODY_LEN));
+        assert(resp_buf[hend] == 'A' && resp_buf[hend + POST_BODY_LEN - 1] == 'A');
+    }
+    net::tcp_close(ka_fd);
+}
+
+fn close_and_drain_ws_sse(
+    ws_fds:   i64[4]&,
+    ws_bufs:  u8[..131072][4]&,
+    sse_rel:  const core::SpscRing&,
+    sse_fds:  i64[4]&,
+    sse_bufs: u8[..131072][4]&,
+) {
+    for i in WS_COUNT {
+        assert(send_all_blocking(ws_fds[i], "ws-ping-2"));
+        assert(recv_until_pattern(ws_fds[i], ws_bufs[i], "ws-ping-2"));
+        net::tcp_close(ws_fds[i]);
+    }
+    assert(core::spsc_push(sse_rel, 1));
+    for i in SSE_COUNT {
+        assert(recv_until_pattern(sse_fds[i], sse_bufs[i], "0\r\n\r\n"));
+        assert(core::contains(sse_bufs[i][..], "data: close\n\n"));
+        net::tcp_close(sse_fds[i]);
+    }
+}
 
 fn test_multiplex_sse_ws_keepalive() {
     let up_listen, up_port, up_ok = bind_ephemeral_listener();
@@ -893,73 +994,14 @@ fn test_multiplex_sse_ws_keepalive() {
         ..
     });
 
-    // 1. Open 4 simultaneous SSE streams and confirm all 4 receive initial chunk without closing.
-    var sse_fds:  i64[4] = [-1; 4];
-    var sse_bufs: u8[..131072][4];
-    for i in SSE_COUNT {
-        let fd = connect_client_blocking(fe_port);
-        assert(fd >= 0);
-        sse_fds[i] = fd;
-        let req = "GET /sse HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
-        assert(send_all_blocking(fd, req));
-        sse_bufs[i].clear();
-        assert(recv_until_pattern(fd, sse_bufs[i], "data: open\n\n"));
-        assert(core::contains(sse_bufs[i][..], "text/event-stream"));
-    }
-
-    // 2. While all 4 SSE streams remain open, open 4 concurrent WebSocket 101 echo tunnels.
-    var ws_fds:  i64[4] = [-1; 4];
-    var ws_bufs: u8[..131072][4];
-    for i in WS_COUNT {
-        ws_bufs[i].clear();
-        let fd = connect_client_blocking(fe_port);
-        assert(fd >= 0);
-        ws_fds[i] = fd;
-        let req = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-        assert(send_all_blocking(fd, req));
-        assert(recv_until_pattern(fd, ws_bufs[i], "\r\n\r\n"));
-        assert(core::contains(ws_bufs[i][..], "101 Switching Protocols"));
-        ws_bufs[i].clear();
-    }
-
-    for i in WS_COUNT {
-        assert(send_all_blocking(ws_fds[i], "ws-ping-1"));
-        assert(recv_until_pattern(ws_fds[i], ws_bufs[i], "ws-ping-1"));
-        ws_bufs[i].clear();
-    }
-
-    // 3. Issue 64 KiB keep-alive POST requests while SSE + WS tunnels stay open.
-    let ka_fd = connect_client_blocking(fe_port);
-    assert(ka_fd >= 0);
-    let big_body: u8[65536] = ['A'; 65536];
-    for round in 2 {
-        var req_out: u8[..131072] = [];
-        assert(req_out.try_append("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n"));
-        assert(req_out.try_append(big_body[..]));
-        assert(send_all_blocking(ka_fd, req_out[..]));
-
-        var resp_buf: u8[..131072] = [];
-        assert(recv_until_pattern(ka_fd, resp_buf, "\r\n\r\n"));
-        let hend = core::find(resp_buf[..], "\r\n\r\n") + 4;
-        assert(recv_exact_into(ka_fd, resp_buf, hend + POST_BODY_LEN));
-        assert(resp_buf[hend] == 'A' && resp_buf[hend + POST_BODY_LEN - 1] == 'A');
-    }
-    net::tcp_close(ka_fd);
-
-    // 4. Verify WS tunnels still relay after keep-alive HTTP bursts, then close.
-    for i in WS_COUNT {
-        assert(send_all_blocking(ws_fds[i], "ws-ping-2"));
-        assert(recv_until_pattern(ws_fds[i], ws_bufs[i], "ws-ping-2"));
-        net::tcp_close(ws_fds[i]);
-    }
-
-    // 5. Release all 4 SSE streams and observe tail chunks + EOF.
-    assert(core::spsc_push(sse_rel, 1));
-    for i in SSE_COUNT {
-        assert(recv_until_pattern(sse_fds[i], sse_bufs[i], "0\r\n\r\n"));
-        assert(core::contains(sse_bufs[i][..], "data: close\n\n"));
-        net::tcp_close(sse_fds[i]);
-    }
+    var sse_fds:  i64[4]          = [-1; 4];
+    var sse_bufs: u8[..131072][4] = [[], [], [], []];
+    var ws_fds:   i64[4]          = [-1; 4];
+    var ws_bufs:  u8[..131072][4] = [[], [], [], []];
+    open_sse_streams_checked(fe_port, sse_fds, sse_bufs);
+    open_ws_tunnels_checked(fe_port, ws_fds, ws_bufs);
+    run_keepalive_post_rounds(fe_port);
+    close_and_drain_ws_sse(ws_fds, ws_bufs, sse_rel, sse_fds, sse_bufs);
 
     core::sleep(core::millis(20));
     assert(core::spsc_push(w_stop, 1));
@@ -973,6 +1015,41 @@ fn test_multiplex_sse_ws_keepalive() {
 
 // ---- Scenario 2: TLS 1.3 Deferred-SNI Multi-Cert Listener ------------------
 
+fn tls_client_feed_once(fd: i64, ep: tls::TlsEndpoint&, wire_buf: u8[16384]&) -> bool {
+    let rn = net::tcp_recv_nonblocking_slice(fd, wire_buf[..]);
+    if rn == -2 {
+        core::sleep(core::millis(1));
+        return true;
+    }
+    guard rn > 0 else { return false; };
+    let _, fst = tls::tls_endpoint_feed_wire(ep, wire_buf[..rn]);
+    return fst == tls::TlsBackendStatus.Ok
+        || fst == tls::TlsBackendStatus.WantRead
+        || fst == tls::TlsBackendStatus.WantWrite;
+}
+
+fn tls_client_read_200_ok(fd: i64, ep: tls::TlsEndpoint&, wire_buf: u8[16384]&) -> bool {
+    var app_rx: u8[..4096] = [];
+    var rsteps: i32        = 0;
+    var pt:     u8[4096]   = [0; 4096];
+    while !core::contains(app_rx[..], "200 OK") && rsteps < 2000 {
+        let rn = net::tcp_recv_nonblocking_slice(fd, wire_buf[..]);
+        if rn > 0 {
+            let _, _ = tls::tls_endpoint_feed_wire(ep, wire_buf[..rn]);
+        } else if rn == -2 {
+            core::sleep(core::millis(1));
+        } else {
+            break;
+        }
+        let an, _ = tls::tls_endpoint_read_app(ep, pt[..]);
+        if an > 0 {
+            let _ = app_rx.try_append(pt[..an]);
+        }
+        rsteps += 1;
+    }
+    return core::contains(app_rx[..], "200 OK");
+}
+
 fn tls_client_verify_and_get(
     port:      u16,
     sni_host:  const u8[:],
@@ -980,9 +1057,7 @@ fn tls_client_verify_and_get(
     exp_leaf:  const u8[:],
 ) -> bool {
     let fd = connect_client_blocking(port);
-    if fd < 0 {
-        return false;
-    }
+    guard fd >= 0 else { return false; };
     defer net::tcp_close(fd);
 
     var trust = tls::TrustAnchorStore { .. };
@@ -996,8 +1071,7 @@ fn tls_client_verify_and_get(
         trust_store:            trust,
         ..
     };
-    guard cfg.server_name.try_set(sni_host) else { return false; };
-    guard cfg.alpn_wire.try_set("\x08http/1.1") else { return false; };
+    guard cfg.server_name.try_set(sni_host) && cfg.alpn_wire.try_set("\x08http/1.1") else { return false; };
 
     var ep, st = tls::tls_endpoint_open(cfg);
     guard st == tls::TlsBackendStatus.Ok else { return false; };
@@ -1007,31 +1081,17 @@ fn tls_client_verify_and_get(
     var steps:    i32       = 0;
     while !tls::tls_endpoint_is_established(ep) && steps < 4000 {
         let hs = tls::tls_endpoint_step_handshake(ep);
-        if hs != tls::TlsBackendStatus.Ok &&
-           hs != tls::TlsBackendStatus.WantRead &&
-           hs != tls::TlsBackendStatus.WantWrite {
+        if hs != tls::TlsBackendStatus.Ok
+            && hs != tls::TlsBackendStatus.WantRead
+            && hs != tls::TlsBackendStatus.WantWrite {
             return false;
         }
         let dn, _ = tls::tls_endpoint_drain_wire(ep, wire_buf[..]);
-        if dn > 0 {
-            if !send_all_blocking(fd, wire_buf[..dn]) {
-                return false;
-            }
+        if dn > 0 && !send_all_blocking(fd, wire_buf[..dn]) {
+            return false;
         }
-        if !tls::tls_endpoint_is_established(ep) {
-            let rn = net::tcp_recv_nonblocking_slice(fd, wire_buf[..]);
-            if rn > 0 {
-                let _, fst = tls::tls_endpoint_feed_wire(ep, wire_buf[..rn]);
-                if fst != tls::TlsBackendStatus.Ok &&
-                   fst != tls::TlsBackendStatus.WantRead &&
-                   fst != tls::TlsBackendStatus.WantWrite {
-                    return false;
-                }
-            } else if rn == -2 {
-                core::sleep(core::millis(1));
-            } else {
-                return false;
-            }
+        if !tls::tls_endpoint_is_established(ep) && !tls_client_feed_once(fd, ep, wire_buf) {
+            return false;
         }
         steps += 1;
     }
@@ -1043,31 +1103,10 @@ fn tls_client_verify_and_get(
     let _, wst = tls::tls_endpoint_write_app(ep, req);
     guard wst == tls::TlsBackendStatus.Ok else { return false; };
     let dn2, _ = tls::tls_endpoint_drain_wire(ep, wire_buf[..]);
-    if dn2 > 0 {
-        if !send_all_blocking(fd, wire_buf[..dn2]) {
-            return false;
-        }
+    if dn2 > 0 && !send_all_blocking(fd, wire_buf[..dn2]) {
+        return false;
     }
-
-    var app_rx: u8[..4096] = [];
-    var rsteps: i32        = 0;
-    while !core::contains(app_rx[..], "200 OK") && rsteps < 2000 {
-        let rn = net::tcp_recv_nonblocking_slice(fd, wire_buf[..]);
-        if rn > 0 {
-            let _, _ = tls::tls_endpoint_feed_wire(ep, wire_buf[..rn]);
-        } else if rn == -2 {
-            core::sleep(core::millis(1));
-        } else {
-            break;
-        }
-        var pt: u8[4096] = [0; 4096];
-        let an, _ = tls::tls_endpoint_read_app(ep, pt[..]);
-        if an > 0 {
-            let _ = app_rx.try_append(pt[..an]);
-        }
-        rsteps += 1;
-    }
-    return core::contains(app_rx[..], "200 OK");
+    return tls_client_read_200_ok(fd, ep, wire_buf);
 }
 
 fn test_tls_sni_multicert() {
@@ -1166,6 +1205,117 @@ fn test_tls_sni_multicert() {
 
 // ---- Scenario 3: Idempotent GET Retry vs Non-Idempotent POST 502 -----------
 
+fn append_retry_pool_json(cfg_json: u8[>..]&, name: const u8[:], bad_port: u16, up_port: u16) {
+    cfg_json.append("{\"name\":\"");
+    cfg_json.append(name);
+    cfg_json.append("\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,");
+    cfg_json.append("\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",");
+    cfg_json.append("\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(bad_port, cfg_json);
+    cfg_json.append("},{\"id\":\"good1\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(up_port, cfg_json);
+    cfg_json.append("}]}");
+}
+
+fn build_retry_test_config(fe_port: u16, bad_port: u16, up_port: u16, out_cfg: config::EdgeConfig&) {
+    var cfg_json: u8[>..] = [];
+    cfg_json.append("{\"listeners\":[{\"name\":\"front\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
+    core::format_u64_dec(fe_port, cfg_json);
+    cfg_json.append(",\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    cfg_json.append("\"pools\":[");
+    append_retry_pool_json(cfg_json, "pool_get", bad_port, up_port);
+    cfg_json.append(",");
+    append_retry_pool_json(cfg_json, "pool_post", bad_port, up_port);
+    cfg_json.append(",");
+    append_retry_pool_json(cfg_json, "pool_strip", bad_port, up_port);
+    cfg_json.append("],\"routes\":[");
+    cfg_json.append("{\"name\":\"rget\",\"host\":\"*\",\"path_prefix\":\"/retry\",");
+    cfg_json.append("\"pool\":\"pool_get\",\"retry_idempotent_on_connect_fail\":1},");
+    cfg_json.append("{\"name\":\"rpost\",\"host\":\"*\",\"path_prefix\":\"/noretry\",");
+    cfg_json.append("\"pool\":\"pool_post\",\"retry_idempotent_on_connect_fail\":1},");
+    cfg_json.append("{\"name\":\"rstrip\",\"host\":\"*\",\"path_prefix\":\"/api\",");
+    cfg_json.append("\"strip_prefix\":\"/api\",\"pool\":\"pool_strip\",");
+    cfg_json.append("\"retry_idempotent_on_connect_fail\":1},");
+    cfg_json.append("{\"name\":\"rlimit\",\"host\":\"*\",\"path_prefix\":\"/echo-limit\",");
+    cfg_json.append("\"pool\":\"pool_get\",\"max_body_bytes\":512}],");
+    cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,");
+    cfg_json.append("\"max_header_bytes\":8192}}");
+    assert(config::parse_config_json(cfg_json[..], out_cfg));
+    assert(config::validate_config(out_cfg));
+}
+
+fn run_retry_and_chunk_boundary_requests(fe_port: u16, up_hits: const core::SpscRing&) {
+    let c1 = connect_client_blocking(fe_port);
+    assert(c1 >= 0);
+    assert(send_all_blocking(c1, "GET /retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    var b1: u8[..131072] = [];
+    assert(recv_until_pattern(c1, b1, "200 OK"));
+    net::tcp_close(c1);
+    let hits_after_get = core::spsc_count(up_hits);
+    assert(hits_after_get == 1);
+
+    let c2 = connect_client_blocking(fe_port);
+    assert(c2 >= 0);
+    let post_req = "POST /noretry HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping";
+    assert(send_all_blocking(c2, post_req));
+    var b2: u8[..131072] = [];
+    assert(recv_until_pattern(c2, b2, "502 Bad Gateway"));
+    net::tcp_close(c2);
+    assert(core::spsc_count(up_hits) == hits_after_get);
+
+    let cs = connect_client_blocking(fe_port);
+    assert(cs >= 0);
+    assert(send_all_blocking(cs, "GET /api/v1/echo-uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    var bs: u8[..131072] = [];
+    assert(recv_until_pattern(cs, bs, "/v1/echo-uri"));
+    assert(!core::contains(bs[..], "/api/v1/echo-uri"));
+    net::tcp_close(cs);
+
+    let c512 = connect_client_blocking(fe_port);
+    assert(c512 >= 0);
+    var chk_ok: u8[..2048] = [];
+    let hdr_ch = "POST /echo-limit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    assert(chk_ok.try_append(hdr_ch) && chk_ok.try_append("200\r\n"));
+    let pad_512: u8[512] = ['A'; 512];
+    assert(chk_ok.try_append(pad_512[..]) && chk_ok.try_append("\r\n0\r\n\r\n"));
+    assert(send_all_blocking(c512, chk_ok[..]));
+    var b512: u8[..131072] = [];
+    assert(recv_until_pattern(c512, b512, "200 OK"));
+    net::tcp_close(c512);
+
+    let c3 = connect_client_blocking(fe_port);
+    assert(c3 >= 0);
+    var chk_req: u8[..2048] = [];
+    assert(chk_req.try_append(hdr_ch) && chk_req.try_append("201\r\n"));
+    let pad_513: u8[513] = ['X'; 513];
+    assert(chk_req.try_append(pad_513[..]) && chk_req.try_append("\r\n0\r\n\r\n"));
+    assert(send_all_blocking(c3, chk_req[..]));
+    var b3: u8[..131072] = [];
+    assert(recv_until_pattern(c3, b3, "413 Content Too Large"));
+    net::tcp_close(c3);
+}
+
+fn verify_retry_telemetry_counts(telem_ring: const core::SpscRing&) {
+    var seen_p0_t0_fail = false;
+    var seen_p0_t1_2xx = false;
+    var seen_p1_5xx = false;
+    var ev: u64 = 0;
+    while core::spsc_pop(telem_ring, ev) {
+        let pool_idx = (ev >> 16) & 0xFF;
+        let target_idx = (ev >> 8) & 0xFF;
+        if pool_idx == 0 && target_idx == 0 && (ev & 1) != 0 {
+            seen_p0_t0_fail = true;
+        }
+        if pool_idx == 0 && target_idx == 1 && (ev & 2) != 0 {
+            seen_p0_t1_2xx = true;
+        }
+        if pool_idx == 1 && (ev & 4) != 0 {
+            seen_p1_5xx = true;
+        }
+    }
+    assert(seen_p0_t0_fail && seen_p0_t1_2xx && seen_p1_5xx);
+}
+
 fn test_retry_and_telemetry() {
     let bad_port, bad_ok = find_refused_port();
     let up_listen, up_port, up_ok = bind_ephemeral_listener();
@@ -1189,32 +1339,8 @@ fn test_retry_and_telemetry() {
     defer core::spsc_close(w_stop);
     defer core::spsc_close(telem_ring);
 
-    var cfg_json: u8[>..] = [];
-    cfg_json.append("{\"listeners\":[{\"name\":\"front\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
-    cfg_json.append(",\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
-    cfg_json.append("\"pools\":[{\"name\":\"pool_get\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
-    cfg_json.append("},{\"id\":\"good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append("}]},{\"name\":\"pool_post\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
-    cfg_json.append("},{\"id\":\"good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append("}]},{\"name\":\"pool_strip\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
-    cfg_json.append("},{\"id\":\"good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append("}]}],\"routes\":[{\"name\":\"rget\",\"host\":\"*\",\"path_prefix\":\"/retry\",\"pool\":\"pool_get\",\"retry_idempotent_on_connect_fail\":1},");
-    cfg_json.append("{\"name\":\"rpost\",\"host\":\"*\",\"path_prefix\":\"/noretry\",\"pool\":\"pool_post\",\"retry_idempotent_on_connect_fail\":1},");
-    cfg_json.append("{\"name\":\"rstrip\",\"host\":\"*\",\"path_prefix\":\"/api\",\"strip_prefix\":\"/api\",\"pool\":\"pool_strip\",\"retry_idempotent_on_connect_fail\":1},");
-    cfg_json.append("{\"name\":\"rlimit\",\"host\":\"*\",\"path_prefix\":\"/echo-limit\",\"pool\":\"pool_get\",\"max_body_bytes\":512}],");
-    cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,\"max_header_bytes\":8192}}");
-
     var cfg = config::EdgeConfig { .. };
-    assert(config::parse_config_json(cfg_json[..], cfg));
-    assert(config::validate_config(cfg));
-
+    build_retry_test_config(fe_port, bad_port, up_port, cfg);
     var coord = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(coord);
     assert(state::init_coordinator_state(cfg, 1000, coord));
@@ -1234,83 +1360,13 @@ fn test_retry_and_telemetry() {
         ..
     });
 
-    // 1. Idempotent GET hits closed target 0 -> retries target 1 -> 200 OK
-    let c1 = connect_client_blocking(fe_port);
-    assert(c1 >= 0);
-    assert(send_all_blocking(c1, "GET /retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
-    var b1: u8[..131072] = [];
-    assert(recv_until_pattern(c1, b1, "200 OK"));
-    net::tcp_close(c1);
-    let hits_after_get = core::spsc_count(up_hits);
-    assert(hits_after_get == 1);
-
-    // 2. Non-idempotent POST hits closed target 0 -> MUST NOT retry -> 502 Bad Gateway
-    let c2 = connect_client_blocking(fe_port);
-    assert(c2 >= 0);
-    assert(send_all_blocking(c2, "POST /noretry HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping"));
-    var b2: u8[..131072] = [];
-    assert(recv_until_pattern(c2, b2, "502 Bad Gateway"));
-    net::tcp_close(c2);
-    assert(core::spsc_count(up_hits) == hits_after_get);
-
-    // 3. strip_prefix preserved across connect-retry onto target 1 -> receives /v1/echo-uri
-    let cs = connect_client_blocking(fe_port);
-    assert(cs >= 0);
-    assert(send_all_blocking(cs, "GET /api/v1/echo-uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
-    var bs: u8[..131072] = [];
-    assert(recv_until_pattern(cs, bs, "/v1/echo-uri"));
-    assert(!core::contains(bs[..], "/api/v1/echo-uri"));
-    net::tcp_close(cs);
-
-    // 4. Chunked boundary: exact 512 payload bytes (522 wire > 512) succeeds 200 OK; 513 returns 413.
-    let c512 = connect_client_blocking(fe_port);
-    assert(c512 >= 0);
-    var chk_ok: u8[..2048] = [];
-    assert(chk_ok.try_append("POST /echo-limit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n200\r\n"));
-    let pad_512: u8[512] = ['A'; 512];
-    assert(chk_ok.try_append(pad_512[..]));
-    assert(chk_ok.try_append("\r\n0\r\n\r\n"));
-    assert(send_all_blocking(c512, chk_ok[..]));
-    var b512: u8[..131072] = [];
-    assert(recv_until_pattern(c512, b512, "200 OK"));
-    net::tcp_close(c512);
-
-    let c3 = connect_client_blocking(fe_port);
-    assert(c3 >= 0);
-    var chk_req: u8[..2048] = [];
-    assert(chk_req.try_append("POST /echo-limit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n201\r\n"));
-    let pad_513: u8[513] = ['X'; 513];
-    assert(chk_req.try_append(pad_513[..]));
-    assert(chk_req.try_append("\r\n0\r\n\r\n"));
-    assert(send_all_blocking(c3, chk_req[..]));
-    var b3: u8[..131072] = [];
-    assert(recv_until_pattern(c3, b3, "413 Content Too Large"));
-    net::tcp_close(c3);
-
+    run_retry_and_chunk_boundary_requests(fe_port, up_hits);
     core::sleep(core::millis(20));
     assert(core::spsc_push(w_stop, 1));
     assert(thread_wait(w_tid));
     assert(core::spsc_push(up_stop, 1));
     assert(thread_wait(up_tid));
-
-    var seen_p0_t0_fail = false;
-    var seen_p0_t1_2xx = false;
-    var seen_p1_5xx = false;
-    var ev: u64 = 0;
-    while core::spsc_pop(telem_ring, ev) {
-        let pool_idx = (ev >> 16) & 0xFF;
-        let target_idx = (ev >> 8) & 0xFF;
-        if pool_idx == 0 && target_idx == 0 && (ev & 1) != 0 {
-            seen_p0_t0_fail = true;
-        }
-        if pool_idx == 0 && target_idx == 1 && (ev & 2) != 0 {
-            seen_p0_t1_2xx = true;
-        }
-        if pool_idx == 1 && (ev & 4) != 0 {
-            seen_p1_5xx = true;
-        }
-    }
-    assert(seen_p0_t0_fail && seen_p0_t1_2xx && seen_p1_5xx);
+    verify_retry_telemetry_counts(telem_ring);
     net::tcp_close(fe_listen);
     net::tcp_close(up_listen);
     print("DATAPLANE_RETRY_OK\n");
@@ -1350,7 +1406,13 @@ fn tls_send_all_app(fd: i64, ep: tls::TlsEndpoint&, data: const u8[:]) -> bool {
     return off == data.len;
 }
 
-fn tls_pump_handshake_step(fd: i64, ep: tls::TlsEndpoint&, set_cert: bool, cert: const u8[:], key: const u8[:]) -> bool {
+fn tls_pump_handshake_step(
+    fd:       i64,
+    ep:       tls::TlsEndpoint&,
+    set_cert: bool,
+    cert:     const u8[:],
+    key:      const u8[:],
+) -> bool {
     var wbuf:  u8[16384] = [0; 16384];
     var steps: i32       = 0;
     while !tls::tls_endpoint_is_established(ep) && steps < 4000 {
@@ -1374,7 +1436,8 @@ fn tls_pump_handshake_step(fd: i64, ep: tls::TlsEndpoint&, set_cert: bool, cert:
         let rn = net::tcp_recv_nonblocking_slice(fd, wbuf[..]);
         if rn > 0 {
             let _, fst = tls::tls_endpoint_feed_wire(ep, wbuf[..rn]);
-            guard fst == tls::TlsBackendStatus.Ok || fst == tls::TlsBackendStatus.WantRead else { return false; };
+            guard fst == tls::TlsBackendStatus.Ok
+                || fst == tls::TlsBackendStatus.WantRead else { return false; };
         } else if rn == -2 {
             core::sleep(core::millis(1));
         } else {
@@ -1390,7 +1453,60 @@ fn tls_pump_handshake_step(fd: i64, ep: tls::TlsEndpoint&, set_cert: bool, cert:
     return tls::tls_endpoint_is_established(ep);
 }
 
-fn serve_one_tls_upstream_conn(fd: i64, cert: const u8[:], key: const u8[:], hits: const core::SpscRing&) {
+fn send_tls_upstream_reply_and_shutdown(
+    fd:      i64,
+    ep:      tls::TlsEndpoint&,
+    rx_app:  const u8[..65536]&,
+    hdr_end: i64,
+    cl:      i64,
+) {
+    if core::contains(rx_app[..hdr_end], "GET /tls-") {
+        let ok_hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntls-up-ok!";
+        let _ = tls_send_all_app(fd, ep, ok_hdr);
+    } else {
+        var resp: u8[..65536] = [];
+        assert(resp.try_append("HTTP/1.1 200 OK\r\nContent-Length: "));
+        (cl as u64).format_u64_dec(resp);
+        assert(resp.try_append("\r\nConnection: close\r\n\r\n"));
+        assert(resp.try_append(rx_app[hdr_end..hdr_end + cl]));
+        let _ = tls_send_all_app(fd, ep, resp[..]);
+    }
+    let _ = tls::tls_endpoint_shutdown(ep);
+    var dn_buf: u8[4096] = [0; 4096];
+    for _ in 4 {
+        let dn, _ = tls::tls_endpoint_drain_wire(ep, dn_buf[..]);
+        if dn <= 0 { break; }
+        let _ = send_all_blocking(fd, dn_buf[..dn]);
+    }
+}
+
+fn tls_upstream_pump_read(
+    fd:     i64,
+    ep:     tls::TlsEndpoint&,
+    rx_app: u8[..65536]&,
+) -> bool {
+    var wbuf: u8[8192] = [0; 8192];
+    var pbuf: u8[8192] = [0; 8192];
+    let rn = net::tcp_recv_nonblocking_slice(fd, wbuf[..]);
+    if rn > 0 {
+        let _, _ = tls::tls_endpoint_feed_wire(ep, wbuf[..rn]);
+    } else if rn != -2 {
+        return false;
+    }
+    for _ in 8 {
+        let an, _ = tls::tls_endpoint_read_app(ep, pbuf[..]);
+        if an <= 0 { break; }
+        guard rx_app.try_append(pbuf[..an]) else { return false; };
+    }
+    return true;
+}
+
+fn serve_one_tls_upstream_conn(
+    fd:   i64,
+    cert: const u8[:],
+    key:  const u8[:],
+    hits: const core::SpscRing&,
+) {
     defer net::tcp_close(fd);
     net::tcp_set_nonblocking(fd, true);
     net::tcp_set_nodelay(fd, true);
@@ -1410,22 +1526,10 @@ fn serve_one_tls_upstream_conn(fd: i64, cert: const u8[:], key: const u8[:], hit
     guard tls_pump_handshake_step(fd, ep, true, cert, key) else { return; };
 
     var rx_app: u8[..65536] = [];
-    var wbuf:   u8[8192]    = [0; 8192];
-    var pbuf:   u8[8192]    = [0; 8192];
     var tries:  i32         = 0;
     var hend:   i64         = -1;
     while tries < 4000 {
-        let rn = net::tcp_recv_nonblocking_slice(fd, wbuf[..]);
-        if rn > 0 {
-            let _, _ = tls::tls_endpoint_feed_wire(ep, wbuf[..rn]);
-        } else if rn != -2 {
-            break;
-        }
-        for _ in 8 {
-            let an, _ = tls::tls_endpoint_read_app(ep, pbuf[..]);
-            if an <= 0 { break; }
-            guard rx_app.try_append(pbuf[..an]) else { return; };
-        }
+        guard tls_upstream_pump_read(fd, ep, rx_app) else { return; };
         if hend < 0 {
             hend = core::find(rx_app[..], "\r\n\r\n");
         }
@@ -1434,25 +1538,7 @@ fn serve_one_tls_upstream_conn(fd: i64, cert: const u8[:], key: const u8[:], hit
             let cl = parse_content_length_simple(rx_app[..hdr_end]);
             if rx_app.len >= hdr_end + cl {
                 let _ = core::spsc_push(hits, 1);
-                if core::contains(rx_app[..hdr_end], "GET /tls-up") {
-                    let _ = tls_send_all_app(
-                        fd, ep, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntls-up-ok!",
-                    );
-                } else {
-                    var resp: u8[..65536] = [];
-                    assert(resp.try_append("HTTP/1.1 200 OK\r\nContent-Length: "));
-                    (cl as u64).format_u64_dec(resp);
-                    assert(resp.try_append("\r\nConnection: close\r\n\r\n"));
-                    assert(resp.try_append(rx_app[hdr_end..hdr_end + cl]));
-                    let _ = tls_send_all_app(fd, ep, resp[..]);
-                }
-                let _ = tls::tls_endpoint_shutdown(ep);
-                var dn_buf: u8[4096] = [0; 4096];
-                for _ in 4 {
-                    let dn, _ = tls::tls_endpoint_drain_wire(ep, dn_buf[..]);
-                    if dn <= 0 { break; }
-                    let _ = send_all_blocking(fd, dn_buf[..dn]);
-                }
+                send_tls_upstream_reply_and_shutdown(fd, ep, rx_app, hdr_end, cl);
                 return;
             }
         }
@@ -1467,6 +1553,23 @@ thread_fn mock_tls_upstream_worker(args: MockTlsUpArgs) {
         let fd = net::tcp_accept_nonblocking(args.listen_fd);
         if fd > 0 {
             serve_one_tls_upstream_conn(fd, args.cert_pem[..], args.key_pem[..], args.hits_ring);
+        } else {
+            core::sleep(core::millis(1));
+        }
+    }
+}
+
+struct EofCloseArgs {
+    listen_fd: i64            = -1,
+    stop_ring: core::SpscRing = core::SpscRing { .. },
+}
+
+thread_fn mock_eof_accept_close_worker(args: EofCloseArgs) {
+    var stop_val: u64 = 0;
+    while !core::spsc_pop(args.stop_ring, stop_val) {
+        let fd = net::tcp_accept_nonblocking(args.listen_fd);
+        if fd > 0 {
+            net::tcp_close(fd);
         } else {
             core::sleep(core::millis(1));
         }
@@ -1534,18 +1637,61 @@ fn tls_client_post_and_recv(
     return out_app.len > 0;
 }
 
+fn build_upstream_tls_test_config(
+    fe_port:  u16,
+    bad_port: u16,
+    fin_port: u16,
+    up_port:  u16,
+    out_cfg:  config::EdgeConfig&,
+) {
+    var cfg_json: u8[>..] = [];
+    cfg_json.append("{\"listeners\":[{\"name\":\"https\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
+    core::format_u64_dec(fe_port, cfg_json);
+    cfg_json.append(",\"protocol\":\"https\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],");
+    cfg_json.append("\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",");
+    cfg_json.append("\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",");
+    cfg_json.append("\"domains\":[\"edge.local\"],\"accept_tos\":true},");
+    cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[");
+    cfg_json.append("{\"name\":\"ptls\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,");
+    cfg_json.append("\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":5000},\"targets\":[");
+    cfg_json.append("{\"id\":\"tls_bad0\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(bad_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
+    cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(up_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]},");
+    cfg_json.append("{\"name\":\"ptls_fin\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":2500,");
+    cfg_json.append("\"read_ms\":5000,\"write_ms\":2500,\"idle_ms\":5000},\"targets\":[");
+    cfg_json.append("{\"id\":\"tls_fin0\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(fin_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
+    cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(up_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]}],\"routes\":[");
+    cfg_json.append("{\"name\":\"rtls_fin\",\"host\":\"*\",\"path_prefix\":\"/tls-fin-retry\",");
+    cfg_json.append("\"pool\":\"ptls_fin\",\"retry_idempotent_on_connect_fail\":1},");
+    cfg_json.append("{\"name\":\"rtls\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"ptls\",");
+    cfg_json.append("\"retry_idempotent_on_connect_fail\":1,\"max_body_bytes\":65536}],");
+    cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":64,\"max_header_bytes\":8192}}");
+    assert(config::parse_config_json(cfg_json[..], out_cfg));
+    assert(config::validate_config(out_cfg));
+}
+
 fn test_upstream_tls_and_large_record() {
     let bad_port, bad_ok = find_refused_port();
+    let fin_listen, fin_port, fin_ok = bind_ephemeral_listener();
     let up_listen, up_port, up_ok = bind_ephemeral_listener();
     let fe_listen, fe_port, fe_ok = bind_ephemeral_listener();
-    assert(bad_ok && up_ok && fe_ok);
+    assert(bad_ok && fin_ok && up_ok && fe_ok);
 
+    var fin_stop, ok_fs = core::spsc_init(4);
     var up_stop, ok_us = core::spsc_init(4);
     var up_hits, ok_uh = core::spsc_init(64);
     var snap_ring, ok_sn = core::spsc_init(4096);
     var w_stop, ok_ws = core::spsc_init(4);
     var telem_ring, ok_tl = core::spsc_init(64);
-    assert(ok_us && ok_uh && ok_sn && ok_ws && ok_tl);
+    assert(ok_fs && ok_us && ok_uh && ok_sn && ok_ws && ok_tl);
+    defer core::spsc_close(fin_stop);
     defer core::spsc_close(up_stop);
     defer core::spsc_close(up_hits);
     defer {
@@ -1575,25 +1721,8 @@ fn test_upstream_tls_and_large_record() {
     var up_key_pem: u8[>..] = [];
     build_p256_pkcs8_pem(up_p, up_key_pem);
 
-    var cfg_json: u8[>..] = [];
-    cfg_json.append("{\"listeners\":[{\"name\":\"https\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
-    cfg_json.append(",\"protocol\":\"https\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],");
-    cfg_json.append("\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",\"domains\":[\"edge.local\"],\"accept_tos\":true},");
-    cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
-    cfg_json.append("\"pools\":[{\"name\":\"ptls\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":5000},\"targets\":[");
-    cfg_json.append("{\"id\":\"tls_bad0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
-    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
-    cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]}],");
-    cfg_json.append("\"routes\":[{\"name\":\"rtls\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"ptls\",\"retry_idempotent_on_connect_fail\":1,\"max_body_bytes\":65536}],");
-    cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":64,\"max_header_bytes\":8192}}");
-
     var cfg = config::EdgeConfig { .. };
-    assert(config::parse_config_json(cfg_json[..], cfg));
-    assert(config::validate_config(cfg));
+    build_upstream_tls_test_config(fe_port, bad_port, fin_port, up_port, cfg);
 
     var coord = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(coord);
@@ -1606,6 +1735,10 @@ fn test_upstream_tls_and_large_record() {
     state::zeroize_acme_event(ev_fe);
     push_snapshot_wire(coord, snap_ring);
 
+    let fin_tid = thread_spawn(mock_eof_accept_close_worker, EofCloseArgs {
+        listen_fd: fin_listen,
+        stop_ring: fin_stop,
+    });
     var tls_up_args = MockTlsUpArgs {
         listen_fd: up_listen,
         stop_ring: up_stop,
@@ -1632,9 +1765,19 @@ fn test_upstream_tls_and_large_record() {
     assert(tls_client_post_and_recv(fe_port, "edge.local", ca_der[..], get_req, resp1));
     assert(core::contains(resp1[..], "200 OK") && core::contains(resp1[..], "tls-up-ok!"));
 
-    // 2. >16 KiB (24576-byte) HTTPS client + TLS upstream round-trip exercising multi-record drain
+    // 2. Mid-TLS-handshake clean TCP FIN on tls_fin0 retries immediately onto tls_good1
+    let t_fin0 = core::monotonic_now();
+    var resp_fin: u8[..65536] = [];
+    let fin_req = "GET /tls-fin-retry HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n";
+    assert(tls_client_post_and_recv(fe_port, "edge.local", ca_der[..], fin_req, resp_fin));
+    let fin_ms = core::as_millis(core::duration_since(core::monotonic_now(), t_fin0));
+    assert(core::contains(resp_fin[..], "200 OK") && core::contains(resp_fin[..], "tls-up-ok!"));
+    assert(fin_ms < 1500);
+
+    // 3. >16 KiB (24576-byte) HTTPS client + TLS upstream round-trip
     var big_req: u8[..65536] = [];
-    assert(big_req.try_append("POST /tls-echo HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 24576\r\nConnection: close\r\n\r\n"));
+    let p24_hdr = "POST /tls-echo HTTP/1.1\r\nHost: edge.local\r\nContent-Length: 24576\r\nConnection: close\r\n\r\n";
+    assert(big_req.try_append(p24_hdr));
     let body_24k: u8[24576] = ['Z'; 24576];
     assert(big_req.try_append(body_24k[..]));
     var resp2: u8[..65536] = [];
@@ -1649,14 +1792,26 @@ fn test_upstream_tls_and_large_record() {
     assert(thread_wait(w_tid));
     assert(core::spsc_push(up_stop, 1));
     assert(thread_wait(up_tid));
+    assert(core::spsc_push(fin_stop, 1));
+    assert(thread_wait(fin_tid));
     net::tcp_close(fe_listen);
     net::tcp_close(up_listen);
+    net::tcp_close(fin_listen);
     print("DATAPLANE_UPSTREAM_TLS_OK\n");
 }
 
 // ---- Scenario 5: Streamed 103 Early Hints, UntilEof Via, Zero-Spin & Reload
 
-fn test_worker_idle_no_spin_deadline_and_reload() {
+fn accept_blocking_one(listen_fd: i64) -> i64 {
+    for _ in 500 {
+        let fd = net::tcp_accept_nonblocking(listen_fd);
+        if fd > 0 { return fd; }
+        core::sleep(core::millis(1));
+    }
+    return -1;
+}
+
+fn test_worker_idle_and_deadline_clamp() {
     let fe_listen, fe_port, fe_ok = bind_ephemeral_listener();
     assert(fe_ok);
     defer net::tcp_close(fe_listen);
@@ -1666,7 +1821,6 @@ fn test_worker_idle_no_spin_deadline_and_reload() {
     var coord = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(coord);
     assert(state::init_coordinator_state(cfg, 1000, coord));
-
     var snap = state::RuntimeSnapshot { .. };
     defer state::zeroize_runtime_snapshot(snap);
     assert(state::build_runtime_snapshot(coord, snap));
@@ -1676,22 +1830,16 @@ fn test_worker_idle_no_spin_deadline_and_reload() {
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
 
-    // Connect a client and send only a partial incomplete HTTP/1.1 head.
     let cfd = connect_client_blocking(fe_port);
     assert(cfd >= 0);
     defer net::tcp_close(cfd);
     assert(send_all_blocking(cfd, "GET /partial HTTP/1.1\r\nHost: localhost\r\n"));
 
-    var sfd: i64 = -1;
-    for _ in 500 {
-        sfd = net::tcp_accept_nonblocking(fe_listen);
-        if sfd > 0 { break; }
-        core::sleep(core::millis(1));
-    }
+    let sfd = accept_blocking_one(fe_listen);
     assert(sfd > 0);
-    assert(dataplane::worker_accept_conn(w, snap, sfd, 0, "127.0.0.1", core::as_nanos(core::monotonic_now())));
+    let t_accept = core::as_nanos(core::monotonic_now());
+    assert(dataplane::worker_accept_conn(w, snap, sfd, 0, "127.0.0.1", t_accept));
 
-    // Consume partial bytes into client_rx so client_rx.len > 0 while waiting on OS POLL_READ.
     for _ in 5 {
         let _ = dataplane::worker_step_once(w, snap, dec, 2, core::as_nanos(core::monotonic_now()));
     }
@@ -1700,8 +1848,6 @@ fn test_worker_idle_no_spin_deadline_and_reload() {
     let idle_ms = core::as_millis(core::duration_since(core::monotonic_now(), t_idle0));
     assert(stepped_idle == 0 && idle_ms >= 100);
 
-    // Deadline clamp check: 5000 ms call timeout must clamp to slot deadline (~40 ms),
-    // and next step after expiry closes the stalled slot cleanly.
     w.conns[0].deadline_ns = core::as_nanos(core::monotonic_now()) + 40000000;
     let t_clamp0 = core::monotonic_now();
     let _ = dataplane::worker_step_once(w, snap, dec, 5000, core::as_nanos(t_clamp0));
@@ -1709,10 +1855,26 @@ fn test_worker_idle_no_spin_deadline_and_reload() {
     assert(clamp_ms < 500);
     let _ = dataplane::worker_step_once(w, snap, dec, 10, core::as_nanos(core::monotonic_now()));
     assert(w.active_conn_count == 0);
+}
 
-    // Reload remapping check: target-delete shifts target "t1" from index 1 -> 0 cleanly.
-    w.conns.clear();
-    w.free_slots.clear();
+fn test_worker_reload_orphan_and_drain() {
+    var cfg = config::EdgeConfig { .. };
+    init_single_pool_config(8080, 9001, false, cfg);
+    var coord = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord);
+    assert(state::init_coordinator_state(cfg, 1000, coord));
+    var snap2 = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap2);
+    assert(state::build_runtime_snapshot(coord, snap2));
+    snap2.config_version = 2;
+    assert(snap2.pools[0].target_ids[0].try_set("t1"));
+
+    var w = dataplane::WorkerRuntime { .. };
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+
+    // 1. Target shift 1 -> 0 preserves live count; missing target orphans slot safely.
     w.conns.push(dataplane::ConnSlot {
         in_use:                true,
         stage:                 dataplane::ConnStage.RelayBody,
@@ -1726,28 +1888,333 @@ fn test_worker_idle_no_spin_deadline_and_reload() {
     assert(w.conns[0].target_id.try_set("t1"));
     assert(w.conns[0].route_name.try_set("root"));
     w.target_active_conns[0][1] = 1;
-
-    var snap2 = state::RuntimeSnapshot { .. };
-    defer state::zeroize_runtime_snapshot(snap2);
-    assert(state::build_runtime_snapshot(coord, snap2));
-    snap2.config_version = 2;
-    assert(snap2.pools[0].target_ids[0].try_set("t1"));
     dataplane::worker_reconcile_snapshot(w, snap2);
     assert(w.conns[0].target_idx == 0 && !w.conns[0].indices_orphaned);
     assert(dataplane::worker_live_target_conns(w, 0, 0) == 1);
     assert(dataplane::worker_live_target_conns(w, 0, 1) == 0);
 
-    // Drain mode: 503 response leaves active_conns exact at 0.
-    snap2.is_draining = true;
+    // 2. Deleting target while slots sit in SendUpstreamHead & UpstreamTlsHandshake must never OOB.
+    let sink_l, sink_p, sink_ok = bind_ephemeral_listener();
+    let cl_l, cl_p, cl_ok = bind_ephemeral_listener();
+    assert(sink_ok && cl_ok);
+    defer net::tcp_close(sink_l);
+    defer net::tcp_close(cl_l);
+
+    let c_app = connect_client_blocking(cl_p);
+    let c_srv = accept_blocking_one(cl_l);
+    let u_cli = connect_client_blocking(sink_p);
+    let u_srv = accept_blocking_one(sink_l);
+    assert(c_app >= 0 && c_srv > 0 && u_cli >= 0 && u_srv > 0);
+    defer net::tcp_close(c_app);
+    defer net::tcp_close(u_srv);
+    let _ = net::tcp_set_nonblocking(c_srv, true);
+    let _ = net::tcp_set_nonblocking(u_cli, true);
+
+    w.conns.clear();
+    w.free_slots.clear();
+    w.conns.push(dataplane::ConnSlot {
+        in_use:                true,
+        stage:                 dataplane::ConnStage.SendUpstreamHead,
+        client_fd:             c_srv,
+        upstream_fd:           u_cli,
+        upstream_writable:     true,
+        pool_idx:              0,
+        target_idx:            0,
+        route_idx:             0,
+        counted_target_active: true,
+        deadline_ns:           9999999999999999,
+        ..
+    });
+    assert(w.conns[0].upstream_tx.try_append("GET /orphaned HTTP/1.1\r\n\r\n"));
+    assert(w.conns[0].pool_name.try_set("up") && w.conns[0].target_id.try_set("deleted_t0"));
+    w.active_conn_count = 1;
     snap2.config_version = 3;
-    w.conns[0].counted_target_active = false;
-    w.conns[0].in_use = false;
     dataplane::worker_reconcile_snapshot(w, snap2);
-    assert(dataplane::worker_live_target_conns(w, 0, 0) == 0);
+    assert(w.conns[0].indices_orphaned && w.conns[0].pool_idx == -1);
+    let _ = dataplane::worker_step_once(w, snap2, dec, 2, core::as_nanos(core::monotonic_now()));
+    assert(w.conns[0].stage == dataplane::ConnStage.RelayBody);
+    assert(!w.conns[0].in_use || dataplane::worker_live_target_conns(w, 0, 0) == 0);
+}
+
+fn step_worker_n_ticks(
+    w:     dataplane::WorkerRuntime&,
+    snap:  state::RuntimeSnapshot&,
+    dec:   dataplane::CoreDecision&,
+    ticks: i32,
+) {
+    for _ in ticks {
+        let _ = dataplane::worker_step_once(w, snap, dec, 2, core::as_nanos(core::monotonic_now()));
+    }
+}
+
+fn step_worker_until_stage(
+    w:     dataplane::WorkerRuntime&,
+    snap:  state::RuntimeSnapshot&,
+    dec:   dataplane::CoreDecision&,
+    stage: dataplane::ConnStage,
+) {
+    for _ in 400 {
+        let _ = dataplane::worker_step_once(w, snap, dec, 2, core::as_nanos(core::monotonic_now()));
+        if w.conns[0].stage == stage {
+            return;
+        }
+    }
+}
+
+fn step_worker_past_client_head(
+    w:    dataplane::WorkerRuntime&,
+    snap: state::RuntimeSnapshot&,
+    dec:  dataplane::CoreDecision&,
+) {
+    for _ in 400 {
+        let _ = dataplane::worker_step_once(w, snap, dec, 2, core::as_nanos(core::monotonic_now()));
+        let st = w.conns[0].stage;
+        if st == dataplane::ConnStage.ConnectUpstream || st == dataplane::ConnStage.RelayBody {
+            return;
+        }
+    }
+}
+
+fn test_orphaned_tls_handshake_no_oob() {
+    let up_l, up_p, up_ok = bind_ephemeral_listener();
+    let cl_l, cl_p, cl_ok = bind_ephemeral_listener();
+    assert(up_ok && cl_ok);
+    defer net::tcp_close(up_l);
+    defer net::tcp_close(cl_l);
+
+    let root_p:   u8[32] = [0x71; 32];
+    let up_key_b: u8[32] = [0x72; 32];
+    var ca_der: u8[..2048] = [];
+    var up_der: u8[..4096] = [];
+    build_p256_cert_der(root_p, root_p, "Orphan CA", "Orphan CA", true, "", ca_der);
+    build_p256_cert_der(root_p, up_key_b, "Orphan CA", "orphan.test", false, "orphan.test", up_der);
+    var up_cert_pem: u8[>..] = [];
+    append_pem_block("CERTIFICATE", up_der[..], up_cert_pem);
+    var up_key_pem: u8[>..] = [];
+    build_p256_pkcs8_pem(up_key_b, up_key_pem);
+
+    var up_stop, ok_us = core::spsc_init(4);
+    var up_hits, ok_uh = core::spsc_init(8);
+    assert(ok_us && ok_uh);
+    defer core::spsc_close(up_stop);
+    defer core::spsc_close(up_hits);
+    var up_args = MockTlsUpArgs { listen_fd: up_l, stop_ring: up_stop, hits_ring: up_hits, .. };
+    assert(up_args.cert_pem.try_set(up_cert_pem[..]) && up_args.key_pem.try_set(up_key_pem[..]));
+    let up_tid = thread_spawn(mock_tls_upstream_worker, up_args);
+
+    var cfg = config::EdgeConfig { .. };
+    init_single_pool_config(cl_p, up_p, false, cfg);
+    var coord = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord);
+    assert(state::init_coordinator_state(cfg, 1000, coord));
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(coord, snap));
+
+    let c_app = connect_client_blocking(cl_p);
+    let c_srv = accept_blocking_one(cl_l);
+    let u_cli = connect_client_blocking(up_p);
+    assert(c_app >= 0 && c_srv > 0 && u_cli >= 0);
+    defer net::tcp_close(c_app);
+    let _ = net::tcp_set_nonblocking(c_srv, true);
+    let _ = net::tcp_set_nonblocking(u_cli, true);
+
+    var w = dataplane::WorkerRuntime { .. };
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+    assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, ca_der[..]));
+
+    var ucfg = tls::TlsBackendConfig {
+        kind:        tls::TlsBackendKind.PureGoose, min_version: tls::TlsMinVersion.Tls13,
+        is_server:   false, use_system_roots: false, enable_session_tickets: false,
+        trust_store: w.upstream_trust_store, ..
+    };
+    assert(ucfg.server_name.try_set("orphan.test") && ucfg.alpn_wire.try_set("\x08http/1.1"));
+    let uep, ust = tls::tls_endpoint_open(ucfg);
+    assert(ust == tls::TlsBackendStatus.Ok);
+
+    w.conns.push(dataplane::ConnSlot {
+        in_use:            true,
+        stage:             dataplane::ConnStage.UpstreamTlsHandshake,
+        client_fd:         c_srv,
+        upstream_fd:       u_cli,
+        has_upstream_tls:  true,
+        upstream_tls:      uep,
+        upstream_use_tls:  true,
+        upstream_writable: true,
+        pool_idx:          0,
+        target_idx:        0,
+        route_idx:         0,
+        deadline_ns:       core::as_nanos(core::monotonic_now()) + 3000000000,
+        ..
+    });
+    assert(w.conns[0].pool_name.try_set("up") && w.conns[0].target_id.try_set("deleted_t0"));
+    w.active_conn_count = 1;
+    snap.config_version = 2;
+    dataplane::worker_reconcile_snapshot(w, snap);
+    assert(w.conns[0].indices_orphaned && w.conns[0].pool_idx == -1);
+    step_worker_until_stage(w, snap, dec, dataplane::ConnStage.RelayBody);
+    assert(w.conns[0].stage == dataplane::ConnStage.RelayBody);
+    dataplane::worker_close(w);
+    assert(core::spsc_push(up_stop, 1));
+    assert(thread_wait(up_tid));
+}
+
+struct Client24kPostArgs {
+    port:      u16        = 0,
+    trust_der: u8[..2048] = [],
+}
+
+thread_fn https_24k_post_sender_thread(args: Client24kPostArgs) {
+    var big_req: u8[..65536] = [];
+    let hdr = "POST /big24 HTTP/1.1\r\nHost: a.example.test\r\nContent-Length: 24576\r\nConnection: close\r\n\r\n";
+    assert(big_req.try_append(hdr));
+    let body_24k: u8[24576] = ['B'; 24576];
+    assert(big_req.try_append(body_24k[..]));
+    var dummy_resp: u8[..65536] = [];
+    let _ = tls_client_post_and_recv(
+        args.port, "a.example.test", args.trust_der[..], big_req[..], dummy_resp,
+    );
+}
+
+fn verify_streaming_deadline_advances_once() {
+    let cl_l, cl_p, cl_ok = bind_ephemeral_listener();
+    let up_l, up_p, up_ok = bind_ephemeral_listener();
+    assert(cl_ok && up_ok);
+    defer net::tcp_close(cl_l);
+    defer net::tcp_close(up_l);
+
+    var cfg = config::EdgeConfig { .. };
+    init_single_pool_config(cl_p, up_p, false, cfg);
+    var coord = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord);
+    assert(state::init_coordinator_state(cfg, 1000, coord));
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(coord, snap));
+
+    let c_app = connect_client_blocking(cl_p);
+    let c_srv = accept_blocking_one(cl_l);
+    let u_cli = connect_client_blocking(up_p);
+    let u_srv = accept_blocking_one(up_l);
+    assert(c_app >= 0 && c_srv > 0 && u_cli >= 0 && u_srv > 0);
+    defer net::tcp_close(c_app);
+    defer net::tcp_close(u_srv);
+    let _ = net::tcp_set_nonblocking(c_app, true);
+    let _ = net::tcp_set_nonblocking(u_cli, true);
+
+    var w = dataplane::WorkerRuntime { .. };
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+    assert(dataplane::worker_accept_conn(w, snap, c_srv, 0, "127.0.0.1", 1000));
+    w.conns[0].stage = dataplane::ConnStage.RelayBody;
+    w.conns[0].upstream_fd = u_cli;
+    w.conns[0].pool_idx = 0;
+    w.conns[0].target_idx = 0;
+    w.conns[0].route_idx = 0;
+    w.conns[0].resp_head_parsed = true;
+    w.conns[0].resp_head_sent = true;
+    w.conns[0].relay = proxy::relay_init(
+        proxy::StreamBodyMode.FixedLength, 0, proxy::StreamBodyMode.Chunked, 0,
+    );
+    let old_dl: u64 = 1000000000;
+    w.conns[0].deadline_ns = old_dl;
+    w.conns[0].upstream_writable = true;
+
+    let _ = dataplane::worker_step_once(w, snap, dec, 1, 1000);
+    assert(send_all_blocking(u_srv, "5\r\nhello\r\n"));
+    core::sleep(core::millis(5));
+    let _ = dataplane::worker_step_once(w, snap, dec, 10, 500000000);
+    assert(w.conns[0].client_tx.len == 0 && w.conns[0].upstream_rx.len == 0);
+    assert(w.conns[0].deadline_ns > old_dl);
+    var app_rx: u8[..131072] = [];
+    assert(recv_until_pattern(c_app, app_rx, "hello"));
+}
+
+fn test_https_24k_no_spin_and_streaming_deadline() {
+    verify_streaming_deadline_advances_once();
+
+    let fe_l, fe_p, fe_ok = bind_ephemeral_listener();
+    let up_l, up_p, up_ok = bind_ephemeral_listener();
+    assert(fe_ok && up_ok);
+    defer net::tcp_close(fe_l);
+    defer net::tcp_close(up_l);
+
+    let root_p:   u8[32] = [0x61; 32];
+    let fe_p_key: u8[32] = [0x62; 32];
+    var ca_der: u8[..2048] = [];
+    var fe_der: u8[..4096] = [];
+    build_p256_cert_der(root_p, root_p, "Edge Spin CA", "Edge Spin CA", true, "", ca_der);
+    build_p256_cert_der(
+        root_p, fe_p_key, "Edge Spin CA", "a.example.test", false, "a.example.test", fe_der,
+    );
+    var fe_cert_pem: u8[>..] = [];
+    append_pem_block("CERTIFICATE", fe_der[..], fe_cert_pem);
+    var fe_key_pem: u8[>..] = [];
+    build_p256_pkcs8_pem(fe_p_key, fe_key_pem);
+
+    var cfg = config::EdgeConfig { .. };
+    init_single_pool_config(fe_p, up_p, true, cfg);
+    var coord = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord);
+    assert(state::init_coordinator_state(cfg, 1000, coord));
+    var ev_fe = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_fe.domain.try_set("a.example.test"));
+    ev_fe.cert_pem.append(fe_cert_pem[..]);
+    ev_fe.key_pem.append(fe_key_pem[..]);
+    assert(state::apply_acme_event(coord, ev_fe));
+    state::zeroize_acme_event(ev_fe);
+
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(coord, snap));
+
+    var w = dataplane::WorkerRuntime { .. };
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+
+    var cargs = Client24kPostArgs { port: fe_p, .. };
+    assert(cargs.trust_der.try_set(ca_der[..]));
+    let ctid = thread_spawn(https_24k_post_sender_thread, cargs);
+
+    let sfd = accept_blocking_one(fe_l);
+    assert(sfd > 0);
+    assert(dataplane::worker_accept_conn(w, snap, sfd, 0, "127.0.0.1", core::as_nanos(core::monotonic_now())));
+    step_worker_past_client_head(w, snap, dec);
+    let up_srv = accept_blocking_one(up_l);
+    assert(up_srv > 0);
+    defer net::tcp_close(up_srv);
+
+    step_worker_n_ticks(w, snap, dec, 20);
+    assert(!dataplane::conn_slot_has_pending_local_work(w.conns[0]));
+    var probe_slot = dataplane::ConnSlot {
+        in_use:             true,
+        stage:              dataplane::ConnStage.SendUpstreamHead,
+        upstream_fd:        1,
+        has_client_tls:     true,
+        client_tls_more_in: true,
+        ..
+    };
+    assert(probe_slot.upstream_tx.try_append("POST /x HTTP/1.1\r\n\r\n"));
+    assert(!dataplane::conn_slot_has_pending_local_work(probe_slot));
+
+    let t_idle0 = core::monotonic_now();
+    let stepped = dataplane::worker_step_once(w, snap, dec, 150, core::as_nanos(t_idle0));
+    let idle_ms = core::as_millis(core::duration_since(core::monotonic_now(), t_idle0));
+    assert(stepped == 0 && idle_ms >= 100);
+
+    let _ = dataplane::worker_step_once(w, snap, dec, 1, w.conns[0].deadline_ns + 1000);
+    assert(thread_wait(ctid));
 }
 
 fn test_stream_1xx_eof_via_and_idle_timeout() {
-    test_worker_idle_no_spin_deadline_and_reload();
+    test_worker_idle_and_deadline_clamp();
+    test_worker_reload_orphan_and_drain();
+    test_orphaned_tls_handshake_no_oob();
+    test_https_24k_no_spin_and_streaming_deadline();
 
     let up_listen, up_port, up_ok = bind_ephemeral_listener();
     let fe_listen, fe_port, fe_ok = bind_ephemeral_listener();
