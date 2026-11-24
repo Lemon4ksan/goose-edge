@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Protocol-neutral edge request policy, routing, rate limiting, and upstream head preparation.
+namespace dataplane;
+
+fn build_https_redirect_location(norm_host: const u8[:], uri: const u8[:], out_loc: u8[..2400]&) -> bool {
+    var committed = false;
+    defer if !committed { out_loc.clear(); };
+    out_loc.clear();
+    guard norm_host.len > 0 && uri.len > 0 else { return false; }
+    guard out_loc.try_append("https://") else { return false; }
+    if norm_host.contains_byte(':') {
+        guard out_loc.try_push('[') else { return false; }
+        guard out_loc.try_append(norm_host) else { return false; }
+        guard out_loc.try_push(']') else { return false; }
+    } else {
+        guard out_loc.try_append(norm_host) else { return false; }
+    }
+    guard out_loc.try_append(uri) else { return false; }
+    committed = true;
+    return true;
+}
+
+fn finalize_local_response(
+    res:        http::Response&,
+    action:     CoreAction,
+    keep_alive: bool,
+    via_name:   const u8[:],
+    out_dec:    CoreDecision&,
+) {
+    out_dec.action = action;
+    out_dec.status_code = res.status_code;
+    if !keep_alive {
+        http::set_header(res.headers, "Connection", "close");
+    }
+    out_dec.response_headers = res.headers;
+    out_dec.response_body.clear();
+    if res.body.len > 0 {
+        out_dec.response_body.append(res.body[..]);
+    }
+    out_dec.response_wire.clear();
+    server::serialize_http1_response(res, via_name, out_dec.response_wire);
+}
+
+fn emit_error_decision(
+    out_dec:         CoreDecision&,
+    status_code:     i32,
+    message:         const u8[:],
+    keep_alive:      bool,
+    via_name:        const u8[:],
+    retry_after_sec: u64,
+) {
+    var res = http::Response { status_code: status_code, .. };
+    http::set_header(res.headers, "Content-Type", "text/plain");
+    http::set_header(res.headers, "Cache-Control", "no-store");
+    if retry_after_sec > 0 {
+        var ra_buf: u8[..24] = [];
+        retry_after_sec.format_u64_dec(ra_buf);
+        http::set_header(res.headers, "Retry-After", ra_buf[..]);
+    }
+    if message.len > 0 {
+        res.body.append(message);
+    }
+    finalize_local_response(res, CoreAction.RespondError, keep_alive, via_name, out_dec);
+}
+
+fn emit_acme_decision(
+    out_dec:    CoreDecision&,
+    key_auth:   const u8[:],
+    keep_alive: bool,
+    via_name:   const u8[:],
+) {
+    var res = http::Response { status_code: rfc::STATUS_OK, .. };
+    http::set_header(res.headers, "Content-Type", "text/plain");
+    http::set_header(res.headers, "Cache-Control", "no-store");
+    if key_auth.len > 0 {
+        res.body.append(key_auth);
+    }
+    finalize_local_response(res, CoreAction.ServeAcme, keep_alive, via_name, out_dec);
+}
+
+fn emit_redirect_decision(
+    out_dec:    CoreDecision&,
+    location:   const u8[:],
+    keep_alive: bool,
+    via_name:   const u8[:],
+) {
+    var res = http::Response { status_code: rfc::STATUS_PERMANENT_REDIRECT, .. };
+    http::set_header(res.headers, "Location", location);
+    http::set_header(res.headers, "Cache-Control", "no-store");
+    finalize_local_response(res, CoreAction.RedirectHttps, keep_alive, via_name, out_dec);
+}
+
+fn resolve_snapshot_pool_idx(snap: const state::RuntimeSnapshot&, route_idx: i32, pool_name: const u8[:]) -> i32 {
+    if route_idx >= 0 && route_idx < snap.route_pool_indices.len {
+        let cached = snap.route_pool_indices[route_idx];
+        if cached >= 0 && cached < snap.pools.len {
+            return cached;
+        }
+    }
+    return state::find_snapshot_pool_index(snap, pool_name);
+}
+
+fn ensure_route_rate_limiter(
+    limiters:  security::EdgeRateLimiter[>..]&,
+    route_idx: i32,
+    cfg:       const config::RateLimitConfig&,
+) -> bool {
+    guard route_idx >= 0 else { return false; }
+    while limiters.len <= route_idx {
+        let empty = security::EdgeRateLimiter { .. };
+        limiters.push(empty);
+    }
+    let idx = route_idx as i64;
+    if limiters[idx].arena_slot < 0 || limiters[idx].generation == 0 {
+        limiters[idx] = security::new_edge_rate_limiter(cfg.rps, cfg.burst);
+        return limiters[idx].arena_slot >= 0;
+    }
+    let expected = security::new_gcra_config(cfg.rps, cfg.burst);
+    if limiters[idx].config.emission_interval_ns != expected.emission_interval_ns ||
+       limiters[idx].config.tau_ns != expected.tau_ns {
+        limiters[idx].config = expected;
+    }
+    return true;
+}
+
+fn calc_ceil_div_u64(n: u64, d: u64) -> u64 {
+    if d == 0 || n == 0 {
+        return 0;
+    }
+    let num = core::add_sat_u64(n, core::sub_sat_u64(d, 1));
+    var cur_d = d;
+    var cur_q: u64 = 1;
+    let half_n = num >> 1;
+    while cur_d <= half_n {
+        cur_d = core::add_sat_u64(cur_d, cur_d);
+        cur_q = core::add_sat_u64(cur_q, cur_q);
+    }
+    var rem = num;
+    var q: u64 = 0;
+    while cur_q > 0 {
+        if rem >= cur_d {
+            rem = core::sub_sat_u64(rem, cur_d);
+            q = q | cur_q;
+        }
+        cur_d = cur_d >> 1;
+        cur_q = cur_q >> 1;
+    }
+    return q;
+}
+
+fn calc_worker_target_cap(max_conns_per_target: i32, workers: i32) -> i32 {
+    if max_conns_per_target <= 0 {
+        return 0;
+    }
+    if workers <= 1 {
+        return max_conns_per_target;
+    }
+    let q = calc_ceil_div_u64(max_conns_per_target as u64, workers as u64);
+    return q as i32;
+}
+
+fn has_selectable_target(cluster: const proxy::UpstreamCluster&, worker_cap: i32) -> bool {
+    guard cluster.targets.len > 0 && !cluster.circuit_open else { return false; }
+    for &t in cluster.targets {
+        if t.is_healthy && !t.draining && (worker_cap <= 0 || t.active_conns < worker_cap) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn build_route_proxy_config(
+    rt_cfg:   const config::RuntimeConfig&,
+    pool:     const state::SnapshotPool&,
+    rt:       const config::RouteConfig&,
+    via_name: const u8[:],
+) -> proxy::Config {
+    var cfg = proxy::Config {
+        preserve_host:               rt.preserve_host,
+        trust_incoming_xff:          rt_cfg.trust_xff,
+        max_active_conns_per_target: calc_worker_target_cap(pool.max_conns_per_target, rt_cfg.workers),
+        enable_rate_limiting:        false,
+        upgrade_policy: if rt.allow_websocket {
+            proxy::UpgradePolicy.AllowWebSocket
+        } else {
+            proxy::UpgradePolicy.Strip
+        },
+        ..
+    };
+    let _ = cfg.via_pseudonym.try_set(via_name);
+    return cfg;
+}
+
+fn prepare_route_upstream(
+    snap:          state::RuntimeSnapshot&,
+    pool_idx:      i32,
+    rt:            const config::RouteConfig&,
+    rewritten_uri: const u8[:],
+    head:          const ProxyRequestHead&,
+    eff_scheme:    const u8[:],
+    via_name:      const u8[:],
+    eff_now:       u64,
+    out_dec:       CoreDecision&,
+) -> i32, i32 {
+    let pool .= snap.pools[pool_idx];
+    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
+    guard has_selectable_target(pool.cluster, worker_cap) else {
+        return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
+    }
+
+    var hash_key: u8[..256] = [];
+    if pool.cluster.policy == proxy::LbPolicy.ConsistentHash {
+        let _ = router::extract_hash_key(
+            pool.hash_key, head.client_ip[..], head.uri[..], head.headers, hash_key,
+        );
+    }
+
+    var fwd_headers = head.headers;
+    if !http::has_header(fwd_headers, "Host") && head.host.len > 0 {
+        guard http::append_header(fwd_headers, "Host", head.host[..]) else {
+            return -1, rfc::STATUS_BAD_REQUEST;
+        }
+    }
+
+    var rp = proxy::ReverseProxy {
+        cluster: pool.cluster,
+        config:  build_route_proxy_config(snap.runtime, pool, rt, via_name),
+        ..
+    };
+    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at(
+        rp,
+        head.method[..],
+        rewritten_uri,
+        fwd_headers,
+        head.client_ip[..],
+        eff_scheme,
+        hash_key[..],
+        out_dec.upstream_head,
+        eff_now,
+    );
+    snap.pools[pool_idx].cluster = rp.cluster;
+
+    if ok_prep && t_idx >= 0 {
+        return t_idx, rfc::STATUS_OK;
+    }
+    if rp.total_overloaded > 0 || !has_selectable_target(snap.pools[pool_idx].cluster, worker_cap) {
+        return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
+    }
+    return -1, rfc::STATUS_BAD_GATEWAY;
+}
+
+fn try_handle_pre_route_policy(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    head:         const ProxyRequestHead&,
+    norm_host:    const u8[:],
+    via_name:     const u8[:],
+    out_dec:      CoreDecision&,
+) -> bool {
+    guard listener_cfg.protocol == config::ListenerProtocol.Http else { return false; }
+    if head.method[..].eq_ascii_fold("GET") && snap.acme_challenges.len > 0 {
+        let path_only, _, _ = head.uri[..].partition_byte('?');
+        var key_auth: u8[..256] = [];
+        if auth::find_acme_challenge(snap.acme_challenges[..], path_only, key_auth) {
+            emit_acme_decision(out_dec, key_auth[..], head.keep_alive, via_name);
+            return true;
+        }
+    }
+    guard listener_cfg.redirect_to_https else { return false; }
+    var loc_buf: u8[..2400] = [];
+    guard build_https_redirect_location(norm_host, head.uri[..], loc_buf) else {
+        emit_error_decision(out_dec, rfc::STATUS_BAD_REQUEST, "redirect URI too large", false, via_name, 0);
+        return true;
+    }
+    emit_redirect_decision(out_dec, loc_buf[..], head.keep_alive, via_name);
+    return true;
+}
+
+fn check_route_rate_limit_allowed(
+    limiters:  security::EdgeRateLimiter[>..]&,
+    route_idx: i32,
+    rt_cfg:    const config::RateLimitConfig&,
+    head:      const ProxyRequestHead&,
+    eff_now:   u64,
+    via_name:  const u8[:],
+    out_dec:   CoreDecision&,
+) -> bool {
+    guard rt_cfg.enabled else { return true; }
+    guard ensure_route_rate_limiter(limiters, route_idx, rt_cfg) else {
+        emit_error_decision(
+            out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false, via_name, 0,
+        );
+        return false;
+    }
+    let rl_key: const u8[:] = if head.client_ip.len > 0 { head.client_ip[..] } else { "unknown" };
+    let rl_dec = security::check_edge_rate_limit(limiters[route_idx], rl_key, 1, eff_now);
+    if rl_dec.allowed {
+        return true;
+    }
+    let retry_sec = max(calc_ceil_div_u64(rl_dec.retry_after_ns, NS_PER_SECOND), DEFAULT_RETRY_AFTER_SEC);
+    emit_error_decision(
+        out_dec, rfc::STATUS_TOO_MANY_REQUESTS, "rate limit exceeded", head.keep_alive, via_name, retry_sec,
+    );
+    return false;
+}
+
+fn dispatch_matched_route(
+    snap:          state::RuntimeSnapshot&,
+    limiters:      security::EdgeRateLimiter[>..]&,
+    listener_cfg:  const config::ListenerConfig&,
+    route_idx:     i32,
+    pool_idx:      i32,
+    rewritten_uri: const u8[:],
+    head:          const ProxyRequestHead&,
+    via_name:      const u8[:],
+    eff_now:       u64,
+    out_dec:       CoreDecision&,
+) -> bool {
+    let rt .= snap.routes[route_idx];
+    guard check_route_rate_limit_allowed(
+        limiters, route_idx, rt.rate_limit, head, eff_now, via_name, out_dec,
+    ) else {
+        return true;
+    }
+    if rt.max_body_bytes > 0 && head.content_length > rt.max_body_bytes {
+        emit_error_decision(out_dec, rfc::STATUS_CONTENT_TOO_LARGE, "request entity too large", false, via_name, 0);
+        return true;
+    }
+
+    let fallback_scheme: const u8[:] = if listener_cfg.protocol == config::ListenerProtocol.Https {
+        "https"
+    } else {
+        "http"
+    };
+    let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fallback_scheme };
+    let target_idx, err_st = prepare_route_upstream(
+        snap, pool_idx, rt, rewritten_uri, head, eff_scheme, via_name, eff_now, out_dec,
+    );
+    guard target_idx >= 0 else {
+        let msg: const u8[:] = if err_st == rfc::STATUS_SERVICE_UNAVAILABLE {
+            "no healthy upstream targets"
+        } else {
+            "upstream request preparation failed"
+        };
+        emit_error_decision(out_dec, err_st, msg, false, via_name, 0);
+        return true;
+    }
+
+    out_dec.action = CoreAction.ForwardUpstream;
+    out_dec.status_code = rfc::STATUS_OK;
+    out_dec.pool_idx = pool_idx;
+    out_dec.target_idx = target_idx;
+    out_dec.route_idx = route_idx;
+    out_dec.disable_buffering = rt.disable_response_buffering;
+    out_dec.is_ws_upgrade = rt.allow_websocket && head.is_ws_upgrade;
+    out_dec.allow_retry_connect = (rt.retry_idempotent_on_connect_fail > 0) &&
+        rfc::is_idempotent_method(head.method[..]);
+    return true;
+}
+
+// Evaluates policy, routing, rate limits, body limits, and upstream target selection on a
+// protocol-neutral `ProxyRequestHead`, populating `out_dec` with local wire/headers or upstream head.
+//
+// Example:
+//   listener_cfg = { protocol: Http, redirect_to_https: true }, head = { method: "GET", uri: "/app", host: "a.test" }
+//   returns: true, out_dec.action = CoreAction.RedirectHttps, out_dec.status_code = 308
+fn evaluate_request_core(
+    snap:         state::RuntimeSnapshot&,
+    limiters:     security::EdgeRateLimiter[>..]&,
+    listener_cfg: const config::ListenerConfig&,
+    head:         const ProxyRequestHead&,
+    now_ns:       u64,
+    out_dec:      CoreDecision&,
+) -> bool {
+    reset_core_decision(out_dec);
+    let eff_now = if now_ns > 0 { now_ns } else { core::as_nanos(core::monotonic_now()) };
+    let via_name: const u8[:] = if snap.runtime.via_pseudonym.len > 0 {
+        snap.runtime.via_pseudonym[..]
+    } else {
+        "goose-edge"
+    };
+
+    var norm_host: u8[..255] = [];
+    guard head.method.len > 0 && head.uri.len > 0 && router::normalize_host_header(head.host[..], norm_host) else {
+        emit_error_decision(out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0);
+        return true;
+    }
+    if try_handle_pre_route_policy(snap, listener_cfg, head, norm_host[..], via_name, out_dec) {
+        return true;
+    }
+
+    var r_match = router::RouteMatch { .. };
+    guard router::match_route(snap.routes[..], head.host[..], head.uri[..], r_match) &&
+          r_match.route_idx >= 0 && r_match.route_idx < snap.routes.len else {
+        emit_error_decision(out_dec, rfc::STATUS_NOT_FOUND, "no matching route", head.keep_alive, via_name, 0);
+        return true;
+    }
+
+    let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, snap.routes[r_match.route_idx].pool[..]);
+    guard pool_idx >= 0 && pool_idx < snap.pools.len else {
+        emit_error_decision(
+            out_dec, rfc::STATUS_SERVICE_UNAVAILABLE, "upstream pool unavailable", false, via_name, 0,
+        );
+        return true;
+    }
+    return dispatch_matched_route(
+        snap, limiters, listener_cfg, r_match.route_idx, pool_idx, r_match.rewritten_uri[..], head, via_name,
+        eff_now, out_dec,
+    );
+}

@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: Apache-2.0
+// RUN: goose --offline %s | %FileCheck %s
+// CHECK: EDGE_PROXY_CORE_OK
+
+import std;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
+import config from "../../pkg/config";
+import router from "../../pkg/router";
+import state from "../../pkg/state";
+import dataplane from "../../pkg/dataplane";
+
+fn make_route(
+    name:         const u8[:],
+    host:         const u8[:],
+    path_prefix:  const u8[:],
+    strip_prefix: const u8[:],
+    pool:         const u8[:],
+) -> config::RouteConfig {
+    var rt = config::RouteConfig { .. };
+    assert(rt.name.try_set(name));
+    assert(rt.host.try_set(host));
+    assert(rt.path_prefix.try_set(path_prefix));
+    assert(rt.strip_prefix.try_set(strip_prefix));
+    assert(rt.pool.try_set(pool));
+    return rt;
+}
+
+fn make_listener(
+    name:              const u8[:],
+    port:              u16,
+    protocol:          config::ListenerProtocol,
+    redirect_to_https: bool,
+    acme_enabled:      bool,
+) -> config::ListenerConfig {
+    var lst = config::ListenerConfig {
+        bind_port:         port,
+        protocol:          protocol,
+        redirect_to_https: redirect_to_https,
+        acme_enabled:      acme_enabled,
+        ..
+    };
+    assert(lst.name.try_set(name));
+    assert(lst.bind_host.try_set("127.0.0.1"));
+    return lst;
+}
+
+fn make_pool(
+    name:     const u8[:],
+    policy:   proxy::LbPolicy,
+    hash_knd: config::HashKeyKind,
+    hash_hdr: const u8[:],
+) -> state::SnapshotPool {
+    var sp = state::SnapshotPool {
+        cluster: proxy::new_upstream_cluster(policy, 3),
+        ..
+    };
+    assert(sp.name.try_set(name));
+    sp.hash_key.kind = hash_knd;
+    assert(sp.hash_key.param.try_set(hash_hdr));
+    return sp;
+}
+
+fn add_pool_target(sp: state::SnapshotPool&, id: const u8[:], host: const u8[:], port: u16, healthy: bool = true) {
+    assert(proxy::add_upstream_target_tls(sp.cluster, host, port, 10, false, ""));
+    let idx = sp.cluster.targets.len - 1;
+    sp.cluster.targets[idx].is_healthy = healthy;
+    if !healthy {
+        sp.cluster.targets[idx].health_state = proxy::UpstreamHealthState.Down;
+    }
+    var tid: u8[..64] = [];
+    assert(tid.try_set(id));
+    assert(sp.target_ids.try_push(tid));
+}
+
+fn wire_snapshot_routes(snap: state::RuntimeSnapshot&) {
+    snap.route_pool_indices.clear();
+    for &rt in snap.routes {
+        let p_idx = state::find_snapshot_pool_index(snap, rt.pool[..]);
+        assert(snap.route_pool_indices.try_push(p_idx));
+    }
+}
+
+fn release_limiters(limiters: security::EdgeRateLimiter[>..]&) {
+    for &lim in limiters {
+        if lim.arena_slot >= 0 {
+            security::release_edge_rate_limiter(lim);
+        }
+    }
+    limiters.clear();
+}
+
+fn test_h1_request_head_parsing() {
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+
+    // Incomplete frames return 0.
+    assert(dataplane::parse_http1_request_head("", 8192, "10.0.0.1", false, head, body_off) == 0);
+    assert(dataplane::parse_http1_request_head("\r", 8192, "10.0.0.1", false, head, body_off) == 0);
+    assert(dataplane::parse_http1_request_head("\r\n", 8192, "10.0.0.1", false, head, body_off) == 0);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a\r\n", 8192, "10.0.0.1", false, head, body_off) == 0);
+
+    // Malformed preambles return -1 (400).
+    assert(dataplane::parse_http1_request_head(" GET / HTTP/1.1\r\nHost: a\r\n\r\n", 8192, "10.0.0.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 8192, "10.0.0.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    // Basic HTTP/1.1 GET keeps connection alive and tracks scheme/client_ip/offset.
+    let raw_get: const u8[:] = "GET /app?x=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: unit\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_get, 8192, "10.0.0.2", true, head, body_off) == 1);
+    assert(head.method[..] == "GET");
+    assert(head.uri[..] == "/app?x=1");
+    assert(head.host[..] == "Example.COM:8080");
+    assert(head.scheme[..] == "https");
+    assert(head.client_ip[..] == "10.0.0.2");
+    assert(head.keep_alive);
+    assert(!head.is_ws_upgrade);
+    assert(head.body_mode == proxy::StreamBodyMode.FixedLength);
+    assert(head.content_length == 0);
+    assert(body_off == raw_get.len);
+
+    // HTTP/1.1 Connection: close.
+    let raw_close: const u8[:] = "GET /bye HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_close, 8192, "10.0.0.2", false, head, body_off) == 1);
+    assert(head.scheme[..] == "http");
+    assert(!head.keep_alive);
+
+    // HTTP/1.0 default close and explicit keep-alive.
+    let raw_10: const u8[:] = "GET /old HTTP/1.0\r\nHost: old.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_10, 8192, "10.0.0.2", false, head, body_off) == 1);
+    assert(!head.keep_alive);
+
+    let raw_10_ka: const u8[:] = "GET /old HTTP/1.0\r\nHost: old.test\r\nConnection: keep-alive\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_10_ka, 8192, "10.0.0.2", false, head, body_off) == 1);
+    assert(head.keep_alive);
+
+    // Oversize header limit -> -1 with 431 (complete and incomplete partial).
+    assert(dataplane::parse_http1_request_head(raw_get, 32, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 431);
+    let partial_big: const u8[:] = "GET /a HTTP/1.1\r\nHost: example.com\r\nX-Pad: 0123456789";
+    assert(dataplane::parse_http1_request_head(partial_big, 40, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 431);
+
+    // Transfer-Encoding + Content-Length smuggling (both orders) -> -1 with 400.
+    let smuggle_te_cl: const u8[:] = "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(smuggle_te_cl, 8192, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    let smuggle_cl_te: const u8[:] = "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(smuggle_cl_te, 8192, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    let bad_te_10: const u8[:] = "POST / HTTP/1.0\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(bad_te_10, 8192, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    let bad_te_combo: const u8[:] = "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(bad_te_combo, 8192, "10.0.0.2", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    // Missing Host in HTTP/1.1, empty Host, bad Host -> 400.
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: \r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: bad/host\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    assert(head.error_status == 400);
+
+    // Chunked & fixed-length POST body offsets.
+    let chunked_post: const u8[:] = "POST /up HTTP/1.1\r\nHost: api.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(chunked_post, 8192, "10.0.0.3", false, head, body_off) == 1);
+    assert(head.body_mode == proxy::StreamBodyMode.Chunked);
+    assert(chunked_post[body_off..] == "5\r\nhello\r\n0\r\n\r\n");
+
+    let cl_post: const u8[:] = "POST /up HTTP/1.1\r\nHost: api.test\r\nContent-Length: 5\r\n\r\nhello";
+    assert(dataplane::parse_http1_request_head(cl_post, 8192, "10.0.0.3", false, head, body_off) == 1);
+    assert(head.body_mode == proxy::StreamBodyMode.FixedLength);
+    assert(head.content_length == 5);
+    assert(cl_post[body_off..] == "hello");
+
+    // Expect: 100-continue accepted; unsupported Expect returns -1 (417).
+    let raw_exp: const u8[:] = "POST /up HTTP/1.1\r\nHost: api.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_exp, 8192, "10.0.0.3", false, head, body_off) == 1);
+    assert(head.expect_continue);
+
+    let raw_bad_exp: const u8[:] = "POST /up HTTP/1.1\r\nHost: api.test\r\nExpect: unsupported\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_bad_exp, 8192, "10.0.0.3", false, head, body_off) == -1);
+    assert(head.error_status == 417);
+
+    // WebSocket upgrade detection.
+    let raw_ws: const u8[:] = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ws, 8192, "10.0.0.4", false, head, body_off) == 1);
+    assert(head.is_ws_upgrade);
+    assert(head.keep_alive);
+}
+
+fn test_acme_before_https_redirect() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+
+    let lst = make_listener("http-redir", 80, config::ListenerProtocol.Http, true, true);
+    snap.listeners.push(lst);
+
+    var ch = auth::AcmeChallenge { .. };
+    assert(ch.token.try_set("LoqXcYV8q5ONbJQxbmR7SC"));
+    assert(ch.key_auth.try_set("LoqXcYV8q5ONbJQxbmR7SC.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"));
+    assert(snap.acme_challenges.try_push(ch));
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    // Valid ACME challenge MUST return 200 ServeAcme even when redirect_to_https == true.
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    let raw_acme: const u8[:] = "GET /.well-known/acme-challenge/LoqXcYV8q5ONbJQxbmR7SC HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_acme, 8192, "198.51.100.1", false, head, body_off) == 1);
+
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.ServeAcme);
+    assert(dec.status_code == 200);
+    assert(dec.response_body[..] == "LoqXcYV8q5ONbJQxbmR7SC.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs");
+    assert(core::contains(dec.response_wire[..], "HTTP/1.1 200 OK\r\n"));
+    assert(core::contains(dec.response_wire[..], "text/plain"));
+    assert(core::contains(dec.response_wire[..], "LoqXcYV8q5ONbJQxbmR7SC.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"));
+
+    // Regular HTTP request on redirect_to_https listener returns 308 Permanent Redirect.
+    let raw_app: const u8[:] = "GET /app?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_app, 8192, "198.51.100.1", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RedirectHttps);
+    assert(dec.status_code == 308);
+    assert(core::contains(dec.response_wire[..], "HTTP/1.1 308 Permanent Redirect\r\n"));
+    assert(core::contains(dec.response_wire[..], "Location: https://example.com/app?x=1\r\n"));
+    assert(http::get_header(dec.response_headers, "Location") == "https://example.com/app?x=1");
+
+    // Unknown ACME token on redirect listener is redirected instead of matched.
+    let raw_unknown_acme: const u8[:] = "GET /.well-known/acme-challenge/OtherValidToken1234567890 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_unknown_acme, 8192, "198.51.100.1", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RedirectHttps);
+    assert(dec.status_code == 308);
+
+    // IPv6 host keeps brackets in Location URL.
+    let raw_v6: const u8[:] = "GET /v6 HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_v6, 8192, "::1", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RedirectHttps);
+    assert(http::get_header(dec.response_headers, "Location") == "https://[::1]/v6");
+}
+
+fn test_rate_limit_body_limit_and_errors() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+
+    let lst = make_listener("http-main", 8080, config::ListenerProtocol.Http, false, false);
+    snap.listeners.push(lst);
+
+    var p_ok = make_pool("up-ok", proxy::LbPolicy.RoundRobin, config::HashKeyKind.ClientIp, "");
+    add_pool_target(p_ok, "b1", "127.0.0.1", 19101, true);
+    snap.pools.push(p_ok);
+
+    var p_down = make_pool("up-down", proxy::LbPolicy.RoundRobin, config::HashKeyKind.ClientIp, "");
+    add_pool_target(p_down, "d1", "127.0.0.1", 19102, false);
+    snap.pools.push(p_down);
+
+    var rt_rl = make_route("limited", "*", "/limited", "", "up-ok");
+    rt_rl.max_body_bytes = 16;
+    rt_rl.rate_limit = config::RateLimitConfig { enabled: true, rps: 1, burst: 0 };
+    snap.routes.push(rt_rl);
+
+    let rt_down = make_route("down", "*", "/down", "", "up-down");
+    snap.routes.push(rt_down);
+    wire_snapshot_routes(snap);
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    var dec = dataplane::CoreDecision { .. };
+
+    // First request within GCRA quota forwards upstream.
+    let raw_ok: const u8[:] = "GET /limited/item HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ok, 8192, "203.0.113.5", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000000000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+
+    // Immediate second request from same client IP hits 429 with Retry-After.
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000001000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 429);
+    assert(http::has_header(dec.response_headers, "Retry-After"));
+    assert(core::contains(dec.response_wire[..], "429 Too Many Requests"));
+    assert(core::contains(dec.response_wire[..], "Retry-After:"));
+
+    // Different client IP at same timestamp still passes.
+    assert(dataplane::parse_http1_request_head(raw_ok, 8192, "203.0.113.6", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000001000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+
+    // POST exceeding max_body_bytes (16) -> 413 Content Too Large.
+    let raw_big: const u8[:] = "POST /limited/up HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 17\r\n\r\n0123456789abcdefg";
+    assert(dataplane::parse_http1_request_head(raw_big, 8192, "203.0.113.7", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000002000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 413);
+    assert(core::contains(dec.response_wire[..], "HTTP/1.1 413 "));
+
+    // POST within max_body_bytes (16) -> ForwardUpstream.
+    let raw_fit: const u8[:] = "POST /limited/up HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 16\r\n\r\n0123456789abcdef";
+    assert(dataplane::parse_http1_request_head(raw_fit, 8192, "203.0.113.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000002000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+
+    // Route miss -> 404.
+    let raw_miss: const u8[:] = "GET /missing HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_miss, 8192, "203.0.113.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000003000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 404);
+
+    // Unhealthy pool -> 503.
+    let raw_down: const u8[:] = "GET /down HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_down, 8192, "203.0.113.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000004000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 503);
+
+    // Protocol-neutral empty or malformed host -> 400.
+    var bad_head = dataplane::ProxyRequestHead { .. };
+    assert(bad_head.method.try_set("GET"));
+    assert(bad_head.uri.try_set("/limited"));
+    assert(bad_head.client_ip.try_set("203.0.113.8"));
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], bad_head, 2000005000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 400);
+
+    // Per-worker target concurrency cap ceil(10 / 3) == 4 (3 already active above).
+    snap.runtime.workers = 3;
+    snap.pools[0].max_conns_per_target = 10;
+    let raw_cap: const u8[:] = "GET /limited/cap HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_cap, 8192, "203.0.113.9", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000006000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+
+    assert(dataplane::parse_http1_request_head(raw_cap, 8192, "203.0.113.10", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000006000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 503);
+
+    proxy::release_upstream_connection(snap.pools[0].cluster, 0);
+    assert(dataplane::parse_http1_request_head(raw_cap, 8192, "203.0.113.11", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 2000006000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+}
+
+fn test_retry_ws_preserve_host_and_consistent_hash() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    snap.runtime.trust_xff = false;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+
+    let lst = make_listener("https-main", 443, config::ListenerProtocol.Https, false, false);
+    snap.listeners.push(lst);
+
+    var p_ch = make_pool("hash-pool", proxy::LbPolicy.ConsistentHash, config::HashKeyKind.Header, "X-Key");
+    add_pool_target(p_ch, "n0", "127.0.0.1", 19201, true);
+    add_pool_target(p_ch, "n1", "127.0.0.1", 19202, true);
+    snap.pools.push(p_ch);
+
+    var rt_api = make_route("api", "edge.test", "/api", "/api", "hash-pool");
+    rt_api.preserve_host = false;
+    rt_api.allow_websocket = false;
+    rt_api.disable_response_buffering = true;
+    rt_api.retry_idempotent_on_connect_fail = 1;
+    snap.routes.push(rt_api);
+
+    var rt_no_retry = make_route("no-retry", "edge.test", "/strict", "", "hash-pool");
+    rt_no_retry.preserve_host = true;
+    rt_no_retry.retry_idempotent_on_connect_fail = 0;
+    snap.routes.push(rt_no_retry);
+
+    var rt_ws = make_route("ws", "edge.test", "/ws", "", "hash-pool");
+    rt_ws.allow_websocket = true;
+    snap.routes.push(rt_ws);
+
+    wire_snapshot_routes(snap);
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    var dec = dataplane::CoreDecision { .. };
+
+    // GET sets allow_retry_connect == true, strips /api, replaces spoofed XFF, injects Via.
+    let raw_get: const u8[:] = "GET /api/v1/users?active=1 HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 9.9.9.9\r\nX-Key: user-a\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_get, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.allow_retry_connect);
+    assert(dec.disable_buffering);
+    assert(!dec.is_ws_upgrade);
+    assert(core::starts_with(dec.upstream_head[..], "GET /v1/users?active=1 HTTP/1.1\r\n"));
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-For: 192.0.2.10\r\n"));
+    assert(!core::contains(dec.upstream_head[..], "9.9.9.9"));
+    assert(core::contains(dec.upstream_head[..], "Via: 1.1 goose-edge\r\n"));
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
+    assert(core::contains(dec.upstream_head[..], "\r\nX-Forwarded-Host: edge.test\r\n"));
+    assert(!core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
+    assert(core::contains(dec.upstream_head[..], "\r\nHost: 127.0.0.1:1920"));
+
+    // Idempotent PUT/HEAD/OPTIONS/DELETE all enable allow_retry_connect; POST disables it.
+    let idem_methods: const u8[:][4] = ["HEAD", "OPTIONS", "PUT", "DELETE"];
+    for m in idem_methods {
+        var r_idem: u8[..256] = [];
+        assert(r_idem.try_set(m));
+        assert(r_idem.try_append(" /api/ping HTTP/1.1\r\nHost: edge.test\r\n\r\n"));
+        assert(dataplane::parse_http1_request_head(r_idem[..], 8192, "192.0.2.10", true, head, body_off) == 1);
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000100, dec));
+        assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+        assert(dec.allow_retry_connect);
+    }
+
+    let raw_post: const u8[:] = "POST /api/orders HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 2\r\n\r\n{}";
+    assert(dataplane::parse_http1_request_head(raw_post, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000200, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.allow_retry_connect);
+
+    // retry_idempotent_on_connect_fail == 0 disables connect retry even for GET; preserve_host keeps Host.
+    let raw_strict: const u8[:] = "GET /strict HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_strict, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000300, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.allow_retry_connect);
+    assert(core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
+
+    // WebSocket upgrade preserved when allow_websocket == true, stripped when false.
+    let raw_ws_allow: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ws_allow, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000400, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.is_ws_upgrade);
+    assert(core::contains(dec.upstream_head[..], "Upgrade: websocket\r\n"));
+    assert(core::contains(dec.upstream_head[..], "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+
+    let raw_ws_strip: const u8[:] = "GET /api/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ws_strip, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000500, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.is_ws_upgrade);
+    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
+
+    // ConsistentHash: identical X-Key maps deterministically to the same target; distinct keys cover both targets.
+    var saw_t0 = false;
+    var saw_t1 = false;
+    var k: i64 = 0;
+    while k < 32 {
+        var req_k: u8[..256] = [];
+        assert(req_k.try_set("GET /api/k HTTP/1.1\r\nHost: edge.test\r\nX-Key: shard-"));
+        k.format_i64_dec(req_k);
+        assert(req_k.try_append("\r\n\r\n"));
+        assert(dataplane::parse_http1_request_head(req_k[..], 8192, "192.0.2.10", true, head, body_off) == 1);
+
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000600, dec));
+        let first_t = dec.target_idx;
+        assert(first_t == 0 || first_t == 1);
+
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000700, dec));
+        assert(dec.target_idx == first_t);
+
+        if first_t == 0 { saw_t0 = true; } else { saw_t1 = true; }
+        k += 1;
+    }
+    assert(saw_t0 && saw_t1);
+
+    // Protocol-neutral ProxyRequestHead (as constructed by H2/H3 frontends) works without raw H1 bytes.
+    var h2_head = dataplane::ProxyRequestHead { .. };
+    assert(h2_head.method.try_set("GET"));
+    assert(h2_head.uri.try_set("/strict"));
+    assert(h2_head.host.try_set("edge.test"));
+    assert(h2_head.scheme.try_set("https"));
+    assert(h2_head.client_ip.try_set("198.51.100.42"));
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], h2_head, 3000000800, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
+}
+
+fn main() {
+    test_h1_request_head_parsing();
+    test_acme_before_https_redirect();
+    test_rate_limit_body_limit_and_errors();
+    test_retry_ws_preserve_host_and_consistent_hash();
+    print("EDGE_PROXY_CORE_OK\n");
+}

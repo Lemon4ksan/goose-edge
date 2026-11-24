@@ -8,3 +8,4 @@ import config from "./pkg/config";
 import router from "./pkg/router";
 import state from "./pkg/state";
 import control from "./pkg/control";
+import dataplane from "./pkg/dataplane";
