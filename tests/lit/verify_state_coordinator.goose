@@ -177,6 +177,141 @@ fn test_spsc_framed_messaging() {
     assert(rx_tag == 0xF00D && rx_buf[..] == "ring2-ok");
 }
 
+fn push_msg_words_range(
+    ring:        const core::SpscRing&,
+    tag:         u32,
+    msg:         const u8[:],
+    include_hdr: bool,
+    w_start:     i64,
+    w_end:       i64,
+) {
+    if include_hdr {
+        let hdr: u64 = ((tag as u64) << 32) | (msg.len as u64);
+        assert(core::spsc_push(ring, hdr));
+    }
+    var w = w_start;
+    while w < w_end {
+        let off = w * 8;
+        var word: u64 = 0;
+        if off + 8 <= msg.len {
+            word = core::read_le_u64(msg, off);
+        } else {
+            for b, j in msg[off..] {
+                word |= (b as u64) << ((j as u64) * 8);
+            }
+        }
+        assert(core::spsc_push(ring, word));
+        w += 1;
+    }
+}
+
+fn test_spsc_slab_pool_discard_and_capacity() {
+    var rx_tag: u32     = 0;
+    var rx_buf: u8[>..] = [];
+
+    // 1. Discard mid-frame partial state before spsc_close to prevent handle-reuse ABA leaks
+    for _ in 4 {
+        var r_tmp, ok_tmp = core::spsc_init(16);
+        assert(ok_tmp);
+        let secret_msg: const u8[:] = "abandoned-secret-token-value-1234";
+        push_msg_words_range(r_tmp, 0x7777, secret_msg, true, 0, 2);
+        assert(!state::spsc_try_recv_framed_msg(r_tmp, rx_tag, rx_buf));
+        assert(rx_tag == 0 && rx_buf.len == 0);
+        state::spsc_discard_framed_rx(r_tmp);
+        core::spsc_close(r_tmp);
+    }
+    var r_fresh, ok_fresh = core::spsc_init(16);
+    assert(ok_fresh);
+    defer {
+        state::spsc_discard_framed_rx(r_fresh);
+        core::spsc_close(r_fresh);
+    };
+    assert(state::spsc_send_framed_msg(r_fresh, 0x1111, "clean-after-discard"));
+    assert(state::spsc_try_recv_framed_msg(r_fresh, rx_tag, rx_buf));
+    assert(rx_tag == 0x1111 && rx_buf[..] == "clean-after-discard");
+
+    // 2. Stalled ring_a holding 2 slabs while ring_b repeatedly grows/releases up to 32 KiB
+    var ring_a, ok_a = core::spsc_init(2048);
+    var ring_b, ok_b = core::spsc_init(4096);
+    assert(ok_a && ok_b);
+    defer {
+        state::spsc_discard_framed_rx(ring_a);
+        core::spsc_close(ring_a);
+        state::spsc_discard_framed_rx(ring_b);
+        core::spsc_close(ring_b);
+    };
+
+    var msg_a: u8[>..] = [];
+    for i in 10000 { msg_a.push(('A' + (i % 26)) as! u8); }
+    let words_a = (msg_a.len + 7) >> 3;
+    push_msg_words_range(ring_a, 0xAAAA, msg_a[..], true, 0, 625);
+    assert(!state::spsc_try_recv_framed_msg(ring_a, rx_tag, rx_buf));
+
+    let sizes: i64[6] = [4500, 9000, 17000, 25000, 32000, 32000];
+    var peak_slabs: i64 = 0;
+    for cyc in 24 {
+        let sz = if cyc < 5 { sizes[cyc] } else { 32000 };
+        var msg_b: u8[>..] = [];
+        for i in sz { msg_b.push(('0' + ((i + cyc) % 10)) as! u8); }
+        let words_b = (msg_b.len + 7) >> 3;
+        let half_b = words_b / 2;
+        push_msg_words_range(ring_b, (200 + cyc) as! u32, msg_b[..], true, 0, half_b);
+        assert(!state::spsc_try_recv_framed_msg(ring_b, rx_tag, rx_buf));
+        push_msg_words_range(ring_b, (200 + cyc) as! u32, msg_b[..], false, half_b, words_b);
+        assert(state::spsc_try_recv_framed_msg(ring_b, rx_tag, rx_buf));
+        assert(rx_tag == ((200 + cyc) as! u32) && rx_buf[..] == msg_b[..]);
+        if cyc == 4 {
+            peak_slabs = state::g_spsc_partial_slabs.len;
+            assert(peak_slabs > 0 && peak_slabs <= 12);
+        } else if cyc > 4 {
+            assert(state::g_spsc_partial_slabs.len == peak_slabs);
+        }
+    }
+
+    push_msg_words_range(ring_a, 0xAAAA, msg_a[..], false, 625, words_a);
+    assert(state::spsc_try_recv_framed_msg(ring_a, rx_tag, rx_buf));
+    assert(rx_tag == 0xAAAA && rx_buf[..] == msg_a[..]);
+
+    for &slab in state::g_spsc_partial_slabs {
+        assert(!slab.active);
+        for b in slab.data { assert(b == 0); }
+    }
+
+    // 3. Saturate all 128 partial slots; 129th ring must not pop hdr_word until one slot frees
+    var sat_rings: core::SpscRing[>..] = [];
+    defer {
+        for &r in sat_rings {
+            state::spsc_discard_framed_rx(r);
+            core::spsc_close(r);
+        }
+    };
+    let sat_msg: const u8[:] = "slot-occupied-16";
+    for i in 128 {
+        var r_i, ok_i = core::spsc_init(8);
+        assert(ok_i);
+        push_msg_words_range(r_i, (5000 + i) as! u32, sat_msg, true, 0, 1);
+        assert(!state::spsc_try_recv_framed_msg(r_i, rx_tag, rx_buf));
+        sat_rings.push(r_i);
+    }
+
+    var ring_129, ok_129 = core::spsc_init(8);
+    assert(ok_129);
+    defer {
+        state::spsc_discard_framed_rx(ring_129);
+        core::spsc_close(ring_129);
+    };
+    assert(state::spsc_send_framed_msg(ring_129, 0x9999, "129th-frame-intact"));
+    let cnt_129_before = core::spsc_count(ring_129);
+    assert(!state::spsc_try_recv_framed_msg(ring_129, rx_tag, rx_buf));
+    assert(rx_tag == 0 && rx_buf.len == 0);
+    assert(core::spsc_count(ring_129) == cnt_129_before);
+
+    // Discard one active partial slot -> 129th ring now succeeds with intact alignment
+    state::spsc_discard_framed_rx(sat_rings[0]);
+    assert(state::spsc_try_recv_framed_msg(ring_129, rx_tag, rx_buf));
+    assert(rx_tag == 0x9999 && rx_buf[..] == "129th-frame-intact");
+}
+
 fn test_control_mutations_and_metrics() {
     var cfg = config::EdgeConfig { .. };
     assert(config::parse_config_json(base_config_json(), cfg));
@@ -698,6 +833,7 @@ fn test_sni_trailing_dot_and_capacity_rollback() {
 
 fn main() {
     test_spsc_framed_messaging();
+    test_spsc_slab_pool_discard_and_capacity();
     test_control_mutations_and_metrics();
     test_active_health_stepping();
     test_disk_certs_and_snapshot_default_cert();
