@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// RUN: goose --offline %s | %FileCheck %s
+// CHECK: EDGE_CONFIG_OK
+
+import std;
+import os;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import config from "../../pkg/config";
+
+fn make_minimal_valid_json() -> const u8[:] {
+    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"0.0.0.0\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}";
+}
+
+fn make_full_valid_json() -> const u8[:] {
+    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"::\",\"bind_port\":80,\"protocol\":\"http\",\"redirect_to_https\":true},{\"name\":\"https-in\",\"bind_host\":\"::\",\"bind_port\":443,\"protocol\":\"https\",\"tls\":{\"cert_file\":\"/etc/edge/cert.pem\",\"key_file\":\"/etc/edge/key.pem\"},\"sni_certs\":[{\"domain\":\"api.example.com\",\"cert_file\":\"/etc/edge/api.crt\",\"key_file\":\"/etc/edge/api.key\"}],\"acme_enabled\":false,\"alpn_protocols\":[\"http/1.1\"]}],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,\"bearer_token\":\"super-secret-control-token-12345\"},\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme-v02.api.letsencrypt.org/directory\",\"contact_email\":\"ops@example.com\",\"storage_dir\":\"/var/lib/goose-edge/acme\",\"domains\":[\"example.com\",\"*.example.com\"],\"renew_before_days\":30,\"accept_tos\":true},\"pools\":[{\"name\":\"rr_pool\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"a1\",\"host\":\"10.0.0.1\",\"port\":8081,\"weight\":1}]},{\"name\":\"lc_pool\",\"policy\":\"least_conn\",\"targets\":[{\"id\":\"b1\",\"host\":\"10.0.0.2\",\"port\":8082,\"weight\":2}]},{\"name\":\"p2c_pool\",\"policy\":\"p2c\",\"targets\":[{\"id\":\"c1\",\"host\":\"10.0.0.3\",\"port\":8083}]},{\"name\":\"wrr_pool\",\"policy\":\"weighted_rr\",\"targets\":[{\"id\":\"d1\",\"host\":\"10.0.0.4\",\"port\":8084,\"weight\":3}]},{\"name\":\"ch_pool\",\"policy\":\"consistent_hash\",\"hash_key_source\":\"header:X-Tenant-Id\",\"max_fails\":5,\"max_conns_per_target\":128,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":10000,\"write_ms\":10000,\"idle_ms\":30000},\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",\"interval_ms\":3000,\"timeout_ms\":1000,\"healthy_threshold\":2,\"unhealthy_threshold\":3,\"expected_status\":200},\"targets\":[{\"id\":\"e1\",\"host\":\"10.0.0.5\",\"port\":8085,\"weight\":1,\"use_tls\":true,\"sni_host\":\"backend.internal\"}]}],\"routes\":[{\"name\":\"api\",\"host\":\"*.example.com\",\"path_prefix\":\"/api\",\"strip_prefix\":\"/api\",\"pool\":\"ch_pool\",\"preserve_host\":true,\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":4194304,\"rate_limit\":{\"rps\":200,\"burst\":40},\"retry_idempotent_on_connect_fail\":2},{\"name\":\"web\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"rr_pool\"}],\"runtime\":{\"workers\":4,\"max_conns_per_worker\":512,\"drain_timeout_sec\":30,\"max_header_bytes\":8192,\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\",\"log_level\":\"info\",\"log_path\":\"/var/log/goose-edge.log\"}}";
+}
+
+fn test_valid_configs(cfg: config::EdgeConfig&) {
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners.len == 1);
+    assert(cfg.listeners[0].protocol == config::ListenerProtocol.Http);
+    assert(cfg.listeners[0].alpn_protocols.len == 1);
+    assert(cfg.listeners[0].alpn_protocols[0][..] == "http/1.1");
+    assert(cfg.control.bind_host[..] == "127.0.0.1");
+    assert(cfg.control.bind_port == 9090);
+    assert(cfg.runtime.workers == 4);
+    assert(cfg.runtime.max_header_bytes == 8192);
+
+    assert(config::parse_config_json(make_full_valid_json(), cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners.len == 2);
+    assert(cfg.listeners[1].protocol == config::ListenerProtocol.Https);
+    assert(cfg.listeners[1].sni_certs.len == 1);
+    assert(cfg.pools.len == 5);
+    assert(cfg.pools[0].policy == proxy::LbPolicy.RoundRobin);
+    assert(cfg.pools[1].policy == proxy::LbPolicy.LeastConnections);
+    assert(cfg.pools[2].policy == proxy::LbPolicy.RandomTwoChoice);
+    assert(cfg.pools[3].policy == proxy::LbPolicy.WeightedRoundRobin);
+    assert(cfg.pools[4].policy == proxy::LbPolicy.ConsistentHash);
+    assert(cfg.pools[4].hash_key.kind == config::HashKeyKind.Header);
+    assert(cfg.pools[4].hash_key.param[..] == "X-Tenant-Id");
+    assert(cfg.routes.len == 2);
+    assert(cfg.routes[0].retry_idempotent_on_connect_fail == 2);
+}
+
+fn test_hash_key_sources() {
+    let h1, ok1 = config::parse_hash_key_source("client_ip");
+    assert(ok1 && h1.kind == config::HashKeyKind.ClientIp && h1.param.len == 0);
+
+    let h2, ok2 = config::parse_hash_key_source("header:X-Forwarded-User");
+    assert(ok2 && h2.kind == config::HashKeyKind.Header && h2.param[..] == "X-Forwarded-User");
+
+    let h3, ok3 = config::parse_hash_key_source("query:shard");
+    assert(ok3 && h3.kind == config::HashKeyKind.Query && h3.param[..] == "shard");
+
+    let h4, ok4 = config::parse_hash_key_source("path");
+    assert(ok4 && h4.kind == config::HashKeyKind.Path && h4.param.len == 0);
+
+    let _, bad1 = config::parse_hash_key_source("header:");
+    assert(!bad1);
+
+    let _, bad2 = config::parse_hash_key_source("cookie:sid");
+    assert(!bad2);
+}
+
+fn test_rejections(cfg: config::EdgeConfig&) {
+    // 1. Short bearer token (< 16 chars)
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    let _ = cfg.control.bearer_token.try_set("short-token");
+    assert(!config::validate_config(cfg));
+
+    // 2. Non-loopback control bind_host without TLS cert/key
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    let _ = cfg.control.bind_host.try_set("0.0.0.0");
+    assert(!config::validate_config(cfg));
+    let _ = cfg.control.tls.cert_file.try_set("/etc/edge/ctrl.crt");
+    let _ = cfg.control.tls.key_file.try_set("/etc/edge/ctrl.key");
+    assert(config::validate_config(cfg));
+
+    // 3. runtime.max_header_bytes > 8192
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    cfg.runtime.max_header_bytes = 8193;
+    assert(!config::validate_config(cfg));
+
+    // 4. runtime.workers outside 1..32
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    cfg.runtime.workers = 0;
+    assert(!config::validate_config(cfg));
+    cfg.runtime.workers = 33;
+    assert(!config::validate_config(cfg));
+
+    // 5. route.pool referencing non-existent pool
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    let _ = cfg.routes[0].pool.try_set("missing-pool");
+    assert(!config::validate_config(cfg));
+
+    // 6. retry_idempotent_on_connect_fail > 2
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    cfg.routes[0].retry_idempotent_on_connect_fail = 3;
+    assert(!config::validate_config(cfg));
+
+    // 7. HTTPS listener without default cert/key when acme_enabled == false
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    cfg.listeners[0].protocol = config::ListenerProtocol.Https;
+    cfg.listeners[0].acme_enabled = false;
+    assert(!config::validate_config(cfg));
+    cfg.listeners[0].acme_enabled = true;
+    assert(config::validate_config(cfg));
+}
+
+fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
+    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(cfg.control.bearer_token.len == 16);
+    config::zeroize_config_secrets(cfg);
+    assert(cfg.control.bearer_token.len == 0);
+
+    let tmp_path = "build/test_verify_config_tmp.json";
+    let _ = make_dir("build");
+    assert(write_file(tmp_path, make_minimal_valid_json()));
+    defer delete_file(tmp_path);
+
+    assert(config::load_config_file(tmp_path, cfg));
+    assert(config::validate_config(cfg));
+    assert(config::apply_env_overrides(cfg));
+    assert(!config::load_config_file("build/nonexistent_config_12345.json", cfg));
+
+    assert(config::load_config_file("config.example.json", cfg));
+    assert(config::validate_config(cfg));
+}
+
+fn main() {
+    var cfg = config::EdgeConfig { .. };
+    test_valid_configs(cfg);
+    test_hash_key_sources();
+    test_rejections(cfg);
+    test_zeroize_and_file_load(cfg);
+    print("EDGE_CONFIG_OK\n");
+}

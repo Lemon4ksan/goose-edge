@@ -1,0 +1,41 @@
+# Task runner for goose-edge (`just` prints grouped commands)
+
+set windows-shell := ["powershell.exe", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command"]
+
+ext := if os_family() == "windows" { ".exe" } else { "" }
+
+[private]
+default:
+    @just --list --unsorted
+
+# Format all Goose source files in place
+fmt:
+    goose format .
+
+# Verify Goose source formatting without modifying files
+fmt-check:
+    goose format --check .
+
+# Typecheck workspace and entrypoint packages offline
+check:
+    goose check --offline workspace.goose
+
+# Run offline Goose LIT test suites
+[unix]
+test:
+    goose --offline --cc gcc tests/lit/verify_config.goose
+
+[windows]
+test:
+    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose --offline --cc $cc tests/lit/verify_config.goose
+
+# Build the goose-edge gateway binary into build/
+[unix]
+build:
+    mkdir -p build
+    goose build --offline -O2 --cc gcc cmd/goose-edge/main.goose -o build/goose-edge{{ ext }}
+
+[windows]
+build:
+    New-Item -ItemType Directory -Force -Path build | Out-Null
+    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose build --offline -O2 --cc $cc cmd/goose-edge/main.goose -o build/goose-edge{{ ext }}

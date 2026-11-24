@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Strict semantic and security validation for goose-edge configuration.
+namespace config;
+
+import std;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import .types;
+
+fn is_loopback_bind_host(host: const u8[:]) -> bool {
+    guard host.len > 0 else { return false; }
+    if host.eq_ascii_fold("localhost") { return true; }
+    let ip, ok = core::parse_ip_addr(host);
+    guard ok else { return false; }
+    if ip.family == core::IpFamily.V4 {
+        return ip.bytes[0] == 127;
+    }
+    if ip.family == core::IpFamily.V6 {
+        for i in 15 {
+            if ip.bytes[i] != 0 { return false; }
+        }
+        return ip.bytes[15] == 1;
+    }
+    return false;
+}
+
+fn is_valid_alpn_protocol(proto: const u8[:]) -> bool {
+    return proto == "http/1.1" || proto == "h2" || proto == "h3";
+}
+
+fn is_valid_log_level(level: const u8[:]) -> bool {
+    return level.eq_ascii_fold("debug") || level.eq_ascii_fold("info") ||
+        level.eq_ascii_fold("warn") || level.eq_ascii_fold("error");
+}
+
+fn is_valid_bind_host(host: const u8[:]) -> bool {
+    guard host.len > 0 else { return false; }
+    if host.eq_ascii_fold("localhost") { return true; }
+    let _, ok = core::parse_ip_addr(host);
+    return ok;
+}
+
+fn validate_listener(l: const ListenerConfig&) -> bool {
+    guard l.name.len > 0 && is_valid_bind_host(l.bind_host[..]) && l.bind_port > 0 else {
+        return false;
+    }
+    let has_cert = l.tls.cert_file.len > 0;
+    let has_key = l.tls.key_file.len > 0;
+    guard has_cert == has_key else { return false; }
+    if l.protocol == ListenerProtocol.Https && !l.acme_enabled {
+        guard has_cert && has_key else { return false; }
+    }
+    for &sni in l.sni_certs {
+        guard sni.domain.len > 0 && sni.cert_file.len > 0 && sni.key_file.len > 0 else {
+            return false;
+        }
+    }
+    for &alpn in l.alpn_protocols {
+        guard is_valid_alpn_protocol(alpn[..]) else { return false; }
+    }
+    return true;
+}
+
+fn validate_listeners(listeners: const ListenerConfig[:]) -> bool {
+    guard listeners.len > 0 else { return false; }
+    for &l, i in listeners {
+        guard validate_listener(l) else { return false; }
+        for j in i {
+            if listeners[j].name[..] == l.name[..] { return false; }
+        }
+    }
+    return true;
+}
+
+fn validate_control(ctrl: const ControlConfig&) -> bool {
+    guard is_valid_bind_host(ctrl.bind_host[..]) && ctrl.bind_port > 0 else { return false; }
+    guard ctrl.bearer_token.len >= MIN_CONTROL_TOKEN_LEN else { return false; }
+    let has_cert = ctrl.tls.cert_file.len > 0;
+    let has_key = ctrl.tls.key_file.len > 0;
+    guard has_cert == has_key else { return false; }
+    if !is_loopback_bind_host(ctrl.bind_host[..]) {
+        guard has_cert && has_key else { return false; }
+    }
+    return true;
+}
+
+fn validate_acme(acme: const AcmeConfig&) -> bool {
+    if !acme.enabled { return true; }
+    let dir_url = acme.directory_url[..];
+    let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");
+    guard has_http_scheme && dir_url.len > 8 else { return false; }
+    guard acme.contact_email.len > 0 && acme.contact_email[..].contains_byte('@') else {
+        return false;
+    }
+    guard acme.storage_dir.len > 0 && acme.domains.len > 0 else { return false; }
+    for &dom in acme.domains {
+        guard dom.len > 0 else { return false; }
+    }
+    guard acme.accept_tos else { return false; }
+    return acme.renew_before_days >= MIN_ACME_RENEW_DAYS &&
+        acme.renew_before_days <= MAX_ACME_RENEW_DAYS;
+}
+
+fn validate_pool(pool: const PoolConfig&) -> bool {
+    guard pool.name.len > 0 && pool.targets.len > 0 else { return false; }
+    guard pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else { return false; }
+    guard pool.timeouts.connect_ms > 0 && pool.timeouts.read_ms > 0 &&
+        pool.timeouts.write_ms > 0 && pool.timeouts.idle_ms > 0 else {
+        return false;
+    }
+    if pool.policy == proxy::LbPolicy.ConsistentHash {
+        guard pool.hash_key.kind != HashKeyKind.None else { return false; }
+    }
+    if pool.hash_key.kind == HashKeyKind.Header || pool.hash_key.kind == HashKeyKind.Query {
+        guard pool.hash_key.param.len > 0 else { return false; }
+    }
+    if pool.health_check.enabled {
+        let hc .= pool.health_check;
+        guard hc.path.len > 0 && hc.path[0] == '/' else { return false; }
+        guard hc.interval_ms > 0 && hc.timeout_ms > 0 && hc.timeout_ms <= hc.interval_ms else {
+            return false;
+        }
+        guard hc.healthy_threshold > 0 && hc.unhealthy_threshold > 0 else { return false; }
+        guard hc.expected_status >= 100 && hc.expected_status <= 599 else { return false; }
+    }
+    for &t, i in pool.targets {
+        guard t.id.len > 0 && t.host.len > 0 && t.port > 0 && t.weight >= 1 else { return false; }
+        for j in i {
+            if pool.targets[j].id[..] == t.id[..] { return false; }
+        }
+    }
+    return true;
+}
+
+fn validate_pools(pools: const PoolConfig[:]) -> bool {
+    guard pools.len > 0 else { return false; }
+    for &p, i in pools {
+        guard validate_pool(p) else { return false; }
+        for j in i {
+            if pools[j].name[..] == p.name[..] { return false; }
+        }
+    }
+    return true;
+}
+
+fn pool_exists(pools: const PoolConfig[:], name: const u8[:]) -> bool {
+    for &p in pools {
+        if p.name[..] == name { return true; }
+    }
+    return false;
+}
+
+fn validate_routes(routes: const RouteConfig[:], pools: const PoolConfig[:]) -> bool {
+    guard routes.len > 0 else { return false; }
+    for &rt in routes {
+        guard rt.name.len > 0 && rt.host.len > 0 && rt.pool.len > 0 else { return false; }
+        guard rt.path_prefix.len > 0 && rt.path_prefix[0] == '/' else { return false; }
+        if rt.strip_prefix.len > 0 {
+            guard rt.strip_prefix[0] == '/' else { return false; }
+        }
+        guard pool_exists(pools, rt.pool[..]) else { return false; }
+        guard rt.max_body_bytes >= 0 else { return false; }
+        if rt.rate_limit.enabled {
+            guard rt.rate_limit.rps > 0 && rt.rate_limit.burst > 0 else { return false; }
+        }
+        guard rt.retry_idempotent_on_connect_fail <= MAX_RETRY_CONNECT_FAIL else { return false; }
+    }
+    return true;
+}
+
+fn validate_runtime(rt: const RuntimeConfig&) -> bool {
+    guard rt.workers >= MIN_WORKERS && rt.workers <= MAX_WORKERS else { return false; }
+    guard rt.max_conns_per_worker >= 1 && rt.max_conns_per_worker <= MAX_CONNS_PER_WORKER_LIMIT else {
+        return false;
+    }
+    guard rt.drain_timeout_sec >= 1 else { return false; }
+    guard rt.max_header_bytes >= 1 && rt.max_header_bytes <= MAX_HEADER_BYTES_LIMIT else {
+        return false;
+    }
+    guard rt.via_pseudonym.len > 0 && is_valid_log_level(rt.log_level[..]) else {
+        return false;
+    }
+    return true;
+}
+
+// Validates semantic invariants, cross-references, and security bounds on `cfg`.
+fn validate_config(cfg: const EdgeConfig&) -> bool {
+    guard validate_listeners(cfg.listeners[..]) else { return false; }
+    guard validate_control(cfg.control) else { return false; }
+    guard validate_acme(cfg.acme) else { return false; }
+    guard validate_pools(cfg.pools[..]) else { return false; }
+    guard validate_routes(cfg.routes[..], cfg.pools[..]) else { return false; }
+    guard validate_runtime(cfg.runtime) else { return false; }
+    return true;
+}

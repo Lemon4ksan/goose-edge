@@ -1,0 +1,137 @@
+{
+  "listeners": [
+    {
+      "name": "http-public",
+      "bind_host": "::",
+      "bind_port": 80,
+      "protocol": "http",
+      "redirect_to_https": true,
+      "alpn_protocols": ["http/1.1"]
+    },
+    {
+      "name": "https-public",
+      "bind_host": "::",
+      "bind_port": 443,
+      "protocol": "https",
+      "tls": {
+        "cert_file": "/etc/goose-edge/certs/default.crt",
+        "key_file": "/etc/goose-edge/certs/default.key"
+      },
+      "sni_certs": [
+        {
+          "domain": "api.example.com",
+          "cert_file": "/etc/goose-edge/certs/api.example.com.crt",
+          "key_file": "/etc/goose-edge/certs/api.example.com.key"
+        }
+      ],
+      "acme_enabled": false,
+      "alpn_protocols": ["http/1.1"]
+    }
+  ],
+  "control": {
+    "bind_host": "127.0.0.1",
+    "bind_port": 9090,
+    "bearer_token": "replace-with-32-byte-secret-token"
+  },
+  "acme": {
+    "enabled": false,
+    "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+    "contact_email": "ops@example.com",
+    "storage_dir": "/var/lib/goose-edge/acme",
+    "domains": ["example.com", "api.example.com"],
+    "renew_before_days": 30,
+    "accept_tos": false
+  },
+  "pools": [
+    {
+      "name": "api-upstream",
+      "policy": "consistent_hash",
+      "hash_key_source": "header:X-Tenant-Id",
+      "max_fails": 3,
+      "max_conns_per_target": 256,
+      "timeouts": {
+        "connect_ms": 2000,
+        "read_ms": 15000,
+        "write_ms": 15000,
+        "idle_ms": 60000
+      },
+      "health_check": {
+        "enabled": true,
+        "path": "/healthz",
+        "interval_ms": 5000,
+        "timeout_ms": 2000,
+        "healthy_threshold": 2,
+        "unhealthy_threshold": 3,
+        "expected_status": 200
+      },
+      "targets": [
+        {
+          "id": "api-1",
+          "host": "10.0.1.10",
+          "port": 8080,
+          "weight": 1,
+          "use_tls": false
+        },
+        {
+          "id": "api-2",
+          "host": "10.0.1.11",
+          "port": 8080,
+          "weight": 1,
+          "use_tls": false
+        }
+      ]
+    },
+    {
+      "name": "web-upstream",
+      "policy": "p2c",
+      "max_fails": 3,
+      "max_conns_per_target": 256,
+      "targets": [
+        {
+          "id": "web-1",
+          "host": "127.0.0.1",
+          "port": 3000,
+          "weight": 1
+        }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "name": "api-route",
+      "host": "api.example.com",
+      "path_prefix": "/v1",
+      "strip_prefix": "/v1",
+      "pool": "api-upstream",
+      "preserve_host": false,
+      "allow_websocket": true,
+      "disable_response_buffering": false,
+      "max_body_bytes": 4194304,
+      "rate_limit": {
+        "rps": 200,
+        "burst": 50
+      },
+      "retry_idempotent_on_connect_fail": 1
+    },
+    {
+      "name": "default-web",
+      "host": "*",
+      "path_prefix": "/",
+      "pool": "web-upstream",
+      "preserve_host": true,
+      "allow_websocket": false,
+      "max_body_bytes": 1048576,
+      "retry_idempotent_on_connect_fail": 0
+    }
+  ],
+  "runtime": {
+    "workers": 4,
+    "max_conns_per_worker": 512,
+    "drain_timeout_sec": 30,
+    "max_header_bytes": 8192,
+    "trust_xff": false,
+    "via_pseudonym": "goose-edge",
+    "log_level": "info",
+    "log_path": ""
+  }
+}
