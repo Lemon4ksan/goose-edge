@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: Apache-2.0
+// RUN: goose --offline %s | %FileCheck %s
+// CHECK: EDGE_STATE_OK
+
+import std;
+import json;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import config from "../../pkg/config";
+import state from "../../pkg/state";
+
+fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
+    out.append("-----BEGIN ");
+    out.append(label);
+    out.append("-----\n");
+    var b64: u8[>..] = [];
+    core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        out.append(b64[pos..end]);
+        out.push('\n');
+        pos = end;
+    }
+    out.append("-----END ");
+    out.append(label);
+    out.append("-----\n");
+}
+
+fn build_test_ed25519_pem_pair(
+    seed:     const u8[32]&,
+    domain:   const u8[:],
+    out_cert: u8[>..]&,
+    out_key:  u8[..8192]&,
+) {
+    out_cert.clear();
+    out_key.clear();
+    var cert_der: u8[..2048] = [];
+    assert(tls::build_test_ed25519_cert_der(seed, domain, domain, "127.0.0.1", cert_der));
+    append_pem_block("CERTIFICATE", cert_der[..], out_cert);
+
+    var key_der: u8[>..] = [
+        0x30, 0x2E, 0x02, 0x01, 0x00,
+        0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+        0x04, 0x22, 0x04, 0x20,
+    ];
+    for i in 32 { key_der.push(seed[i]); }
+    var key_pem: u8[>..] = [];
+    append_pem_block("PRIVATE KEY", key_der[..], key_pem);
+    assert(out_key.try_set(key_pem[..]));
+    core::secure_zeroize_slice(key_der[..]);
+    core::secure_zeroize_slice(key_pem[..]);
+}
+
+fn base_config_json() -> const u8[:] {
+    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"policy\":\"consistent_hash\",\"hash_key_source\":\"header:X-Key\",\"max_fails\":2,\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",\"interval_ms\":1000,\"timeout_ms\":500,\"healthy_threshold\":2,\"unhealthy_threshold\":2,\"expected_status\":200},\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19001,\"weight\":10}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}";
+}
+
+fn reloaded_config_json() -> const u8[:] {
+    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"fedcba9876543210\"},\"pools\":[{\"name\":\"v2pool\",\"policy\":\"p2c\",\"targets\":[{\"id\":\"b1\",\"host\":\"127.0.0.1\",\"port\":19099,\"weight\":5}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"v2pool\"}]}";
+}
+
+fn pick_unused_loopback_port() -> u16 {
+    let fd = net::tcp_listen("127.0.0.1", 0, 1);
+    assert(fd > 0);
+    let port = net::tcp_getsockname_port(fd);
+    net::tcp_close(fd);
+    assert(port > 0);
+    return port;
+}
+
+fn test_spsc_framed_messaging() {
+    var ring, ok_init = core::spsc_init(8);
+    assert(ok_init);
+    defer core::spsc_close(ring);
+
+    var rx_tag: u32     = 99;
+    var rx_buf: u8[>..] = [];
+    assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+
+    // Empty 0-byte payload round-trip
+    assert(state::spsc_send_framed_msg(ring, 42, ""));
+    assert(state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+    assert(rx_tag == 42 && rx_buf.len == 0);
+
+    // Unaligned lengths: 1, 7, 9, 19 bytes
+    let payloads: const u8[:][4] = ["A", "1234567", "123456789", "hello-framed-world!"];
+    for p, idx in payloads {
+        assert(state::spsc_send_framed_msg(ring, (100 + idx) as! u32, p));
+        assert(state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
+        assert(rx_tag == ((100 + idx) as! u32) && rx_buf[..] == p);
+    }
+
+    // Overflow guard 1: message larger than total ring capacity must fail cleanly.
+    var too_big: u8[>..] = [];
+    let oversize_bytes = (ring.capacity as i64) * 8;
+    for _ in oversize_bytes { too_big.push('Z'); }
+    let before_cnt = core::spsc_count(ring);
+    assert(!state::spsc_send_framed_msg(ring, 77, too_big[..]));
+    assert(core::spsc_count(ring) == before_cnt);
+
+    // Overflow guard 2: partial free space (< total_words) must fail without partial push.
+    while core::spsc_available(ring) >= 3 {
+        assert(state::spsc_send_framed_msg(ring, 88, "pad-word"));
+    }
+    let cnt_full = core::spsc_count(ring);
+    assert(!state::spsc_send_framed_msg(ring, 89, "0123456789abcdef"));
+    assert(core::spsc_count(ring) == cnt_full);
+}
+
+fn test_control_mutations_and_metrics() {
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(base_config_json(), cfg));
+    assert(config::validate_config(cfg));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 1000, st));
+    assert(st.config_version == 1);
+    assert(st.pools.len == 1);
+    assert(st.pools[0].health_checker.slots.len == 1);
+
+    var reply = state::ControlReply { .. };
+
+    // 1. AddTarget
+    var add_cmd = state::ControlCmd {
+        op:     state::ControlOp.AddTarget,
+        port:   19002,
+        weight: 20,
+        ..
+    };
+    assert(add_cmd.pool_name.try_set("app"));
+    assert(add_cmd.target_id.try_set("n2"));
+    assert(add_cmd.host.try_set("127.0.0.1"));
+    assert(state::apply_control_cmd(st, add_cmd, 0, 1005, reply));
+    assert(reply.status_code == 200);
+    assert(st.config_version == 2);
+    assert(st.pools[0].cluster.targets.len == 2);
+    assert(st.pools[0].health_checker.slots.len == 2);
+    assert(st.pools[0].target_ids[1][..] == "n2");
+
+    // Duplicate target id returns 409 without bumping version
+    assert(!state::apply_control_cmd(st, add_cmd, 0, 1005, reply));
+    assert(reply.status_code == 409 && st.config_version == 2);
+
+    // 2. Telemetry batch aggregation across 2 workers + passive failure
+    let b0 = state::TelemetryBatch {
+        worker_id:             0,
+        pool_idx:              0,
+        target_idx:            1,
+        requests_delta:        10,
+        status_2xx_delta:      8,
+        status_4xx_delta:      1,
+        status_5xx_delta:      1,
+        rate_limited_delta:    2,
+        active_conns_snapshot: 3,
+        last_rtt_us:           420,
+        passive_failure:       false,
+    };
+    state::apply_telemetry_batch(st, b0, 1006);
+    let b1 = state::TelemetryBatch {
+        worker_id:             1,
+        pool_idx:              0,
+        target_idx:            1,
+        requests_delta:        5,
+        status_2xx_delta:      5,
+        active_conns_snapshot: 4,
+        last_rtt_us:           310,
+        ..
+    };
+    state::apply_telemetry_batch(st, b1, 1007);
+    assert(st.pools[0].target_stats[1].requests_total == 15);
+    assert(st.pools[0].target_stats[1].active_conns == 7);
+    assert(st.pools[0].target_stats[1].last_rtt_us == 310);
+
+    // 3. Install SNI cert via ACME event so cert expiry metric is populated
+    var acme_ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(acme_ev.domain.try_set("api.example.test"));
+    let seed: u8[32] = [0x33; 32];
+    build_test_ed25519_pem_pair(seed, "api.example.test", acme_ev.cert_pem, acme_ev.key_pem);
+    assert(state::apply_acme_event(st, acme_ev));
+    state::zeroize_acme_event(acme_ev);
+    assert(st.config_version == 3);
+
+    // Publish & clear HTTP-01 challenge
+    var chall_pub = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.PublishHttp01, .. };
+    assert(chall_pub.token.try_set("LoqXcYV8q5ONbJQxbmR7SC"));
+    assert(chall_pub.key_auth.try_set("LoqXcYV8q5ONbJQxbmR7SC.thumb"));
+    assert(state::apply_acme_event(st, chall_pub));
+    assert(st.acme_challenges.len == 1 && st.config_version == 4);
+
+    // Verify status JSON & Prometheus metrics via both direct calls and apply_control_cmd
+    var status_cmd = state::ControlCmd { req_id: 101, op: state::ControlOp.GetStatus, .. };
+    assert(!state::apply_control_cmd(st, status_cmd, 0, 1010, reply));
+    assert(reply.status_code == 200 && reply.content_type[..] == "application/json");
+    assert(core::contains(reply.body[..], "\"n2\""));
+
+    var status_json: u8[>..] = [];
+    state::render_status_json(st, 1010, status_json);
+    assert(status_json[..] == reply.body[..]);
+    var jdoc: json::Node[>..] = [];
+    var jdec: u8[>..]         = [];
+    let jroot, jerr = json::parse(status_json[..], jdoc, jdec);
+    assert(jerr.len == 0);
+    let ver_i64, ok_ver = json::as_i64(json::member(jroot, "config_version"));
+    assert(ok_ver && ver_i64 == 4);
+
+    var metrics_cmd = state::ControlCmd { req_id: 102, op: state::ControlOp.GetMetrics, .. };
+    assert(!state::apply_control_cmd(st, metrics_cmd, 0, 1010, reply));
+    assert(reply.status_code == 200);
+    assert(core::starts_with(reply.content_type[..], "text/plain"));
+
+    var prom: u8[>..] = [];
+    state::render_prometheus_metrics(st, 1010, prom);
+    assert(prom[..] == reply.body[..]);
+    assert(core::contains(prom[..], "edge_pool_requests_total{pool=\"app\"} 15"));
+    assert(core::contains(prom[..], "edge_target_health{pool=\"app\",target=\"n2\"} 1"));
+    assert(core::contains(prom[..], "edge_target_active_conns{pool=\"app\",target=\"n2\"} 7"));
+    assert(core::contains(prom[..], "edge_target_rtt_us{pool=\"app\",target=\"n2\"} 310"));
+    assert(core::contains(prom[..], "edge_cert_expiry_timestamp_seconds{domain=\"api.example.test\"}"));
+
+    // 4. Snapshot encode/decode + SPSC transfer round-trip
+    var snap_tx = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap_tx);
+    assert(state::build_runtime_snapshot(st, snap_tx));
+
+    var wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap_tx, wire));
+
+    var snap_ring, ok_sring = core::spsc_init(4096);
+    assert(ok_sring);
+    defer core::spsc_close(snap_ring);
+    assert(state::spsc_send_framed_msg(snap_ring, state::SPSC_MSG_SNAPSHOT, wire[..]));
+
+    var rx_tag:  u32     = 0;
+    var rx_wire: u8[>..] = [];
+    assert(state::spsc_try_recv_framed_msg(snap_ring, rx_tag, rx_wire));
+    assert(rx_tag == state::SPSC_MSG_SNAPSHOT);
+
+    var snap_rx = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap_rx);
+    assert(state::decode_runtime_snapshot(rx_wire[..], snap_rx));
+    assert(snap_rx.config_version == 4);
+    assert(snap_rx.pools.len == 1 && snap_rx.pools[0].cluster.targets.len == 2);
+    assert(snap_rx.pools[0].cluster.ketama_ring.points.len > 0);
+    assert(snap_rx.route_pool_indices.len == 1 && snap_rx.route_pool_indices[0] == 0);
+    assert(snap_rx.acme_challenges.len == 1);
+    let sni_creds, ok_sni = server::resolve_sni_registry(snap_rx.sni, "api.example.test");
+    assert(ok_sni && sni_creds.cert_pem.len > 0 && sni_creds.key_pem.len > 0);
+
+    // Clear HTTP-01 challenge
+    var chall_clr = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.ClearHttp01, .. };
+    assert(chall_clr.token.try_set("LoqXcYV8q5ONbJQxbmR7SC"));
+    assert(state::apply_acme_event(st, chall_clr));
+    assert(st.acme_challenges.len == 0 && st.config_version == 5);
+
+    // Truncated snapshot fails cleanly and zeroizes partial decode
+    assert(!state::decode_runtime_snapshot(rx_wire[..12], snap_rx));
+    assert(server::sni_registry_count(snap_rx.sni) == 0 && snap_rx.sni_key_arena.len == 0);
+
+    // 5. SetDrain on target n1, un-drain, and global drain
+    var drain_cmd = state::ControlCmd {
+        op:       state::ControlOp.SetDrain,
+        draining: true,
+        ..
+    };
+    assert(drain_cmd.pool_name.try_set("app"));
+    assert(drain_cmd.target_id.try_set("n1"));
+    assert(state::apply_control_cmd(st, drain_cmd, 0, 1011, reply));
+    assert(reply.status_code == 200 && st.config_version == 6);
+    assert(st.pools[0].cluster.targets[0].draining);
+
+    drain_cmd.draining = false;
+    assert(state::apply_control_cmd(st, drain_cmd, 0, 1011, reply));
+    assert(reply.status_code == 200 && st.config_version == 7);
+    assert(!st.pools[0].cluster.targets[0].draining);
+
+    // 6. SetWeight validation (1..1000) and rejection of 0 / 1001
+    var w_cmd = state::ControlCmd {
+        op:     state::ControlOp.SetWeight,
+        weight: 250,
+        ..
+    };
+    assert(w_cmd.pool_name.try_set("app"));
+    assert(w_cmd.target_id.try_set("n2"));
+    assert(state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
+    assert(reply.status_code == 200 && st.config_version == 8);
+    assert(st.pools[0].cluster.targets[1].weight == 250);
+
+    w_cmd.weight = 0;
+    assert(!state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
+    assert(reply.status_code == 400 && st.config_version == 8);
+
+    w_cmd.weight = 1001;
+    assert(!state::apply_control_cmd(st, w_cmd, 0, 1012, reply));
+    assert(reply.status_code == 400 && st.config_version == 8);
+    assert(st.pools[0].cluster.targets[1].weight == 250);
+
+    // 7. DeleteTarget: 409 when live_target_conns == 1 && !force, 200 when 0 or force
+    var del_cmd = state::ControlCmd {
+        op:    state::ControlOp.DeleteTarget,
+        force: false,
+        ..
+    };
+    assert(del_cmd.pool_name.try_set("app"));
+    assert(del_cmd.target_id.try_set("n1"));
+    assert(!state::apply_control_cmd(st, del_cmd, 1, 1013, reply));
+    assert(reply.status_code == 409 && st.config_version == 8);
+    assert(st.pools[0].cluster.targets.len == 2);
+
+    assert(state::apply_control_cmd(st, del_cmd, 0, 1014, reply));
+    assert(reply.status_code == 200 && st.config_version == 9);
+    assert(st.pools[0].cluster.targets.len == 1);
+    assert(st.pools[0].health_checker.slots.len == 1);
+    assert(st.pools[0].health_checker.slots[0].target_idx == 0);
+    assert(st.pools[0].target_ids[0][..] == "n2");
+
+    // Add n3 and delete with force == true while live_target_conns == 3
+    assert(add_cmd.target_id.try_set("n3"));
+    assert(state::apply_control_cmd(st, add_cmd, 0, 1015, reply));
+    assert(st.pools[0].cluster.targets.len == 2 && st.config_version == 10);
+    assert(del_cmd.target_id.try_set("n3"));
+    del_cmd.force = true;
+    assert(state::apply_control_cmd(st, del_cmd, 3, 1016, reply));
+    assert(reply.status_code == 200 && st.config_version == 11);
+    assert(st.pools[0].cluster.targets.len == 1);
+
+    // 8. ReloadConfig: invalid JSON / invalid semantic config returns 400 and keeps state
+    var bad_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(bad_reload.config_json.try_set("{broken json"));
+    assert(!state::apply_control_cmd(st, bad_reload, 0, 1017, reply));
+    assert(reply.status_code == 400 && st.config_version == 11);
+    assert(st.pools[0].name[..] == "app");
+
+    let bad_sem_cfg = "{\"listeners\":[],\"control\":{\"bearer_token\":\"short\"},\"pools\":[],\"routes\":[]}";
+    assert(bad_reload.config_json.try_set(bad_sem_cfg));
+    assert(!state::apply_control_cmd(st, bad_reload, 0, 1018, reply));
+    assert(reply.status_code == 400 && st.config_version == 11);
+    assert(st.pools[0].name[..] == "app" && st.pools[0].target_ids[0][..] == "n2");
+
+    // Valid ReloadConfig replaces pools, preserves ACME SNI cert, and bumps config_version
+    var good_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(good_reload.config_json.try_set(reloaded_config_json()));
+    assert(state::apply_control_cmd(st, good_reload, 0, 1019, reply));
+    assert(reply.status_code == 200 && st.config_version == 12);
+    assert(st.pools[0].name[..] == "v2pool" && st.pools[0].target_ids[0][..] == "b1");
+    let preserved_sni, ok_pres = server::resolve_sni_registry(st.sni, "api.example.test");
+    assert(ok_pres && preserved_sni.cert_pem.len > 0);
+
+    // ReloadConfig from config_path file on disk, then empty-cmd reload from stored st.config_path
+    let _ = make_dir("build");
+    let reload_path = "build/test_state_reload.json";
+    assert(write_file(reload_path, base_config_json()));
+    defer { let _ = delete_file(reload_path); };
+    var path_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(path_reload.config_path.try_set(reload_path));
+    assert(state::apply_control_cmd(st, path_reload, 0, 1020, reply));
+    assert(reply.status_code == 200 && st.config_version == 13);
+    assert(st.pools[0].name[..] == "app" && st.config_path[..] == reload_path);
+
+    var sighup_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(state::apply_control_cmd(st, sighup_reload, 0, 1021, reply));
+    assert(reply.status_code == 200 && st.config_version == 14);
+}
+
+fn test_active_health_stepping() {
+    let closed_port = pick_unused_loopback_port();
+
+    var cfg = config::EdgeConfig { .. };
+    var pool_cfg = config::PoolConfig {
+        max_fails: 2,
+        health_check: config::HealthCheckConfig {
+            enabled:             true,
+            interval_ms:         1000,
+            timeout_ms:          250,
+            healthy_threshold:   2,
+            unhealthy_threshold: 2,
+            expected_status:     200,
+            ..
+        },
+        ..
+    };
+    assert(pool_cfg.name.try_set("probe-pool"));
+    var tgt_cfg = config::TargetConfig { port: closed_port, weight: 1, .. };
+    assert(tgt_cfg.id.try_set("h1"));
+    assert(tgt_cfg.host.try_set("127.0.0.1"));
+    assert(pool_cfg.targets.try_push(tgt_cfg));
+    cfg.pools.push(pool_cfg);
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 2000, st));
+
+    // Probe 1 at t=1000: connection refused -> 1/2 failures (still Up, no version bump).
+    assert(!state::step_coordinator_health(st, 1000));
+    assert(st.pools[0].cluster.targets[0].is_healthy);
+    assert(st.pools[0].health_checker.slots[0].health.consecutive_failures == 1);
+    assert(st.config_version == 1);
+
+    // Not due at t=1500 (< interval_ms 1000).
+    assert(!state::step_coordinator_health(st, 1500));
+    assert(st.pools[0].health_checker.total_checks_dispatched == 1);
+
+    // Probe 2 at t=2000: connection refused -> 2/2 failures -> trips Down & bumps config_version.
+    assert(state::step_coordinator_health(st, 2000));
+    assert(!st.pools[0].cluster.targets[0].is_healthy);
+    assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Down);
+    assert(st.pools[0].cluster.circuit_open);
+    assert(st.config_version == 2);
+
+    var prom: u8[>..] = [];
+    state::render_prometheus_metrics(st, 2005, prom);
+    assert(core::contains(prom[..], "edge_target_health{pool=\"probe-pool\",target=\"h1\"} 0"));
+
+    // Passive failure via TelemetryBatch trips a healthy target Down and bumps config_version.
+    let _ = proxy::on_probe_success(st.pools[0].health_checker, st.pools[0].cluster, 0, 120);
+    let _ = proxy::on_probe_success(st.pools[0].health_checker, st.pools[0].cluster, 0, 120);
+    assert(st.pools[0].cluster.targets[0].is_healthy);
+    let pass_fail = state::TelemetryBatch {
+        worker_id:       0,
+        pool_idx:        0,
+        target_idx:      0,
+        passive_failure: true,
+        ..
+    };
+    state::apply_telemetry_batch(st, pass_fail, 2010);
+    assert(st.pools[0].cluster.targets[0].is_healthy); // max_fails == 2 -> 1st fail stays Up
+    state::apply_telemetry_batch(st, pass_fail, 2011);
+    assert(!st.pools[0].cluster.targets[0].is_healthy); // 2nd fail trips Down
+    assert(st.config_version == 3);
+}
+
+fn test_disk_certs_and_snapshot_default_cert() {
+    let _ = make_dir("build");
+    let cert_path = "build/test_state_def.crt";
+    let key_path = "build/test_state_def.key";
+    let sni_cert_path = "build/test_state_sni.crt";
+    let sni_key_path = "build/test_state_sni.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+        let _ = delete_file(sni_cert_path);
+        let _ = delete_file(sni_key_path);
+    };
+
+    var def_cert: u8[>..]    = [];
+    var def_key:  u8[..8192] = [];
+    let seed0: u8[32] = [0x11; 32];
+    build_test_ed25519_pem_pair(seed0, "default.example.test", def_cert, def_key);
+    assert(write_file(cert_path, def_cert[..]));
+    assert(write_file(key_path, def_key[..]));
+
+    var sni_cert: u8[>..]    = [];
+    var sni_key:  u8[..8192] = [];
+    let seed1: u8[32] = [0x22; 32];
+    build_test_ed25519_pem_pair(seed1, "*.wild.example.test", sni_cert, sni_key);
+    assert(write_file(sni_cert_path, sni_cert[..]));
+    assert(write_file(sni_key_path, sni_key[..]));
+
+    var cfg = config::EdgeConfig { .. };
+    var l = config::ListenerConfig {
+        name:      "https-in",
+        bind_port: 8443,
+        protocol:  config::ListenerProtocol.Https,
+        ..
+    };
+    assert(l.tls.cert_file.try_set(cert_path));
+    assert(l.tls.key_file.try_set(key_path));
+    var sc = config::SniCertConfig { .. };
+    assert(sc.domain.try_set("*.wild.example.test"));
+    assert(sc.cert_file.try_set(sni_cert_path));
+    assert(sc.key_file.try_set(sni_key_path));
+    assert(l.sni_certs.try_push(sc));
+    cfg.listeners.push(l);
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 3000, st));
+    assert(st.sni_certs.len == 2);
+    assert(st.sni_certs[0].not_after_unix > 0);
+    assert(st.sni_certs[1].not_after_unix > 0);
+
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(st, snap));
+    let def_creds, ok_def = state::resolve_default_listener_cert(snap, 0);
+    assert(ok_def && def_creds.cert_pem == def_cert[..] && def_creds.key_pem == def_key[..]);
+    let wild_creds, ok_wild = server::resolve_sni_registry(snap.sni, "edge.wild.example.test");
+    assert(ok_wild && wild_creds.cert_pem == sni_cert[..] && wild_creds.key_pem == sni_key[..]);
+}
+
+fn main() {
+    test_spsc_framed_messaging();
+    test_control_mutations_and_metrics();
+    test_active_health_stepping();
+    test_disk_certs_and_snapshot_default_cert();
+    print("EDGE_STATE_OK\n");
+}
