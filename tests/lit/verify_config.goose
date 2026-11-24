@@ -5,6 +5,7 @@
 import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import config from "../../pkg/config";
 
 fn make_minimal_valid_json() -> const u8[:] {
