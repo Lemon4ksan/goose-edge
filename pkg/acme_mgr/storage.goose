@@ -182,6 +182,7 @@ fn ensure_parent_dir(file_path: const u8[:]) -> bool {
 fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
     var stem: u8[..264] = [];
     guard domain.len >= 1 && domain.len <= MAX_DOMAIN_NAME_LEN else { return stem, false; }
+    guard domain.contains_byte('.') && !domain.eq_ascii_fold("account") else { return stem, false; }
     guard !domain.contains_byte('/') && !domain.contains_byte('\\') &&
         !domain.contains_byte('_') && !domain.contains_byte(':') else {
         return stem, false;
@@ -206,6 +207,14 @@ fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
     return stem, true;
 }
 
+struct StagedCertPaths {
+    cert_path: u8[..600] = [],
+    key_path:  u8[..600] = [],
+    cert_new:  u8[..600] = [],
+    key_new:   u8[..600] = [],
+    key_bak:   u8[..600] = [],
+}
+
 fn build_domain_pem_path(
     storage_dir: const u8[:],
     stem:        const u8[:],
@@ -225,6 +234,51 @@ fn build_domain_pem_path(
     guard path.try_append(stem) && path.try_append(suffix) else { return path, false; }
     committed = true;
     return path, true;
+}
+
+fn build_staged_cert_paths(storage_dir: const u8[:], stem: const u8[:]) -> StagedCertPaths, bool {
+    var p = StagedCertPaths { .. };
+    var ok = false;
+    p.cert_path, ok = build_domain_pem_path(storage_dir, stem, ".fullchain.pem");
+    guard ok else { return p, false; }
+    p.key_path, ok = build_domain_pem_path(storage_dir, stem, ".key.pem");
+    guard ok else { return p, false; }
+    p.cert_new, ok = build_domain_pem_path(storage_dir, stem, ".fullchain.pem.new");
+    guard ok else { return p, false; }
+    p.key_new, ok = build_domain_pem_path(storage_dir, stem, ".key.pem.new");
+    guard ok else { return p, false; }
+    p.key_bak, ok = build_domain_pem_path(storage_dir, stem, ".key.pem.bak");
+    return p, ok;
+}
+
+fn has_staged_dir_collision(p: const StagedCertPaths&) -> bool {
+    return is_dir(p.cert_path[..]) || is_dir(p.key_path[..]) ||
+        is_dir(p.cert_new[..]) || is_dir(p.key_new[..]) || is_dir(p.key_bak[..]);
+}
+
+fn promote_staged_cert_pair(p: const StagedCertPaths&) -> bool {
+    let had_prev_key = file_exists(p.key_path[..]);
+    if had_prev_key {
+        guard rename_file(p.key_path[..], p.key_bak[..]) else { return false; }
+    }
+    if !rename_file(p.key_new[..], p.key_path[..]) {
+        if had_prev_key {
+            let _ = rename_file(p.key_bak[..], p.key_path[..]);
+        }
+        return false;
+    }
+    if !rename_file(p.cert_new[..], p.cert_path[..]) {
+        if had_prev_key {
+            let _ = rename_file(p.key_bak[..], p.key_path[..]);
+        } else {
+            let _ = delete_file(p.key_path[..]);
+        }
+        return false;
+    }
+    if had_prev_key {
+        let _ = delete_file(p.key_bak[..]);
+    }
+    return true;
 }
 
 fn validate_cert_and_key_pair(cert_pem: const u8[:], key_pem: const u8[:]) -> bool {
@@ -270,8 +324,8 @@ fn load_or_create_p256_key(path: const u8[:], out_priv: u8[32]&) -> bool {
     return true;
 }
 
-// Validates and atomically persists `<stem>.key.pem` and `<stem>.fullchain.pem` inside `storage_dir`.
-// Rolls back `<stem>.key.pem` if writing `<stem>.fullchain.pem` fails.
+// Validates, stages `.new` files, and atomically promotes `<stem>.key.pem` and `<stem>.fullchain.pem`.
+// Restores previous `<stem>.key.pem` via rename_file backup if promoting `.fullchain.pem` fails.
 fn save_domain_cert_atomic(
     storage_dir:   const u8[:],
     domain:        const u8[:],
@@ -282,28 +336,18 @@ fn save_domain_cert_atomic(
     guard ok_stem else { return false; }
     guard validate_cert_and_key_pair(fullchain_pem, key_pem) else { return false; }
 
-    let cert_path, ok_cp = build_domain_pem_path(storage_dir, stem[..], ".fullchain.pem");
-    let key_path, ok_kp = build_domain_pem_path(storage_dir, stem[..], ".key.pem");
-    guard ok_cp && ok_kp else { return false; }
+    let paths, ok_paths = build_staged_cert_paths(storage_dir, stem[..]);
+    guard ok_paths else { return false; }
     guard ensure_dir_recursive(storage_dir) else { return false; }
+    guard !has_staged_dir_collision(paths) else { return false; }
 
-    var prev_key: u8[>..] = [];
-    defer core::secure_zeroize_slice(prev_key[..]);
-    let had_prev_key = file_exists(key_path[..]);
-    if had_prev_key {
-        guard read_file(key_path[..], prev_key) else { return false; }
-    }
-
-    guard write_file_atomic(key_path[..], key_pem) else { return false; }
-    if !write_file_atomic(cert_path[..], fullchain_pem) {
-        if had_prev_key {
-            let _ = write_file_atomic(key_path[..], prev_key[..]);
-        } else {
-            let _ = delete_file(key_path[..]);
-        }
-        return false;
-    }
-    return true;
+    defer {
+        let _ = delete_file(paths.key_new[..]);
+        let _ = delete_file(paths.cert_new[..]);
+    };
+    guard write_file_atomic(paths.key_new[..], key_pem) else { return false; }
+    guard write_file_atomic(paths.cert_new[..], fullchain_pem) else { return false; }
+    return promote_staged_cert_pair(paths);
 }
 
 // Loads and cryptographically validates a cached fullchain PEM and private key PEM for `domain`.
@@ -330,6 +374,7 @@ fn load_cached_domain_cert(
     let key_path, ok_kp = build_domain_pem_path(storage_dir, stem[..], ".key.pem");
     guard ok_cp && ok_kp else { return false; }
     guard file_exists(cert_path[..]) && file_exists(key_path[..]) else { return false; }
+    guard !is_dir(cert_path[..]) && !is_dir(key_path[..]) else { return false; }
 
     guard read_file(cert_path[..], out_cert) else { return false; }
     guard read_file(key_path[..], out_key) else { return false; }

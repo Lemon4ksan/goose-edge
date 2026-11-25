@@ -495,11 +495,11 @@ fn verify_jws_and_capture_acct(
             has_jwk = true;
             var jwk_pub: u8[65] = [0; 65];
             extract_jwk_p256_pub(pr, jwk_pub);
-            if !has_acct_pub {
+            if expected_kid.len == 0 {
                 acct_pub = jwk_pub;
                 has_acct_pub = true;
             } else {
-                assert(acct_pub[..] == jwk_pub[..]);
+                assert(has_acct_pub && acct_pub[..] == jwk_pub[..]);
             }
         } else {
             assert(false);
@@ -567,6 +567,31 @@ fn extract_p256_pub_from_csr_payload(payload_json: const u8[:], out_pub: u8[65]&
     }
 }
 
+fn extract_first_order_domain(payload_json: const u8[:], out_dom: u8[..255]&) {
+    out_dom.clear();
+    var r = json::reader(payload_json);
+    guard json::peek(r) == '{' else { return; }
+    json::each_member(r) { k =>
+        if k == "identifiers" && json::peek(r) == '[' {
+            json::each_element(r) {
+                if out_dom.len == 0 && json::peek(r) == '{' {
+                    json::each_member(r) { ik =>
+                        if ik == "value" {
+                            let _ = core::read_json_string_into(r, out_dom);
+                        } else {
+                            json::skip(r);
+                        }
+                    };
+                } else {
+                    json::skip(r);
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+}
+
 thread_fn mock_acme_server_worker(args: MockAcmeArgs) {
     var u_nonce:  u8[..256] = [];
     var u_acct:   u8[..256] = [];
@@ -602,6 +627,7 @@ thread_fn mock_acme_server_worker(args: MockAcmeArgs) {
     var acct_pub:      u8[65]    = [0; 65];
     var has_acct_pub:  bool      = false;
     var active_nonce:  u8[..128] = "init-nonce-0";
+    var order_dom:     u8[..255] = "edge.example.test";
     var cur_phase:     u64       = 1;
     var nonce_seq:     u64       = 1;
     var order_hits:    u64       = 0;
@@ -662,6 +688,7 @@ thread_fn mock_acme_server_worker(args: MockAcmeArgs) {
                     active_nonce[..], "", err_body,
                 );
             } else {
+                extract_first_order_domain(payload[..], order_dom);
                 order_hits += 1;
                 let _ = core::spsc_push(args.stats_ring, order_hits);
                 let body = str(
@@ -716,7 +743,8 @@ thread_fn mock_acme_server_worker(args: MockAcmeArgs) {
             active_nonce.append("nonce-pol-");
             nonce_seq.format_u64_dec(active_nonce);
             nonce_seq += 1;
-            let st_str = if cur_phase == 3 { "invalid" } else { "ready" };
+            let is_fail = cur_phase == 3 || (cur_phase == 4 && order_dom[..] == "fail.example.test");
+            let st_str = if is_fail { "invalid" } else { "ready" };
             let body = str(
                 "{\"status\":\"", st_str, "\",\"authorizations\":[\"", u_authz1[..],
                 "\"],\"finalize\":\"", u_fin1[..], "\"}",
@@ -728,12 +756,13 @@ thread_fn mock_acme_server_worker(args: MockAcmeArgs) {
             );
             var csr_pub: u8[65] = [0; 65];
             extract_p256_pub_from_csr_payload(payload[..], csr_pub);
-            let serial: u8 = if cur_phase == 1 { 0x11 } else { 0x22 };
+            let serial: u8 = if cur_phase == 1 { 0x11 } else if cur_phase == 2 { 0x22 } else { 0x33 };
             let not_after = if cur_phase == 1 { "270101000000Z" } else { "350101000000Z" };
+            let cert_dom = if order_dom.len > 0 { order_dom[..] } else { "edge.example.test" };
             var leaf_der: u8[..2048] = [];
             build_p256_cert_der_from_pub(
-                ca_priv, csr_pub, "Mock ACME CA", "edge.example.test",
-                serial, not_after, false, "edge.example.test", leaf_der,
+                ca_priv, csr_pub, "Mock ACME CA", cert_dom,
+                serial, not_after, false, cert_dom, leaf_der,
             );
             fullchain_pem.clear();
             append_pem_block("CERTIFICATE", leaf_der[..], fullchain_pem);
@@ -793,10 +822,10 @@ fn test_storage_safety_and_keys() {
     var key_pem: u8[>..] = [];
     build_p256_pkcs8_pem_fixture(leaf_priv, key_pem);
 
-    // 1. Path traversal and invalid domain names MUST be rejected by save & load.
+    // 1. Path traversal, reserved "account", and invalid domain names MUST be rejected by save & load.
     var over_253: u8[..260] = [];
     for _ in 254 { over_253.push('a'); }
-    let bad_domains: const u8[:][10] = [
+    let bad_domains: const u8[:][18] = [
         "",
         "../evil",
         "..\\evil",
@@ -806,6 +835,14 @@ fn test_storage_safety_and_keys() {
         "a..b.test",
         "bad\x00.test",
         "bad\n.test",
+        "account",
+        "Account",
+        "localhost",
+        "_wildcard.example.test",
+        "a:b.test",
+        ":",
+        "*.test",
+        "foo*.example.test",
         over_253[..],
     ];
     var out_cert: u8[>..] = "sentinel-cert";
@@ -832,7 +869,28 @@ fn test_storage_safety_and_keys() {
     assert(acme_mgr::load_cached_domain_cert(base_dir, "*.example.test", out_cert, out_key));
     assert(out_cert[..] == fc_pem[..] && out_key[..] == key_pem[..]);
 
-    // 4. load_or_create_p256_key creates valid key, reloads identically, and rejects corrupt/zero/order scalars.
+    // 3b. Directory collision at .fullchain.pem MUST fail without clobbering existing .key.pem or leaving .new/.bak.
+    let block_cert_dir = "build/tmp_acme_storage_test/dirblock.example.test.fullchain.pem";
+    let block_key_file = "build/tmp_acme_storage_test/dirblock.example.test.key.pem";
+    assert(make_dir(block_cert_dir));
+    assert(write_file_atomic(block_key_file, key_pem[..]));
+    var block_leaf: u8[..2048] = [];
+    let other_pub = core::ecdsa_p256_public_key(other_priv);
+    build_p256_cert_der_from_pub(
+        ca_priv, other_pub, "Test CA", "dirblock.example.test",
+        0x04, "350101000000Z", false, "dirblock.example.test", block_leaf,
+    );
+    var block_fc: u8[>..] = [];
+    append_pem_block("CERTIFICATE", block_leaf[..], block_fc);
+    append_pem_block("CERTIFICATE", ca_der[..], block_fc);
+    assert(!acme_mgr::save_domain_cert_atomic(base_dir, "dirblock.example.test", block_fc[..], bad_key_pem[..]));
+    var kept_block_key: u8[>..] = [];
+    assert(read_file(block_key_file, kept_block_key) && kept_block_key[..] == key_pem[..]);
+    assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.key.pem.new"));
+    assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.key.pem.bak"));
+    assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.fullchain.pem.new"));
+
+    // 4. load_or_create_p256_key creates valid key, reloads identically, and rejects corrupt/zero/order/Ed25519 PEMs.
     let acct_path = "build/tmp_acme_storage_test/nested/account.key.pem";
     var priv_a: u8[32] = [0; 32];
     var priv_b: u8[32] = [0; 32];
@@ -858,6 +916,40 @@ fn test_storage_safety_and_keys() {
     for b in bad_priv { assert(b == 0); }
     var kept_zero: u8[>..] = [];
     assert(read_file(zero_key_path, kept_zero) && kept_zero[..] == zero_pem[..]);
+
+    let order_key_path = "build/tmp_acme_storage_test/order.key.pem";
+    let order_pkcs8_der: const u8[67] = [
+        0x30, 0x41, 0x02, 0x01, 0x00,
+        0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
+        0x04, 0x27, 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
+        0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+    ];
+    var order_pem: u8[>..] = [];
+    append_pem_block("PRIVATE KEY", order_pkcs8_der[..], order_pem);
+    assert(write_file_atomic(order_key_path, order_pem[..]));
+    assert(!acme_mgr::load_or_create_p256_key(order_key_path, bad_priv));
+    var kept_order: u8[>..] = [];
+    assert(read_file(order_key_path, kept_order) && kept_order[..] == order_pem[..]);
+
+    let ed_key_path = "build/tmp_acme_storage_test/ed25519.key.pem";
+    let ed_pkcs8_der: const u8[48] = [
+        0x30, 0x2E, 0x02, 0x01, 0x00,
+        0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+        0x04, 0x22, 0x04, 0x20,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01,
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01,
+    ];
+    var ed_pem: u8[>..] = [];
+    append_pem_block("PRIVATE KEY", ed_pkcs8_der[..], ed_pem);
+    assert(write_file_atomic(ed_key_path, ed_pem[..]));
+    assert(!acme_mgr::load_or_create_p256_key(ed_key_path, bad_priv));
+    var kept_ed: u8[>..] = [];
+    assert(read_file(ed_key_path, kept_ed) && kept_ed[..] == ed_pem[..]);
 }
 
 // ---- Test 2: Full Live Reconcile Lifecycle & 6-Hour Renewal Worker ---------
@@ -968,11 +1060,73 @@ fn test_live_reconcile_and_worker() {
     let sni_kept, ok_kept = server::resolve_sni_registry(g_coord.sni, "edge.example.test");
     assert(ok_kept && sni_kept.cert_pem == cert2_disk[..]);
 
+    // 4b. Cold startup inside renew_before_days during ACME outage MUST install valid unexpired cached cert.
+    state::zeroize_coordinator_state(g_coord);
+    var cold_bridge = MockAcmeBridge { .. };
+    defer cleanup_mock_bridge(cold_bridge);
+    let res_cold = acme_mgr::reconcile_acme_domains(acme_cfg, sess, now_t4, cold_bridge);
+    assert(res_cold < 0);
+    assert(core::spsc_pop(stats_ring, order_cnt) && order_cnt == 4);
+    assert(cold_bridge.active_challenges == 0 && g_coord.acme_challenges.len == 0);
+    assert(cold_bridge.install_count == 1 && cold_bridge.installed_cert[..] == cert2_disk[..]);
+    let sni_cold, ok_cold = server::resolve_sni_registry(g_coord.sni, "edge.example.test");
+    assert(ok_cold && sni_cold.cert_pem == cert2_disk[..]);
+
+    // 4c. Cold startup with EXPIRED cached cert when ACME fails MUST NOT install the expired cert.
+    state::zeroize_coordinator_state(g_coord);
+    var exp_bridge = MockAcmeBridge { .. };
+    defer cleanup_mock_bridge(exp_bridge);
+    let now_exp = core::date(2036, 1, 1, 0, 0, 0).unix();
+    assert(acme_mgr::reconcile_acme_domains(acme_cfg, sess, now_exp, exp_bridge) < 0);
+    assert(core::spsc_pop(stats_ring, order_cnt) && order_cnt == 5);
+    assert(exp_bridge.active_challenges == 0 && exp_bridge.install_count == 0);
+    let _, ok_exp = server::resolve_sni_registry(g_coord.sni, "edge.example.test");
+    assert(!ok_exp);
+
+    // 4d. Multi-domain partial failure: failing domain 0 must not block valid domain 1.
+    assert(core::spsc_push(phase_ring, 4));
+    let multi_dir = "build/tmp_acme_mgr_multi";
+    clear_test_dir_recursive(multi_dir);
+    defer clear_test_dir_recursive(multi_dir);
+    var multi_cfg = config::AcmeConfig {
+        enabled:           true,
+        directory_url:     dir_url,
+        contact_email:     "ops@example.test",
+        renew_before_days: 30,
+        accept_tos:        true,
+        ..
+    };
+    assert(multi_cfg.storage_dir.try_set(multi_dir));
+    let dom_fail: u8[..255] = "fail.example.test";
+    let dom_ok:   u8[..255] = "ok.example.test";
+    assert(multi_cfg.domains.try_push(dom_fail) && multi_cfg.domains.try_push(dom_ok));
+    var multi_bridge = MockAcmeBridge { .. };
+    defer cleanup_mock_bridge(multi_bridge);
+    assert(acme_mgr::reconcile_acme_domains(multi_cfg, sess, now_t1, multi_bridge) < 0);
+    assert(core::spsc_pop(stats_ring, order_cnt) && order_cnt == 6);
+    assert(core::spsc_pop(stats_ring, order_cnt) && order_cnt == 7);
+    assert(multi_bridge.active_challenges == 0 && g_coord.acme_challenges.len == 0);
+    assert(!file_exists("build/tmp_acme_mgr_multi/fail.example.test.fullchain.pem"));
+    assert(file_exists("build/tmp_acme_mgr_multi/ok.example.test.fullchain.pem"));
+    assert(file_exists("build/tmp_acme_mgr_multi/ok.example.test.key.pem"));
+    let sni_ok, ok_multi = server::resolve_sni_registry(g_coord.sni, "ok.example.test");
+    assert(ok_multi && sni_ok.cert_pem == multi_bridge.installed_cert[..]);
+
     // 5. Renewal worker loop runs initial cached reconcile cleanly and exits on shutdown.
     net::reset_shutdown_signals();
     net::request_shutdown();
     assert(acme_mgr::run_acme_renewal_loop(acme_cfg, sess, bridge, net::shutdown_requested));
     net::reset_shutdown_signals();
+    assert(!core::spsc_pop(stats_ring, order_cnt));
+
+    // 5b. Cached fingerprint skips redundant Bridge SNI reload on unchanged cached certs.
+    var cache_bridge = MockAcmeBridge { .. };
+    defer cleanup_mock_bridge(cache_bridge);
+    var icache = acme_mgr::AcmeInstallCache { .. };
+    assert(acme_mgr::reconcile_acme_domains_cached(acme_cfg, sess, now_t2, icache, cache_bridge) == 0);
+    assert(cache_bridge.install_count == 1);
+    assert(acme_mgr::reconcile_acme_domains_cached(acme_cfg, sess, now_t2, icache, cache_bridge) == 0);
+    assert(cache_bridge.install_count == 1);
     assert(!core::spsc_pop(stats_ring, order_cnt));
 
     assert(core::spsc_push(stop_ring, 1));
