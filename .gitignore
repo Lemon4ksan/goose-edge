@@ -1,6 +1,6 @@
-.superpowers/
 build/
 *.exe
 *.o
 *.obj
 .DS_Store
+.lit/cache

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// RFC 8555 ACME domain reconciliation and 6-hour background certificate renewal loop.
+namespace acme_mgr;
+
+import std;
+import os;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import config from "../config";
+import .storage;
+
+const ACME_RENEWAL_INTERVAL_SEC: i64 = 21600;
+const ACME_LOOP_POLL_MS:         i64 = 250;
+const SECONDS_PER_DAY:           i64 = 86400;
+
+root struct AcmeScratchBuffers {
+    cert_pem:     u8[>..] = [],
+    key_pem:      u8[>..] = [],
+    new_cert_pem: u8[>..] = [],
+    new_key_pem:  u8[>..] = [],
+}
+
+fn zeroize_acme_scratch(s: AcmeScratchBuffers&) {
+    s.cert_pem.clear();
+    core::secure_zeroize_slice(s.key_pem[..]);
+    s.key_pem.clear();
+    s.new_cert_pem.clear();
+    core::secure_zeroize_slice(s.new_key_pem[..]);
+    s.new_key_pem.clear();
+}
+
+fn build_acme_client_config(cfg: const config::AcmeConfig&) -> client::AcmeClientConfig, bool {
+    var ac = client::AcmeClientConfig { accept_tos: cfg.accept_tos, .. };
+    guard cfg.directory_url.len > 0 && cfg.accept_tos else { return ac, false; }
+    guard ac.directory_url.try_set(cfg.directory_url[..]) else { return ac, false; }
+    guard ac.contact_email.try_set(cfg.contact_email[..]) else { return ac, false; }
+    return ac, true;
+}
+
+fn reconcile_single_domain<Bridge>(
+    cfg:              const config::AcmeConfig&,
+    sess:             client::Session&,
+    acme:             client::AcmeSession&,
+    acct_priv:        const u8[32]&,
+    acme_cfg:         const client::AcmeClientConfig&,
+    dom:              const u8[:],
+    now_unix:         i64,
+    renew_before_sec: i64,
+    scratch:          AcmeScratchBuffers&,
+    bridge:           Bridge&,
+) -> i32 {
+    defer zeroize_acme_scratch(scratch);
+    zeroize_acme_scratch(scratch);
+    guard dom.len >= 1 && dom.len <= MAX_DOMAIN_NAME_LEN && !dom.contains_byte('*') &&
+        tls::validate_san_dns_name(dom) else {
+        return -1;
+    }
+
+    if load_cached_domain_cert(cfg.storage_dir[..], dom, scratch.cert_pem, scratch.key_pem) {
+        if !tls::cert_expires_within_sec(scratch.cert_pem[..], now_unix, renew_before_sec) {
+            guard acme_install_sni_cert(
+                bridge, dom, scratch.cert_pem[..], scratch.key_pem[..],
+            ) else {
+                return -1;
+            }
+            return 0;
+        }
+    }
+
+    var dom_priv: u8[32] = [0; 32];
+    defer core::secure_zeroize_32(dom_priv);
+    guard generate_p256_private_key(dom_priv) else { return -1; }
+    var key_pem_buf, ok_pem = encode_p256_pkcs8_pem(dom_priv);
+    defer core::secure_zeroize_slice(key_pem_buf[..]);
+    guard ok_pem else { return -1; }
+    scratch.new_key_pem.append(key_pem_buf[..]);
+
+    var dom_list: u8[..255][1] = [[]];
+    guard dom_list[0].try_set(dom) else { return -1; }
+    guard client::acme_obtain_cert_http01(
+        sess,
+        acme,
+        acct_priv,
+        dom_priv,
+        acme_cfg,
+        dom_list[..],
+        bridge,
+        scratch.new_cert_pem,
+    ) else {
+        return -1;
+    }
+
+    guard save_domain_cert_atomic(
+        cfg.storage_dir[..], dom, scratch.new_cert_pem[..], scratch.new_key_pem[..],
+    ) else {
+        return -1;
+    }
+    guard acme_install_sni_cert(
+        bridge, dom, scratch.new_cert_pem[..], scratch.new_key_pem[..],
+    ) else {
+        return -1;
+    }
+    return 1;
+}
+
+// Reconciles all configured ACME domains against cached certificates and `now_unix`.
+// Requires `Bridge` to implement `client::acme_publish_http01`, `client::acme_clear_http01`,
+// and `acme_mgr::acme_install_sni_cert`.
+// Returns count of issued/renewed domains (`>= 0`), or `-1` if any domain fails.
+fn reconcile_acme_domains<Bridge>(
+    cfg:      const config::AcmeConfig&,
+    sess:     client::Session&,
+    now_unix: i64,
+    bridge:   Bridge&,
+) -> i32 {
+    guard cfg.enabled else { return 0; }
+    guard cfg.domains.len > 0 && cfg.storage_dir.len > 0 else { return -1; }
+    let acme_cfg, ok_cfg = build_acme_client_config(cfg);
+    guard ok_cfg else { return -1; }
+
+    let acct_path, ok_ap = build_domain_pem_path(cfg.storage_dir[..], "account", ".key.pem");
+    guard ok_ap else { return -1; }
+    var acct_priv: u8[32] = [0; 32];
+    defer core::secure_zeroize_32(acct_priv);
+    guard load_or_create_p256_key(acct_path[..], acct_priv) else { return -1; }
+
+    var acme_sess = client::AcmeSession { .. };
+    var scratch = AcmeScratchBuffers { .. };
+    defer zeroize_acme_scratch(scratch);
+    let renew_days = min(cfg.renew_before_days as i64, config::MAX_ACME_RENEW_DAYS as i64);
+    let renew_before_sec = core::mul_sat_i64(max(renew_days, 0), SECONDS_PER_DAY);
+    var renewed_count: i32 = 0;
+    var had_failure = false;
+
+    for i in cfg.domains.len {
+        let res = reconcile_single_domain(
+            cfg,
+            sess,
+            acme_sess,
+            acct_priv,
+            acme_cfg,
+            cfg.domains[i][..],
+            now_unix,
+            renew_before_sec,
+            scratch,
+            bridge,
+        );
+        if res < 0 {
+            had_failure = true;
+        } else if res > 0 {
+            renewed_count += 1;
+        }
+    }
+    if had_failure { return -1; }
+    return renewed_count;
+}
+
+// Runs initial ACME certificate reconciliation and repeats every 6 hours until `StopFn()` returns true.
+fn run_acme_renewal_loop<Bridge, StopFn: fn() -> bool>(
+    cfg:    const config::AcmeConfig&,
+    sess:   client::Session&,
+    bridge: Bridge&,
+) -> bool {
+    guard cfg.enabled else { return true; }
+    let _ = reconcile_acme_domains(cfg, sess, core::now().unix(), bridge);
+
+    let interval_ns = core::mul_sat_i64(ACME_RENEWAL_INTERVAL_SEC, 1000000000);
+    var sw = core::stopwatch();
+    while !StopFn() {
+        sleep_ms(ACME_LOOP_POLL_MS);
+        if StopFn() { break; }
+        if sw.elapsed().nanos >= interval_ns {
+            sw.restart();
+            let _ = reconcile_acme_domains(cfg, sess, core::now().unix(), bridge);
+        }
+    }
+    return true;
+}

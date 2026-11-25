@@ -9,3 +9,4 @@ import router from "./pkg/router";
 import state from "./pkg/state";
 import control from "./pkg/control";
 import dataplane from "./pkg/dataplane";
+import acme_mgr from "./pkg/acme_mgr";

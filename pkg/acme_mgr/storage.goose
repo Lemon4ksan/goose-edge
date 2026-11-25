@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Atomic disk storage and strict cryptographic validation for ACME P-256 keys and certificate chains.
+namespace acme_mgr;
+
+import std;
+import os;
+import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+
+const MAX_STORAGE_DIR_LEN:   i64 = 256;
+const MAX_DOMAIN_NAME_LEN:   i64 = 253;
+const MAX_STORAGE_PATH_LEN:  i64 = 600;
+const MAX_KEY_PEM_DISK_LEN:  i64 = 8192;
+const MAX_CERT_PEM_DISK_LEN: i64 = 16384;
+
+const P256_PKCS8_PREFIX: const u8[36] = [
+    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86,
+    0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D,
+    0x03, 0x01, 0x07, 0x04, 0x6D, 0x30, 0x6B, 0x02, 0x01, 0x01, 0x04, 0x20,
+];
+
+const P256_PKCS8_PUB_PREFIX: const u8[5] = [0xA1, 0x44, 0x03, 0x42, 0x00];
+
+// FIPS 186-4 Section D.1.2.3: NIST P-256 curve order n (big-endian 32 bytes).
+const P256_ORDER_BYTES: const u8[32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
+    0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+];
+
+// Constant-time validation checking 0 < priv_key < P256_ORDER_BYTES (SEC 2 Section 2.4.2).
+fn is_valid_p256_scalar(priv_key: const u8[32]&) -> bool {
+    var nonzero: i32 = 0;
+    var borrow:  i32 = 0;
+    for rev in 32 {
+        let idx = 31 - rev;
+        let ki = priv_key[idx] as i32;
+        let ni = P256_ORDER_BYTES[idx] as i32;
+        nonzero = nonzero | ki;
+        let diff = ki - ni - borrow;
+        borrow = (diff >> 8) & 1;
+    }
+    return nonzero != 0 && borrow == 1;
+}
+
+fn generate_p256_private_key(out_priv: u8[32]&) -> bool {
+    core::secure_zeroize_32(out_priv);
+    var committed = false;
+    defer if !committed { core::secure_zeroize_32(out_priv); };
+    for _ in 16 {
+        guard core::csprng_fill(out_priv[..]) else { return false; }
+        if is_valid_p256_scalar(out_priv) {
+            committed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Encodes a validated ECDSA P-256 private scalar as PKCS#8 PEM (RFC 5958 / RFC 5915).
+//
+// Example:
+//   priv_key = [32 valid P-256 scalar bytes]
+//   returns: ("-----BEGIN PRIVATE KEY-----\n...", true)
+fn encode_p256_pkcs8_pem(priv_key: const u8[32]&) -> u8[..512], bool {
+    var out_pem: u8[..512] = [];
+    guard is_valid_p256_scalar(priv_key) else { return out_pem, false; }
+    let pub65 = core::ecdsa_p256_public_key(priv_key);
+    guard pub65[0] == 0x04 else { return out_pem, false; }
+
+    var der: u8[138]   = [0; 138];
+    var b64: u8[..256] = [];
+    defer {
+        core::secure_zeroize_slice(der[..]);
+        core::secure_zeroize_slice(b64[..]);
+    };
+
+    for i in 36 { der[i] = P256_PKCS8_PREFIX[i]; }
+    for i in 32 { der[36 + i] = priv_key[i]; }
+    for i in 5 { der[68 + i] = P256_PKCS8_PUB_PREFIX[i]; }
+    for i in 65 { der[73 + i] = pub65[i]; }
+
+    core::base64_encode(der[..], b64);
+    guard b64.len == 184 else { return out_pem, false; }
+
+    var committed = false;
+    defer if !committed { core::secure_zeroize_slice(out_pem[..]); out_pem.clear(); };
+    guard out_pem.try_append("-----BEGIN PRIVATE KEY-----\n") else { return out_pem, false; }
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(core::add_sat_i64(pos, 64), b64.len);
+        guard out_pem.try_append(b64[pos..end]) && out_pem.try_push('\n') else {
+            return out_pem, false;
+        }
+        pos = end;
+    }
+    guard out_pem.try_append("-----END PRIVATE KEY-----\n") else { return out_pem, false; }
+    committed = true;
+    return out_pem, true;
+}
+
+// Parses a PKCS#8 or SEC1 PEM block strictly into a valid ECDSA P-256 private scalar (RFC 5958).
+// Clears and zeroizes `out_priv` on any error.
+//
+// Example:
+//   pem = "-----BEGIN PRIVATE KEY-----\n..."
+//   returns: true with 32-byte scalar in `out_priv`
+fn parse_p256_key_pem_strict(pem: const u8[:], out_priv: u8[32]&) -> bool {
+    core::secure_zeroize_32(out_priv);
+    var committed = false;
+    defer if !committed { core::secure_zeroize_32(out_priv); };
+    guard pem.len > 0 && pem.len <= MAX_KEY_PEM_DISK_LEN else { return false; }
+
+    let kind, ok = tls::parse_private_key_pem(pem, out_priv);
+    guard ok && kind == tls::PrivateKeyKind.EcdsaP256 else { return false; }
+    guard is_valid_p256_scalar(out_priv) else { return false; }
+    committed = true;
+    return true;
+}
+
+fn is_valid_storage_path_chars(path: const u8[:], max_len: i64) -> bool {
+    guard path.len >= 1 && path.len <= max_len else { return false; }
+    for b in path {
+        guard b >= 0x20 && b != 0x7F else { return false; }
+    }
+    return true;
+}
+
+fn trim_dir_tail(path: const u8[:]) -> const u8[:] {
+    var end = path.len;
+    while end > 1 {
+        let tail = path[core::sub_sat_i64(end, 1)];
+        if (tail != '/' && tail != '\\') || (end == 3 && path[1] == ':') { break; }
+        end = core::sub_sat_i64(end, 1);
+    }
+    return path[..end];
+}
+
+inline fn ensure_single_dir(dir: const u8[:]) -> bool {
+    if is_dir(dir) { return true; }
+    if make_dir(dir) { return true; }
+    return is_dir(dir);
+}
+
+inline fn should_create_dir_prefix(target: const u8[:], idx: i64) -> bool {
+    let b = target[idx];
+    if b != '/' && b != '\\' { return false; }
+    if idx == 0 || (idx == 2 && target[1] == ':') { return false; }
+    let prev = target[core::sub_sat_i64(idx, 1)];
+    return prev != '/' && prev != '\\';
+}
+
+fn ensure_dir_recursive(dir_path: const u8[:]) -> bool {
+    guard is_valid_storage_path_chars(dir_path, MAX_STORAGE_PATH_LEN) else { return false; }
+    let target = trim_dir_tail(dir_path);
+    if is_dir(target) { return true; }
+
+    for i in target.len {
+        if should_create_dir_prefix(target, i) {
+            guard ensure_single_dir(target[..i]) else { return false; }
+        }
+    }
+    return ensure_single_dir(target);
+}
+
+fn ensure_parent_dir(file_path: const u8[:]) -> bool {
+    let last_fwd = file_path.last_index_of_byte('/');
+    let last_bak = file_path.last_index_of_byte('\\');
+    let sep_idx = max(last_fwd, last_bak);
+    if sep_idx <= 0 || (sep_idx == 2 && file_path[1] == ':') {
+        return true;
+    }
+    return ensure_dir_recursive(file_path[..sep_idx]);
+}
+
+// Validates a domain name against path-traversal hazards and maps it to a safe lowercase file stem.
+// Wildcard prefix "*." maps deterministically to "_wildcard." without colliding with DNS hostnames.
+//
+// Example:
+//   domain = "*.Example.Test" -> returns: ("_wildcard.example.test", true)
+//   domain = "../evil"        -> returns: ("", false)
+fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
+    var stem: u8[..264] = [];
+    guard domain.len >= 1 && domain.len <= MAX_DOMAIN_NAME_LEN else { return stem, false; }
+    guard !domain.contains_byte('/') && !domain.contains_byte('\\') &&
+        !domain.contains_byte('_') && !domain.contains_byte(':') else {
+        return stem, false;
+    }
+
+    var label_src = domain;
+    if domain.starts_with("*.") {
+        guard domain.len >= 5 else { return stem, false; }
+        label_src = domain[2..];
+        guard label_src.contains_byte('.') else { return stem, false; }
+        guard stem.try_append("_wildcard.") else { return stem, false; }
+    }
+    guard !label_src.contains_byte('*') && tls::validate_san_dns_name(label_src) else {
+        stem.clear();
+        return stem, false;
+    }
+    guard stem.try_append(label_src) else {
+        stem.clear();
+        return stem, false;
+    }
+    core::make_ascii_lowercase(stem[..]);
+    return stem, true;
+}
+
+fn build_domain_pem_path(
+    storage_dir: const u8[:],
+    stem:        const u8[:],
+    suffix:      const u8[:],
+) -> u8[..600], bool {
+    var path: u8[..600] = [];
+    guard is_valid_storage_path_chars(storage_dir, MAX_STORAGE_DIR_LEN) else { return path, false; }
+    guard stem.len > 0 && suffix.len > 0 else { return path, false; }
+
+    var committed = false;
+    defer if !committed { path.clear(); };
+    guard path.try_append(storage_dir) else { return path, false; }
+    let tail = storage_dir[storage_dir.len - 1];
+    if tail != '/' && tail != '\\' {
+        guard path.try_push('/') else { return path, false; }
+    }
+    guard path.try_append(stem) && path.try_append(suffix) else { return path, false; }
+    committed = true;
+    return path, true;
+}
+
+fn validate_cert_and_key_pair(cert_pem: const u8[:], key_pem: const u8[:]) -> bool {
+    guard cert_pem.len > 0 && cert_pem.len <= MAX_CERT_PEM_DISK_LEN else { return false; }
+    guard key_pem.len > 0 && key_pem.len <= MAX_KEY_PEM_DISK_LEN else { return false; }
+
+    var sc = tls::ServerHandshakeConfig { .. };
+    defer tls::release_server_credentials(sc);
+    guard tls::load_server_credentials_pem(cert_pem, key_pem, sc) else { return false; }
+    guard !tls::cert_expires_within_sec(cert_pem, 1, 0) else { return false; }
+    if sc.key_kind == tls::PrivateKeyKind.EcdsaP256 {
+        guard is_valid_p256_scalar(sc.priv_seed) else { return false; }
+    }
+    return true;
+}
+
+// Loads an existing PKCS#8 P-256 private key from disk or generates and persists a new key atomically.
+// Never overwrites an existing corrupt or invalid key file.
+fn load_or_create_p256_key(path: const u8[:], out_priv: u8[32]&) -> bool {
+    core::secure_zeroize_32(out_priv);
+    var committed = false;
+    defer if !committed { core::secure_zeroize_32(out_priv); };
+
+    guard is_valid_storage_path_chars(path, MAX_STORAGE_PATH_LEN) else { return false; }
+    guard !is_dir(path) else { return false; }
+
+    if file_exists(path) {
+        var existing_pem: u8[>..] = [];
+        defer core::secure_zeroize_slice(existing_pem[..]);
+        guard read_file(path, existing_pem) else { return false; }
+        guard parse_p256_key_pem_strict(existing_pem[..], out_priv) else { return false; }
+        committed = true;
+        return true;
+    }
+
+    guard ensure_parent_dir(path) else { return false; }
+    guard generate_p256_private_key(out_priv) else { return false; }
+    var pem, ok_pem = encode_p256_pkcs8_pem(out_priv);
+    defer core::secure_zeroize_slice(pem[..]);
+    guard ok_pem else { return false; }
+    guard write_file_atomic(path, pem[..]) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Validates and atomically persists `<stem>.key.pem` and `<stem>.fullchain.pem` inside `storage_dir`.
+// Rolls back `<stem>.key.pem` if writing `<stem>.fullchain.pem` fails.
+fn save_domain_cert_atomic(
+    storage_dir:   const u8[:],
+    domain:        const u8[:],
+    fullchain_pem: const u8[:],
+    key_pem:       const u8[:],
+) -> bool {
+    let stem, ok_stem = validate_and_normalize_domain_stem(domain);
+    guard ok_stem else { return false; }
+    guard validate_cert_and_key_pair(fullchain_pem, key_pem) else { return false; }
+
+    let cert_path, ok_cp = build_domain_pem_path(storage_dir, stem[..], ".fullchain.pem");
+    let key_path, ok_kp = build_domain_pem_path(storage_dir, stem[..], ".key.pem");
+    guard ok_cp && ok_kp else { return false; }
+    guard ensure_dir_recursive(storage_dir) else { return false; }
+
+    var prev_key: u8[>..] = [];
+    defer core::secure_zeroize_slice(prev_key[..]);
+    let had_prev_key = file_exists(key_path[..]);
+    if had_prev_key {
+        guard read_file(key_path[..], prev_key) else { return false; }
+    }
+
+    guard write_file_atomic(key_path[..], key_pem) else { return false; }
+    if !write_file_atomic(cert_path[..], fullchain_pem) {
+        if had_prev_key {
+            let _ = write_file_atomic(key_path[..], prev_key[..]);
+        } else {
+            let _ = delete_file(key_path[..]);
+        }
+        return false;
+    }
+    return true;
+}
+
+// Loads and cryptographically validates a cached fullchain PEM and private key PEM for `domain`.
+// Clears and zeroizes outputs on any validation or I/O failure.
+fn load_cached_domain_cert(
+    storage_dir: const u8[:],
+    domain:      const u8[:],
+    out_cert:    u8[>..]&,
+    out_key:     u8[>..]&,
+) -> bool {
+    out_cert.clear();
+    core::secure_zeroize_slice(out_key[..]);
+    out_key.clear();
+    var committed = false;
+    defer if !committed {
+        out_cert.clear();
+        core::secure_zeroize_slice(out_key[..]);
+        out_key.clear();
+    };
+
+    let stem, ok_stem = validate_and_normalize_domain_stem(domain);
+    guard ok_stem else { return false; }
+    let cert_path, ok_cp = build_domain_pem_path(storage_dir, stem[..], ".fullchain.pem");
+    let key_path, ok_kp = build_domain_pem_path(storage_dir, stem[..], ".key.pem");
+    guard ok_cp && ok_kp else { return false; }
+    guard file_exists(cert_path[..]) && file_exists(key_path[..]) else { return false; }
+
+    guard read_file(cert_path[..], out_cert) else { return false; }
+    guard read_file(key_path[..], out_key) else { return false; }
+    guard validate_cert_and_key_pair(out_cert[..], out_key[..]) else { return false; }
+    committed = true;
+    return true;
+}
