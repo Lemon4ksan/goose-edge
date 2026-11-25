@@ -214,6 +214,9 @@ fn validate_runtime(rt: const RuntimeConfig&) -> bool {
     for b in rt.via_pseudonym[..] {
         guard core::is_tchar(b) else { return false; }
     }
+    for b in rt.log_path[..] {
+        guard b >= 0x20 && b != 0x7F else { return false; }
+    }
     return true;
 }
 

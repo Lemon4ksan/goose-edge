@@ -30,6 +30,7 @@ const H3_TAG_RST_KILL:      u32 = 10;
 const H3_TAG_RST_ACK:       u32 = 11;
 const H3_TAG_RST_CHK:       u32 = 12;
 const H3_TAG_P0_TOTAL:      u32 = 13;
+const H3_TAG_ALOG_CHK:      u32 = 14;
 
 const TEST_RSA_N: const u8[256] = [
     0xBA, 0x01, 0x1F, 0x1D, 0x6E, 0xF1, 0xA8, 0x09, 0x6F, 0x85, 0x31, 0x54, 0x48, 0x19, 0xE6, 0x51,
@@ -1021,6 +1022,9 @@ struct WorkerTestStats {
     p3_t0_fail:       i64  = 0,
     p3_t1_2xx:        i64  = 0,
     rst_fired:        bool = false,
+    alog_seen_200:    bool = false,
+    alog_seen_hook:   bool = false,
+    alog_seen_err:    bool = false,
 }
 
 fn reply_worker_i64(live_tx: const core::SpscRing&, req_tag: u32, val: i64) {
@@ -1078,6 +1082,13 @@ fn handle_worker_query(
             dataplane::worker_live_target_conns(w, 1, 0) +
             dataplane::worker_live_target_conns(w, 1, 1);
         reply_worker_i64(live_tx, tag, live_all);
+    } else if tag == H3_TAG_ALOG_CHK {
+        let ok_a: i64 = if stats.alog_seen_200 && stats.alog_seen_hook && stats.alog_seen_err {
+            1
+        } else {
+            0
+        };
+        reply_worker_i64(live_tx, tag, ok_a);
     }
 }
 
@@ -1102,6 +1113,29 @@ fn drain_worker_h3_telem(
         }
     }
     telem_buf.clear();
+}
+
+fn drain_worker_h3_access_logs(
+    w:        dataplane::WorkerRuntime&,
+    alog_buf: state::AccessLogEntry[>..]&,
+    stats:    WorkerTestStats&,
+) {
+    guard dataplane::worker_drain_access_logs(w, alog_buf) > 0 else { return; }
+    for &e in alog_buf {
+        if e.proto != state::AccessLogProto.Http3 { continue; }
+        if e.status_code == 200 && e.path[..] == "/get-a" && e.route.len > 0 &&
+           e.target.len > 0 && e.bytes_sent > 0 {
+            stats.alog_seen_200 = true;
+        }
+        if e.status_code == 404 && e.path[..] == "/hook/endpoint" && e.route.len > 0 &&
+           e.pool[..] == "up-pool" && e.target.len > 0 && e.bytes_sent > 0 {
+            stats.alog_seen_hook = true;
+        }
+        if e.status_code >= 500 || e.err_code.len > 0 {
+            stats.alog_seen_err = true;
+        }
+    }
+    alog_buf.clear();
 }
 
 fn maybe_trigger_worker_rst_hook(
@@ -1160,6 +1194,7 @@ thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
 
     var dec_buf:   u8[>..]                    = [];
     var telem_buf: state::TelemetryBatch[>..] = [];
+    var alog_buf:  state::AccessLogEntry[>..] = [];
     var stats = WorkerTestStats { .. };
     var ack_rx = args.rst_ack_rx;
     while true {
@@ -1178,6 +1213,7 @@ thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
             maybe_trigger_worker_rst_hook(w, args.rst_kill_tx, ack_rx, stats);
         }
         drain_worker_h3_telem(w, telem_buf, stats);
+        drain_worker_h3_access_logs(w, alog_buf, stats);
     }
 
     if args.close_before_final {
@@ -1955,6 +1991,10 @@ fn verify_h3_resilience_scenarios(
     let cc4 = pump_client_stream_fin(cc, 4);
     assert(cc.streams[cc4].status == 200 && cc.streams[cc4].body[..] == "alpha");
 
+    h3_cli_send_request(cc, 8, "GET", "edge.local", "/hook/endpoint?token=secret", "", "", true);
+    let cc8 = pump_client_stream_fin(cc, 8);
+    assert(cc.streams[cc8].status == 404 && cc.streams[cc8].body[..] == "nope");
+
     // 9. Chunked drip, 103 Early Hints, >256 KiB TX stall/resume, and dead->TLS retry.
     h3_cli_send_request(ca, 24, "GET", "a.example.test", "/chunked-up", "", "", true);
     let s24 = pump_client_stream_fin(ca, 24);
@@ -2556,6 +2596,7 @@ fn main() {
         cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], w_stop_tx, w_live_tx, snap_tx,
     );
 
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_ALOG_CHK) == 1);
     assert(state::spsc_send_framed_msg(w_stop_tx, H3_TAG_STOP, "stop"));
     wait_spsc_tag(w_live_tx, H3_TAG_FINAL);
     assert(thread_wait(w_tid));

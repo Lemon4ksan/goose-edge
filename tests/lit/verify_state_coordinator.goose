@@ -965,6 +965,99 @@ fn test_sni_trailing_dot_and_capacity_rollback() {
     verify_sni_trailing_dot_and_overflow(st, def_key[..]);
 }
 
+fn check_ndjson_str(root: json::Node?, key: const u8[:], want: const u8[:]) {
+    let v, ok = json::as_string(json::member(root, key));
+    assert(ok && v == want);
+}
+
+fn check_ndjson_i64(root: json::Node?, key: const u8[:], want: i64) {
+    let v, ok = json::as_i64(json::member(root, key));
+    assert(ok && v == want);
+}
+
+fn check_ndjson_proto(entry: const state::AccessLogEntry&, want_proto: const u8[:]) {
+    var ndjson: u8[>..] = [];
+    state::format_access_log_json_line(entry, ndjson);
+    assert(ndjson.len > 0 && ndjson[ndjson.len - 1] == '\n');
+    var jdoc: json::Node[>..] = [];
+    var jdec: u8[>..]         = [];
+    let root, err = json::parse(ndjson[..ndjson.len - 1], jdoc, jdec);
+    assert(err.len == 0);
+    check_ndjson_str(root, "proto", want_proto);
+}
+
+fn test_access_log_filtering_and_ndjson() {
+    assert(state::should_emit_access_log("debug", 200, false));
+    assert(state::should_emit_access_log("info", 200, false));
+    assert(!state::should_emit_access_log("warn", 200, false));
+    assert(!state::should_emit_access_log("warn", 399, false));
+    assert(state::should_emit_access_log("warn", 400, false));
+    assert(state::should_emit_access_log("warn", 500, false));
+    assert(state::should_emit_access_log("warn", 200, true));
+    assert(!state::should_emit_access_log("error", 404, false));
+    assert(state::should_emit_access_log("error", 500, false));
+    assert(state::should_emit_access_log("error", 200, true));
+
+    assert(state::strip_query_for_access_log("/hook/endpoint?token=secret#frag") == "/hook/endpoint");
+    assert(state::strip_query_for_access_log("/frag#sec?q=1") == "/frag");
+    assert(state::strip_query_for_access_log("/plain/path") == "/plain/path");
+
+    var long_uri: u8[>..] = [];
+    for _ in 270 {
+        long_uri.push('a');
+    }
+    long_uri.append("?secret=1");
+    let stripped_long = state::strip_query_for_access_log(long_uri[..]);
+    assert(stripped_long.len == 256 && stripped_long[0] == 'a' && stripped_long[255] == 'a');
+
+    var entry = state::AccessLogEntry {
+        ts_sec:      1700000123,
+        worker_id:   2,
+        proto:       state::AccessLogProto.Http2,
+        status_code: 404,
+        latency_us:  915,
+        bytes_sent:  512,
+        ..
+    };
+    assert(entry.client_ip.try_set("2001:db8::1"));
+    assert(entry.listener.try_set("https"));
+    assert(entry.method.try_set("G\"E\r\nT"));
+    assert(entry.path.try_set("/a\"b\r\nc"));
+    assert(entry.route.try_set("r1"));
+    assert(entry.pool.try_set("p1"));
+    assert(entry.target.try_set("t1"));
+    assert(entry.err_code.try_set("no_route"));
+
+    var ndjson: u8[>..] = [];
+    state::format_access_log_json_line(entry, ndjson);
+    assert(ndjson.len > 0 && ndjson[ndjson.len - 1] == '\n');
+
+    var jdoc: json::Node[>..] = [];
+    var jdec: u8[>..]         = [];
+    let root, err = json::parse(ndjson[..ndjson.len - 1], jdoc, jdec);
+    assert(err.len == 0);
+    check_ndjson_i64(root, "ts", 1700000123);
+    check_ndjson_i64(root, "worker", 2);
+    check_ndjson_str(root, "listener", "https");
+    check_ndjson_str(root, "proto", "h2");
+    check_ndjson_str(root, "client_ip", "2001:db8::1");
+    check_ndjson_str(root, "method", "G\"E\r\nT");
+    check_ndjson_str(root, "path", "/a\"b\r\nc");
+    check_ndjson_i64(root, "status", 404);
+    check_ndjson_i64(root, "latency_us", 915);
+    check_ndjson_i64(root, "bytes", 512);
+    check_ndjson_str(root, "route", "r1");
+    check_ndjson_str(root, "pool", "p1");
+    check_ndjson_str(root, "target", "t1");
+    check_ndjson_str(root, "err", "no_route");
+
+    entry.proto = state::AccessLogProto.Http1;
+    check_ndjson_proto(entry, "h1");
+
+    entry.proto = state::AccessLogProto.Http3;
+    check_ndjson_proto(entry, "h3");
+}
+
 fn main() {
     test_spsc_framed_messaging();
     test_spsc_slab_pool_discard_and_capacity();
@@ -972,5 +1065,6 @@ fn main() {
     test_active_health_stepping();
     test_disk_certs_and_snapshot_default_cert();
     test_sni_trailing_dot_and_capacity_rollback();
+    test_access_log_filtering_and_ndjson();
     print("EDGE_STATE_OK\n");
 }

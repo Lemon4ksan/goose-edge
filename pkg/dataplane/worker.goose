@@ -29,6 +29,7 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.h2_drain_scratch.clear();
     w.limiters.clear();
     w.telem_queue.clear();
+    w.access_log_queue.clear();
     for pi in TARGET_INDEX_CAP {
         for ti in TARGET_INDEX_CAP {
             w.target_active_conns[pi][ti] = 0;
@@ -259,6 +260,7 @@ fn worker_close(w: WorkerRuntime&) {
     core::secure_zeroize_slice(w.h2_drain_scratch[..]);
     w.h2_drain_scratch.clear();
     w.telem_queue.clear();
+    w.access_log_queue.clear();
     w.upstream_trust_store = tls::TrustAnchorStore { .. };
     w.upstream_insecure_skip_verify = false;
     w.active_conn_count = 0;
@@ -495,5 +497,19 @@ fn worker_drain_telemetry(
         out.push(tb);
     }
     w.telem_queue.clear();
+    return n;
+}
+
+// Drains queued access-log entries into caller's sink buffer and returns the drained count.
+fn worker_drain_access_logs(
+    w:   WorkerRuntime&,
+    out: state::AccessLogEntry[>..]&,
+) -> i64 {
+    let n = w.access_log_queue.len;
+    guard n > 0 else { return 0; }
+    for &ent in w.access_log_queue {
+        out.push(ent);
+    }
+    w.access_log_queue.clear();
     return n;
 }

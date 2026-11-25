@@ -185,6 +185,33 @@ fn test_acme_and_via_rejections(cfg: config::EdgeConfig&) {
     assert(!config::validate_config(cfg));
 }
 
+fn test_access_log_path_validation(cfg: config::EdgeConfig&) {
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
+    assert(config::parse_config_json(min_json[..], cfg));
+    cfg.runtime.log_path.clear();
+    assert(config::validate_config(cfg));
+
+    assert(cfg.runtime.log_path.try_set("build/access.ndjson"));
+    assert(config::validate_config(cfg));
+
+    let nul_path: u8[3] = [97, 0, 98];
+    assert(cfg.runtime.log_path.try_set(nul_path[..]));
+    assert(!config::validate_config(cfg));
+
+    let lf_path: u8[3] = [97, 10, 98];
+    assert(cfg.runtime.log_path.try_set(lf_path[..]));
+    assert(!config::validate_config(cfg));
+
+    let cr_path: u8[3] = [97, 13, 98];
+    assert(cfg.runtime.log_path.try_set(cr_path[..]));
+    assert(!config::validate_config(cfg));
+
+    let del_path: u8[3] = [97, 127, 98];
+    assert(cfg.runtime.log_path.try_set(del_path[..]));
+    assert(!config::validate_config(cfg));
+}
+
 fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     // Malformed JSON syntax
     assert(!config::parse_config_json("{\"listeners\":[", cfg));
@@ -274,6 +301,7 @@ fn main() {
     test_rejections(cfg);
     test_acme_and_via_rejections(cfg);
     test_negative_json_parsing(cfg);
+    test_access_log_path_validation(cfg);
     test_zeroize_and_file_load(cfg);
     print("EDGE_CONFIG_OK\n");
 }

@@ -378,6 +378,64 @@ fn close_h3_stream_upstream(
     stream.upstream_tls_more_in = false;
 }
 
+fn emit_h3_stream_access_log(
+    w:           WorkerRuntime&,
+    snap:        const state::RuntimeSnapshot&,
+    stream:      H3StreamSlot&,
+    status_code: i32,
+    extra_bytes: u64,
+    err_code:    const u8[:],
+    now_ns:      u64,
+) {
+    guard !stream.access_logged else { return; }
+    stream.access_logged = true;
+    let has_conn = stream.h3_conn_slot >= 0 &&
+        stream.h3_conn_slot < w.h3_conns.len &&
+        w.h3_conns[stream.h3_conn_slot].in_use;
+    let c_ip: const u8[:] = if has_conn { w.h3_conns[stream.h3_conn_slot].peer_ip[..] } else { "" };
+    let c_lname: const u8[:] = if has_conn {
+        w.h3_conns[stream.h3_conn_slot].listener_name[..]
+    } else {
+        ""
+    };
+    let l_name = resolve_listener_name(snap, stream.listener_idx, c_lname);
+    let total_bytes = core::add_sat_u64(stream.bytes_sent, extra_bytes);
+    emit_access_log(
+        w, snap, state::AccessLogProto.Http3, l_name, c_ip,
+        stream.req_method[..], stream.req_path[..], status_code,
+        stream.route_name[..], stream.pool_name[..], stream.target_id[..],
+        total_bytes, stream.req_start_ns, now_ns, err_code,
+    );
+}
+
+fn emit_h3_head_access_log(
+    w:           WorkerRuntime&,
+    snap:        const state::RuntimeSnapshot&,
+    conn_slot:   i32,
+    method:      const u8[:],
+    raw_uri:     const u8[:],
+    status_code: i32,
+    route_idx:   i32,
+    pool_idx:    i32,
+    sent_n:      i64,
+    err_code:    const u8[:],
+    now_ns:      u64,
+) {
+    let has_conn = conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].in_use;
+    let c_ip:    const u8[:] = if has_conn { w.h3_conns[conn_slot].peer_ip[..] } else { "" };
+    let c_lname: const u8[:] = if has_conn { w.h3_conns[conn_slot].listener_name[..] } else { "" };
+    let l_idx = if has_conn { w.h3_conns[conn_slot].listener_idx } else { -1 };
+    let l_name = resolve_listener_name(snap, l_idx, c_lname);
+    let bytes_u: u64 = if sent_n > 0 { sent_n as u64 } else { 0 };
+    emit_access_log(
+        w, snap, state::AccessLogProto.Http3, l_name, c_ip,
+        method, raw_uri, status_code,
+        resolve_snapshot_route_name(snap, route_idx),
+        resolve_snapshot_pool_name(snap, pool_idx),
+        "", bytes_u, now_ns, now_ns, err_code,
+    );
+}
+
 fn close_h3_stream_slot(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -388,6 +446,10 @@ fn close_h3_stream_slot(
     guard stream_idx >= 0 && stream_idx < w.h3_streams.len else { return; }
     let stream .= w.h3_streams[stream_idx];
     guard stream.in_use else { return; }
+    if now_ns > 0 && !stream.access_logged && stream.req_start_ns > 0 {
+        let sc = if stream.resp_head_sent { stream.last_resp_status } else { 0 };
+        emit_h3_stream_access_log(w, snap, stream, sc, 0, "stream_reset", now_ns);
+    }
     let c_idx = stream.h3_conn_slot;
     close_h3_stream_upstream(w, snap, stream, mode, now_ns);
     if c_idx >= 0 && c_idx < w.h3_conns.len && w.h3_conns[c_idx].in_use {
@@ -713,6 +775,7 @@ fn pump_one_h3_tx_slab_chunk(
     let wn, ok = quic::quic_server_stream_write(ep, stream.conn_id, stream.stream_id, chunk, is_last);
     guard ok else { return -1; }
     if wn > 0 {
+        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, wn as u64);
         h2_slab_consume(w, stream.tx_head_slab, stream.tx_tail_slab, stream.tx_slab_bytes, wn);
         stream.h3_send_stalled = false;
     }
@@ -772,10 +835,10 @@ fn queue_h3_stream_tx_bytes(
     return fst != H3TxFlushState.Closed;
 }
 
-fn fail_send_h3_local_response(w: WorkerRuntime&, sess: http3::H3EdgeSession&, stream_id: u64) -> bool {
+fn fail_send_h3_local_response(w: WorkerRuntime&, sess: http3::H3EdgeSession&, stream_id: u64) -> i64 {
     w.h3_wire_scratch.clear();
     http3::h3_edge_reset_stream(sess, stream_id);
-    return false;
+    return -1;
 }
 
 fn send_h3_local_response(
@@ -789,15 +852,15 @@ fn send_h3_local_response(
     arena:       http::OverflowArena&,
     body:        const u8[:],
     is_head:     bool,
-) -> bool {
+) -> i64 {
     guard ep_slot >= 0 && ep_slot < w.h3_listeners.len && w.h3_listeners[ep_slot].in_use else {
-        return false;
+        return -1;
     }
     guard conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].in_use else {
-        return false;
+        return -1;
     }
     let conn .= w.h3_conns[conn_slot];
-    guard conn.h3_opened else { return false; }
+    guard conn.h3_opened else { return -1; }
 
     guard append_h2_proxy_policy_headers(snap, conn.listener_idx, status_code, hdrs, arena) else {
         return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
@@ -826,10 +889,10 @@ fn send_h3_local_response(
     w.h3_wire_scratch.clear();
     if !sent_all {
         http3::h3_edge_reset_stream(conn.h3_sess, stream_id);
-        return false;
+        return -1;
     }
     w.h3_listeners[ep_slot].needs_step = true;
-    return true;
+    return wn;
 }
 
 fn send_h3_local_status(
@@ -841,7 +904,7 @@ fn send_h3_local_status(
     status_code: i32,
     body:        const u8[:],
     is_head:     bool,
-) -> bool {
+) -> i64 {
     var hdrs = http::HeaderMap { .. };
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
@@ -849,7 +912,7 @@ fn send_h3_local_status(
         if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
             http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
         }
-        return false;
+        return -1;
     }
     return send_h3_local_response(
         w, snap, ep_slot, conn_slot, stream_id, status_code, hdrs, arena, body, is_head,
@@ -864,7 +927,7 @@ fn send_h3_local_decision(
     stream_id: u64,
     dec:       const CoreDecision&,
     is_head:   bool,
-) -> bool {
+) -> i64 {
     var hdrs = http::HeaderMap { .. };
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
@@ -875,12 +938,46 @@ fn send_h3_local_decision(
             if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
                 http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
             }
-            return false;
+            return -1;
         }
     }
     return send_h3_local_response(
         w, snap, ep_slot, conn_slot, stream_id, dec.status_code,
         hdrs, arena, dec.response_body[..], is_head,
+    );
+}
+
+fn finalize_h3_upstream_failure_response(
+    w:           WorkerRuntime&,
+    snap:        const state::RuntimeSnapshot&,
+    dec:         CoreDecision&,
+    stream:      H3StreamSlot&,
+    status_code: i32,
+    phrase:      const u8[:],
+    now_ns:      u64,
+) {
+    let ep_slot = stream.ep_slot;
+    let c_idx = stream.h3_conn_slot;
+    let sid = stream.stream_id;
+    let resp_sent = stream.resp_head_sent;
+    let is_head = stream.req_method[..] == "HEAD";
+    var sent_n: i64 = 0;
+    let has_conn = c_idx >= 0 && c_idx < w.h3_conns.len &&
+        w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened;
+    if has_conn && !resp_sent {
+        if dec.response_headers.entries.len > 0 { dec.response_headers.clear(); }
+        sent_n = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
+        if sent_n >= 0 && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
+            w.h3_listeners[ep_slot].needs_step = true;
+        }
+    } else if has_conn {
+        http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, sid);
+    }
+    let log_sc = if resp_sent { stream.last_resp_status } else { status_code };
+    let extra_b: u64 = if !resp_sent && sent_n > 0 { sent_n as u64 } else { 0 };
+    emit_h3_stream_access_log(
+        w, snap, stream, log_sc, extra_b,
+        resolve_upstream_fail_err_code(resp_sent, status_code), now_ns,
     );
 }
 
@@ -895,18 +992,13 @@ fn fail_h3_stream_upstream(
     now_ns:      u64,
 ) {
     let stream .= w.h3_streams[stream_idx];
-    let ep_slot = stream.ep_slot;
-    let c_idx = stream.h3_conn_slot;
-    let sid = stream.stream_id;
     let p_idx = stream.pool_idx;
     let t_idx = stream.target_idx;
     let orphaned = stream.indices_orphaned;
     let rstart = stream.req_start_ns;
     let was_counted = stream.counted_target_active;
-    let resp_sent = stream.resp_head_sent;
-    let is_head = stream.req_method[..] == "HEAD";
 
-    close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
+    close_h3_stream_upstream(w, snap, stream, UpstreamEndMode.AbortFailure, now_ns);
     if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
        t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
         if was_counted {
@@ -915,19 +1007,8 @@ fn fail_h3_stream_upstream(
         let live_after = worker_live_target_conns(w, p_idx, t_idx);
         emit_slot_telemetry(w, p_idx, t_idx, rstart, status_code, outcome, live_after, now_ns);
     }
-    guard c_idx >= 0 && c_idx < w.h3_conns.len &&
-        w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened else {
-        return;
-    }
-    if !resp_sent {
-        if dec.response_headers.entries.len > 0 { dec.response_headers.clear(); }
-        let ok_loc = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
-        if ok_loc && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
-            w.h3_listeners[ep_slot].needs_step = true;
-        }
-        return;
-    }
-    http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, sid);
+    finalize_h3_upstream_failure_response(w, snap, dec, stream, status_code, phrase, now_ns);
+    close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
 }
 
 // ---- Upstream Dial, TLS, Send Head, Retry & Body Relay ------------------
@@ -1729,6 +1810,7 @@ fn finish_h3_stream_relay(
         && proxy::relay_drain_to_upstream(stream.relay).len == 0
         && proxy::relay_drain_to_client(stream.relay).len == 0;
     let end_mode = if can_pool { UpstreamEndMode.ReleaseToPool } else { UpstreamEndMode.CloseSocket };
+    emit_h3_stream_access_log(w, snap, stream, sc, 0, "", now_ns);
     close_h3_stream_slot(w, snap, stream_idx, end_mode, now_ns);
     if req_incomplete && c_idx >= 0 && c_idx < w.h3_conns.len &&
        w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened {
@@ -1790,6 +1872,8 @@ fn abort_h3_stream_post_head(
        w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened {
         http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, s.stream_id);
     }
+    let sc = if s.resp_head_sent { s.last_resp_status } else { 0 };
+    emit_h3_stream_access_log(w, snap, s, sc, 0, "h3_tx_abort", now_ns);
     close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
 }
 
@@ -1936,6 +2020,9 @@ fn init_h3_stream_from_decision(
     stream.req_end_seen = end_stream;
     stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
     let _ = stream.req_method.try_set(req_head.method[..]);
+    set_bounded_log_str(stream.req_path, state::strip_query_for_access_log(req_head.uri[..]));
+    stream.bytes_sent = 0;
+    stream.access_logged = false;
     stream.req_body_mode = req_head.body_mode;
     stream.req_content_length = req_head.content_length;
     stream.pool_idx = dec.pool_idx;
@@ -1973,6 +2060,60 @@ fn init_h3_stream_from_decision(
     return s_idx, true;
 }
 
+fn send_and_log_h3_local_status(
+    w:         WorkerRuntime&,
+    snap:      state::RuntimeSnapshot&,
+    ep_slot:   i32,
+    conn_slot: i32,
+    stream_id: u64,
+    method:    const u8[:],
+    raw_uri:   const u8[:],
+    status:    i32,
+    phrase:    const u8[:],
+    is_head:   bool,
+    route_idx: i32,
+    pool_idx:  i32,
+    err_code:  const u8[:],
+    now_ns:    u64,
+) {
+    let sent_n = send_h3_local_status(
+        w, snap, ep_slot, conn_slot, stream_id, status, phrase, is_head,
+    );
+    let ec = if sent_n >= 0 { err_code } else { "h3_tx_err" };
+    emit_h3_head_access_log(
+        w, snap, conn_slot, method, raw_uri, status, route_idx, pool_idx, sent_n, ec, now_ns,
+    );
+}
+
+fn send_and_log_h3_local_decision(
+    w:         WorkerRuntime&,
+    snap:      const state::RuntimeSnapshot&,
+    ep_slot:   i32,
+    conn_slot: i32,
+    stream_id: u64,
+    dec:       CoreDecision&,
+    req_head:  const ProxyRequestHead&,
+    is_head:   bool,
+    now_ns:    u64,
+) {
+    if dec.status_code == rfc::STATUS_TOO_MANY_REQUESTS && dec.route_idx >= 0 {
+        emit_slot_telemetry(
+            w, dec.pool_idx, -1, now_ns, rfc::STATUS_TOO_MANY_REQUESTS,
+            TelemetryOutcomeFlag.RateLimited, 0, now_ns,
+        );
+    }
+    let sent_n = send_h3_local_decision(w, snap, ep_slot, conn_slot, stream_id, dec, is_head);
+    let ec = if sent_n >= 0 {
+        resolve_local_err_code(dec.action, dec.status_code)
+    } else {
+        "h3_tx_err"
+    };
+    emit_h3_head_access_log(
+        w, snap, conn_slot, req_head.method[..], req_head.uri[..],
+        dec.status_code, dec.route_idx, dec.pool_idx, sent_n, ec, now_ns,
+    );
+}
+
 fn handle_h3_req_head_event(
     w:         WorkerRuntime&,
     snap:      state::RuntimeSnapshot&,
@@ -1988,16 +2129,18 @@ fn handle_h3_req_head_event(
         if next_gid > conn.next_goaway_id { conn.next_goaway_id = next_gid; }
     }
     if conn.draining || conn.goaway_sent || snap.is_draining {
-        let _ = send_h3_local_status(
-            w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", false,
+        let ec: const u8[:] = if snap.is_draining { "draining" } else { "goaway" };
+        send_and_log_h3_local_status(
+            w, snap, ep_slot, conn_slot, ev.stream_id, "", "",
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", false, -1, -1, ec, now_ns,
         );
         return true;
     }
     guard conn.listener_idx >= 0 && conn.listener_idx < snap.listeners.len else {
-        let _ = send_h3_local_status(
-            w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", false,
+        send_and_log_h3_local_status(
+            w, snap, ep_slot, conn_slot, ev.stream_id, "", "",
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", false, -1, -1,
+            "listener_removed", now_ns,
         );
         return true;
     }
@@ -2011,9 +2154,9 @@ fn handle_h3_req_head_event(
     guard extract_h2_request_meta(
         ev.headers, conn.peer_ip[..], ev.end_stream, req_head, req_arena,
     ) else {
-        let _ = send_h3_local_status(
-            w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_BAD_REQUEST,
-            "Bad Request", false,
+        send_and_log_h3_local_status(
+            w, snap, ep_slot, conn_slot, ev.stream_id, "", "",
+            rfc::STATUS_BAD_REQUEST, "Bad Request", false, -1, -1, "bad_request", now_ns,
         );
         return true;
     }
@@ -2024,25 +2167,22 @@ fn handle_h3_req_head_event(
         snap, w.limiters, lcfg, req_head, req_arena, now_ns, dec,
     );
     if dec.action != CoreAction.ForwardUpstream {
-        if dec.status_code == rfc::STATUS_TOO_MANY_REQUESTS && dec.route_idx >= 0 {
-            emit_slot_telemetry(
-                w, dec.pool_idx, -1, now_ns, rfc::STATUS_TOO_MANY_REQUESTS,
-                TelemetryOutcomeFlag.RateLimited, 0, now_ns,
-            );
-        }
-        let _ = send_h3_local_decision(
-            w, snap, ep_slot, conn_slot, ev.stream_id, dec, is_head,
+        send_and_log_h3_local_decision(
+            w, snap, ep_slot, conn_slot, ev.stream_id, dec, req_head, is_head, now_ns,
         );
         return true;
     }
 
+    let dec_r = dec.route_idx;
+    let dec_p = dec.pool_idx;
     let _, ok_s = init_h3_stream_from_decision(
         w, snap, dec, ep_slot, conn_slot, ev.stream_id, req_head, ev.end_stream, now_ns,
     );
     if !ok_s {
-        let _ = send_h3_local_status(
-            w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", is_head,
+        send_and_log_h3_local_status(
+            w, snap, ep_slot, conn_slot, ev.stream_id, req_head.method[..], req_head.uri[..],
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", is_head, dec_r, dec_p,
+            "stream_limit", now_ns,
         );
     }
     return true;
@@ -2059,9 +2199,16 @@ fn reject_h3_req_stream(
     phrase:    const u8[:],
     now_ns:    u64,
 ) {
-    if !w.h3_streams[s_idx].resp_head_sent {
-        let _ = send_h3_local_status(w, snap, ep_slot, conn_slot, stream_id, status, phrase, false);
+    let s .= w.h3_streams[s_idx];
+    let resp_sent = s.resp_head_sent;
+    var sent_n: i64 = 0;
+    if !resp_sent {
+        sent_n = send_h3_local_status(w, snap, ep_slot, conn_slot, stream_id, status, phrase, false);
     }
+    let log_sc = if resp_sent { s.last_resp_status } else { status };
+    let extra_b: u64         = if !resp_sent && sent_n > 0 { sent_n as u64 } else { 0 };
+    let ec:      const u8[:] = if status == 413 { "body_too_large" } else { "bad_request" };
+    emit_h3_stream_access_log(w, snap, s, log_sc, extra_b, ec, now_ns);
     http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
     close_h3_stream_slot(w, snap, s_idx, UpstreamEndMode.AbortFailure, now_ns);
 }

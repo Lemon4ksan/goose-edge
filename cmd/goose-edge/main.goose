@@ -24,11 +24,17 @@ const DEFAULT_ACME_TIMEOUT_MS:  u32 = 10000;
 const FD_PACK_MASK:             u64 = 0x0000FFFFFFFFFFFF;
 const DRAIN_SEQ_TAG_BIT:        u64 = 0x1000000000000000;
 const SNAPSHOT_SEND_RETRIES:    i32 = 200;
+const ACCESS_LOG_POLL_BATCH:    i64 = 64;
 
 struct CliArgs {
     show_help:    bool      = false,
     check_config: bool      = false,
     config_path:  u8[..256] = [],
+}
+
+struct CoordinatorLogSink {
+    err_reported: bool    = false,
+    buf:          u8[>..] = [],
 }
 
 struct AcceptorArgs {
@@ -616,6 +622,18 @@ fn flush_worker_telemetry(
     telem_buf.clear();
 }
 
+fn flush_worker_access_logs(
+    w:       dataplane::WorkerRuntime&,
+    log_buf: state::AccessLogEntry[>..]&,
+) {
+    let n = dataplane::worker_drain_access_logs(w, log_buf);
+    guard n > 0 else { return; }
+    for &entry in log_buf {
+        let _ = qput(entry);
+    }
+    log_buf.clear();
+}
+
 fn drain_unused_h3_udp_fds(args: WorkerArgs&) {
     for li in (config::MAX_LISTENERS as i64) {
         if args.h3_udp_fds[li] > 0 {
@@ -650,6 +668,7 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
     var rx_tag:    u32                        = 0;
     var rx_wire:   u8[>..]                    = [];
     var telem_buf: state::TelemetryBatch[>..] = [];
+    var log_buf:   state::AccessLogEntry[>..] = [];
     var stop_val:  u64                        = 0;
     defer core::secure_zeroize_slice(rx_wire[..]);
 
@@ -659,7 +678,10 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
         let step_ns = core::as_nanos(core::monotonic_now());
         let _ = dataplane::worker_step_once(w, snap, dec, WORKER_POLL_TIMEOUT_MS, step_ns);
         flush_worker_telemetry(w, telem_buf);
+        flush_worker_access_logs(w, log_buf);
     }
+    flush_worker_telemetry(w, telem_buf);
+    flush_worker_access_logs(w, log_buf);
 }
 
 // ---- Coordinator Broadcast, Drain Barrier & Queue Processing ---------------
@@ -748,6 +770,50 @@ fn drain_coordinator_telemetry(st: state::CoordinatorState&, now_sec: i64) -> bo
         }
     }
     return version_bumped;
+}
+
+fn emit_coordinator_log_buffer(
+    log_path: const u8[:],
+    sink:     CoordinatorLogSink&,
+) {
+    guard sink.buf.len > 0 else { return; }
+    if log_path.len > 0 {
+        if append_file(log_path, sink.buf[..]) {
+            sink.err_reported = false;
+        } else if !sink.err_reported {
+            sink.err_reported = true;
+            write_stderr("error: failed to append access log\n");
+        }
+    } else {
+        write_stdout(sink.buf[..]);
+    }
+    sink.buf.clear();
+}
+
+fn drain_coordinator_access_logs(
+    st:   const state::CoordinatorState&,
+    sink: CoordinatorLogSink&,
+) -> bool {
+    sink.buf.clear();
+    var count: i64 = 0;
+    for _ in ACCESS_LOG_POLL_BATCH {
+        let entry, ok = qpoll<state::AccessLogEntry>();
+        if !ok { break; }
+        state::format_access_log_json_line(entry, sink.buf);
+        count += 1;
+    }
+    guard count > 0 else { return false; }
+    emit_coordinator_log_buffer(st.runtime.log_path[..], sink);
+    return true;
+}
+
+fn drain_all_coordinator_access_logs(
+    st:   const state::CoordinatorState&,
+    sink: CoordinatorLogSink&,
+) {
+    for _ in 1024 {
+        if !drain_coordinator_access_logs(st, sink) { break; }
+    }
 }
 
 fn query_workers_live_conns(
@@ -1080,14 +1146,14 @@ fn stop_and_close_acceptors(gw: GatewayHandles&) {
 fn signal_workers_and_services_stop(gw: GatewayHandles&) {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
-        if gw.worker_stop_rings[wi].is_open {
+        if gw.worker_spawned[wi] && gw.worker_stop_rings[wi].is_open {
             let _ = core::spsc_push(gw.worker_stop_rings[wi], 1);
         }
     }
-    if gw.ctrl_exit_ring.is_open {
+    if gw.ctrl_spawned && gw.ctrl_exit_ring.is_open {
         let _ = core::spsc_push(gw.ctrl_exit_ring, 1);
     }
-    if gw.acme_stop_ring.is_open {
+    if gw.acme_spawned && gw.acme_stop_ring.is_open {
         let _ = core::spsc_push(gw.acme_stop_ring, 1);
     }
 }
@@ -1119,6 +1185,10 @@ fn drain_leftover_telemetry_and_acks() {
     for _ in 4096 {
         let _, ok_t = qpoll<state::TelemetryBatch>();
         if !ok_t { break; }
+    }
+    for _ in 4096 {
+        let _, ok_a = qpoll<state::AccessLogEntry>();
+        if !ok_a { break; }
     }
     for _ in 1024 {
         let _, ok_d = qpoll<state::DrainCheckAck>();
@@ -1356,12 +1426,16 @@ fn step_gateway_coordinator_tick(
     gw:              const GatewayHandles&,
     drain_seq:       u64&,
     need_snap_retry: bool&,
+    log_sink:        CoordinatorLogSink&,
 ) -> bool {
     let now_sec = core::now().unix();
     let now_ms = core::as_nanos(core::monotonic_now()) / 1000000;
     var did_work = false;
     var need_snap = drain_coordinator_telemetry(st, now_sec);
 
+    if drain_coordinator_access_logs(st, log_sink) {
+        did_work = true;
+    }
     if process_coordinator_acme_events(st, snap, gw, need_snap_retry) {
         did_work = true;
     }
@@ -1392,6 +1466,7 @@ fn graceful_drain_gateway(
     gw:              GatewayHandles&,
     drain_seq:       u64&,
     need_snap_retry: bool&,
+    log_sink:        CoordinatorLogSink&,
 ) {
     stop_and_close_acceptors(gw);
     st.is_draining = true;
@@ -1408,6 +1483,7 @@ fn graceful_drain_gateway(
     while dl.remaining().nanos > 0 {
         let now_sec = core::now().unix();
         let _ = drain_coordinator_telemetry(st, now_sec);
+        let _ = drain_coordinator_access_logs(st, log_sink);
         let _ = process_coordinator_control_cmds(
             st, snap, gw, drain_seq, need_snap_retry, now_sec,
         );
@@ -1418,6 +1494,9 @@ fn graceful_drain_gateway(
         if ok_q && inflight == 0 && !need_snap_retry { break; }
         sleep_ms(10);
     }
+    stop_and_join_workers_and_services(gw);
+    let _ = drain_coordinator_telemetry(st, core::now().unix());
+    drain_all_coordinator_access_logs(st, log_sink);
     shutdown_gateway_immediate(st, snap, gw);
 }
 
@@ -1436,6 +1515,8 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     var gw = GatewayHandles { .. };
     var drain_seq:       u64  = 0;
     var need_snap_retry: bool = false;
+    var log_sink = CoordinatorLogSink { .. };
+    defer log_sink.buf.clear();
 
     if !boot_gateway(cfg, config_path, st, snap, gw) {
         shutdown_gateway_immediate(st, snap, gw);
@@ -1447,12 +1528,14 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     }
 
     while !net::shutdown_requested() {
-        let active = step_gateway_coordinator_tick(st, snap, gw, drain_seq, need_snap_retry);
+        let active = step_gateway_coordinator_tick(
+            st, snap, gw, drain_seq, need_snap_retry, log_sink,
+        );
         if !active && !net::shutdown_requested() {
             sleep_ms(COORD_IDLE_SLEEP_MS);
         }
     }
-    graceful_drain_gateway(st, snap, gw, drain_seq, need_snap_retry);
+    graceful_drain_gateway(st, snap, gw, drain_seq, need_snap_retry, log_sink);
     return true;
 }
 

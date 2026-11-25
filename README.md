@@ -69,9 +69,28 @@ Configuration is a JSON document containing six top-level sections:
 - `acme`: Optional ACME client settings (`enabled`, `directory_url`,
   `contact_email`, `storage_dir`, `domains`, `renew_before_days`, `accept_tos`).
 - `runtime`: Worker and proxy limits (`workers`, `max_conns_per_worker`,
-  `drain_timeout_sec`, `max_header_bytes`, `trust_xff`, `via_pseudonym`).
+  `drain_timeout_sec`, `max_header_bytes`, `trust_xff`, `via_pseudonym`,
+  `log_level`, `log_path`).
 
 See [config.example.json](config.example.json) for a full reference file.
+
+### Access logging
+
+Workers record completed and error requests for HTTP/1.1 (`h1`), HTTP/2 (`h2`),
+and HTTP/3 (`h3`). Each worker uses a bounded queue with capacity `1024`. Full
+queues drop new log entries so logging never blocks traffic. The coordinator
+polls queues in batches and writes NDJSON lines.
+
+- Fields: `ts` (Unix seconds), `worker`, `listener`, `proto` (`h1`, `h2`, `h3`),
+  `client_ip`, `method`, `path`, `status`, `latency_us`, `bytes`, `route`,
+  `pool`, `target`, and `err`.
+- Query stripping: `path` ends before the first `?` or `#` and truncates at 256
+  bytes to prevent token leaks.
+- Filtering (`runtime.log_level`): `debug` and `info` log all requests. `warn`
+  logs `status >= 400` or errors. `error` logs `status >= 500` or errors.
+- Destination (`runtime.log_path`): Non-empty paths append NDJSON batches to
+  that file. Empty paths write NDJSON batches to `stdout`. File append errors
+  log once to `stderr` and traffic continues.
 
 ## Control API
 
@@ -91,8 +110,8 @@ matching `control.bearer_token`. The `/healthz` endpoint requires no token.
   Changes to boot-pinned listener sockets (`listeners` count, `bind_host`,
   `bind_port`, `protocol`) return `409 Conflict`. Changes to `control`
   (`bind_host`, `bind_port`, `bearer_token`, `tls`) or `acme` (`enabled`,
-  `domains`, `directory_url`, `storage_dir`) also return `409 Conflict`.
-  Invalid configs return `400 Bad Request` and keep active traffic unaffected.
+  `domains`, `directory_url`, `storage_dir`) also return `409 Conflict`. Invalid
+  configs return `400 Bad Request` and keep active traffic unaffected.
 - `POST /_lb/pools/<pool>/targets`: Registers a target JSON object (`id`,
   `host`, `port`, `weight`).
 - `POST /_lb/pools/<pool>/targets/<id>/drain`: Marks a target for drain so new

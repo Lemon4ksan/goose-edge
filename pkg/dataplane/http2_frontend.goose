@@ -440,6 +440,7 @@ fn reset_h2_stream_slot(w: WorkerRuntime&, stream: H2StreamSlot&) {
     stream.req_end_seen = false;
     stream.req_end_flushed = false;
     stream.req_method.clear();
+    stream.req_path.clear();
     stream.relay = proxy::StreamRelayState { .. };
     stream.resp_is_chunked = false;
     stream.resp_chunk_fsm = http_internal::new_chunk_fsm_decoder();
@@ -472,6 +473,8 @@ fn reset_h2_stream_slot(w: WorkerRuntime&, stream: H2StreamSlot&) {
     stream.req_start_ns = 0;
     stream.deadline_ns = 0;
     stream.last_resp_status = 0;
+    stream.bytes_sent = 0;
+    stream.access_logged = false;
 }
 
 fn find_h2_stream_slot(w: const WorkerRuntime&, conn_idx: i32, stream_id: u32) -> i32 {
@@ -606,6 +609,68 @@ fn close_h2_stream_upstream(
     stream.upstream_tls_more_in = false;
 }
 
+fn resolve_upstream_fail_err_code(was_sent: bool, status_code: i32) -> const u8[:] {
+    if was_sent {
+        return "upstream_abort";
+    }
+    return match status_code {
+        400 => "bad_request",
+        413 => "body_too_large",
+        500 => "internal_err",
+        504 => "upstream_timeout",
+        _ => "upstream_err",
+    };
+}
+
+fn emit_h2_stream_access_log(
+    w:           WorkerRuntime&,
+    snap:        const state::RuntimeSnapshot&,
+    stream:      H2StreamSlot&,
+    status_code: i32,
+    extra_bytes: u64,
+    err_code:    const u8[:],
+    now_ns:      u64,
+) {
+    guard !stream.access_logged else { return; }
+    stream.access_logged = true;
+    let has_conn = stream.conn_idx >= 0 &&
+        stream.conn_idx < w.conns.len &&
+        w.conns[stream.conn_idx].in_use;
+    let c_ip:    const u8[:] = if has_conn { w.conns[stream.conn_idx].client_ip[..] } else { "" };
+    let c_lname: const u8[:] = if has_conn { w.conns[stream.conn_idx].listener_name[..] } else { "" };
+    let l_name = resolve_listener_name(snap, stream.listener_idx, c_lname);
+    let total_bytes = core::add_sat_u64(stream.bytes_sent, extra_bytes);
+    emit_access_log(
+        w, snap, state::AccessLogProto.Http2, l_name, c_ip,
+        stream.req_method[..], stream.req_path[..], status_code,
+        stream.route_name[..], stream.pool_name[..], stream.target_id[..],
+        total_bytes, stream.req_start_ns, now_ns, err_code,
+    );
+}
+
+fn emit_h2_head_access_log(
+    w:           WorkerRuntime&,
+    snap:        const state::RuntimeSnapshot&,
+    slot:        const ConnSlot&,
+    method:      const u8[:],
+    raw_uri:     const u8[:],
+    status_code: i32,
+    route_idx:   i32,
+    pool_idx:    i32,
+    bytes_sent:  u64,
+    err_code:    const u8[:],
+    now_ns:      u64,
+) {
+    let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
+    emit_access_log(
+        w, snap, state::AccessLogProto.Http2, l_name, slot.client_ip[..],
+        method, raw_uri, status_code,
+        resolve_snapshot_route_name(snap, route_idx),
+        resolve_snapshot_pool_name(snap, pool_idx),
+        "", bytes_sent, now_ns, now_ns, err_code,
+    );
+}
+
 fn close_h2_stream_slot(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -616,6 +681,10 @@ fn close_h2_stream_slot(
     guard stream_idx >= 0 && stream_idx < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[stream_idx];
     guard stream.in_use else { return; }
+    if now_ns > 0 && !stream.access_logged && stream.req_start_ns > 0 {
+        let sc = if stream.resp_head_sent { stream.last_resp_status } else { 0 };
+        emit_h2_stream_access_log(w, snap, stream, sc, 0, "stream_reset", now_ns);
+    }
     close_h2_stream_upstream(w, snap, stream, mode, now_ns);
     reset_h2_stream_slot(w, stream);
     w.free_h2_streams.push(stream_idx);
@@ -744,12 +813,20 @@ fn fail_h2_stream_upstream(
     let orphaned = stream.indices_orphaned;
     let rstart = stream.req_start_ns;
     let was_sent = stream.resp_head_sent;
+    let last_sc = stream.last_resp_status;
+    let has_conn = c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use;
 
     close_h2_stream_upstream(w, snap, stream, UpstreamEndMode.AbortFailure, now_ns);
     if !orphaned {
         let live_after = worker_live_target_conns(w, p_idx, t_idx);
         emit_slot_telemetry(w, p_idx, t_idx, rstart, status, outcome, live_after, now_ns);
     }
+    let log_sc = if was_sent { last_sc } else { status };
+    let extra_b: u64 = if !was_sent && has_conn { msg.len as u64 } else { 0 };
+    emit_h2_stream_access_log(
+        w, snap, stream, log_sc, extra_b,
+        resolve_upstream_fail_err_code(was_sent, status), now_ns,
+    );
     reset_h2_stream_slot(w, stream);
     w.free_h2_streams.push(stream_idx);
 
@@ -1630,6 +1707,7 @@ fn send_next_h2_resp_chunk(w: WorkerRuntime&, slot: ConnSlot&, stream: H2StreamS
         slot.h2_sess, stream.stream_id, slice, is_tail,
     );
     if sent > 0 {
+        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
         let _ = proxy::relay_advance_client(stream.relay, sent);
     }
     guard ok else { return -1; }
@@ -1749,6 +1827,7 @@ fn finish_h2_stream_relay(
     } else {
         UpstreamEndMode.CloseSocket
     };
+    emit_h2_stream_access_log(w, snap, stream, sc, 0, "", now_ns);
     close_h2_stream_slot(w, snap, stream_idx, end_mode, now_ns);
     if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
        t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
@@ -1898,6 +1977,9 @@ fn init_h2_stream_from_decision(
     stream.req_end_seen = end_stream;
     stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
     let _ = stream.req_method.try_set(req_head.method[..]);
+    set_bounded_log_str(stream.req_path, state::strip_query_for_access_log(req_head.uri[..]));
+    stream.bytes_sent = 0;
+    stream.access_logged = false;
     stream.req_body_mode = req_head.body_mode;
     stream.req_content_length = req_head.content_length;
     stream.pool_idx = dec.pool_idx;
@@ -1938,6 +2020,62 @@ fn init_h2_stream_from_decision(
     return stream_idx, true;
 }
 
+fn send_and_log_h2_local_status(
+    w:         WorkerRuntime&,
+    snap:      state::RuntimeSnapshot&,
+    dec:       CoreDecision&,
+    conn_idx:  i32,
+    stream_id: u32,
+    method:    const u8[:],
+    raw_uri:   const u8[:],
+    status:    i32,
+    msg:       const u8[:],
+    route_idx: i32,
+    pool_idx:  i32,
+    err_code:  const u8[:],
+    now_ns:    u64,
+) {
+    let ok = send_h2_local_status(w, snap, dec, conn_idx, stream_id, status, msg, now_ns);
+    let b: u64 = if ok { dec.response_body.len as u64 } else { 0 };
+    let ec = if ok { err_code } else { "h2_tx_err" };
+    if conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
+        emit_h2_head_access_log(
+            w, snap, w.conns[conn_idx], method, raw_uri, status,
+            route_idx, pool_idx, b, ec, now_ns,
+        );
+    }
+}
+
+fn send_and_log_h2_local_decision(
+    w:         WorkerRuntime&,
+    snap:      state::RuntimeSnapshot&,
+    dec:       CoreDecision&,
+    conn_idx:  i32,
+    stream_id: u32,
+    req_head:  const ProxyRequestHead&,
+    now_ns:    u64,
+) {
+    if dec.status_code == rfc::STATUS_TOO_MANY_REQUESTS && dec.route_idx >= 0 {
+        emit_slot_telemetry(
+            w, dec.pool_idx, -1, now_ns, rfc::STATUS_TOO_MANY_REQUESTS,
+            TelemetryOutcomeFlag.RateLimited, 0, now_ns,
+        );
+    }
+    let dec_st = dec.status_code;
+    let dec_r = dec.route_idx;
+    let dec_p = dec.pool_idx;
+    let dec_act = dec.action;
+    let dec_blen = dec.response_body.len as u64;
+    let ok = send_h2_local_decision(w, snap, conn_idx, stream_id, dec, now_ns);
+    let ec = if ok { resolve_local_err_code(dec_act, dec_st) } else { "h2_tx_err" };
+    if conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
+        emit_h2_head_access_log(
+            w, snap, w.conns[conn_idx], req_head.method[..], req_head.uri[..],
+            dec_st, dec_r, dec_p, if ok { dec_blen } else { 0 }, ec, now_ns,
+        );
+    }
+}
+
 fn handle_h2_request_head_event(
     w:        WorkerRuntime&,
     snap:     state::RuntimeSnapshot&,
@@ -1948,9 +2086,10 @@ fn handle_h2_request_head_event(
 ) {
     let slot .= w.conns[conn_idx];
     if slot.h2_goaway_sent || snap.is_draining {
-        let _ = send_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", now_ns,
+        let ec: const u8[:] = if snap.is_draining { "draining" } else { "goaway" };
+        send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, "", "",
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1, ec, now_ns,
         );
         return;
     }
@@ -1960,15 +2099,17 @@ fn handle_h2_request_head_event(
     guard extract_h2_request_meta(
         ev.headers, slot.client_ip[..], ev.end_stream, req_head, req_arena,
     ) else {
-        let _ = send_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, rfc::STATUS_BAD_REQUEST, "Bad Request", now_ns,
+        send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, "", "",
+            rfc::STATUS_BAD_REQUEST, "Bad Request", -1, -1, "bad_request", now_ns,
         );
         return;
     }
     guard slot.listener_idx >= 0 && slot.listener_idx < snap.listeners.len else {
-        let _ = send_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", now_ns,
+        send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1,
+            "listener_removed", now_ns,
         );
         return;
     }
@@ -1976,22 +2117,19 @@ fn handle_h2_request_head_event(
         snap, w.limiters, snap.listeners[slot.listener_idx], req_head, req_arena, now_ns, dec,
     );
     if dec.action != CoreAction.ForwardUpstream {
-        if dec.status_code == rfc::STATUS_TOO_MANY_REQUESTS && dec.route_idx >= 0 {
-            emit_slot_telemetry(
-                w, dec.pool_idx, -1, now_ns, rfc::STATUS_TOO_MANY_REQUESTS,
-                TelemetryOutcomeFlag.RateLimited, 0, now_ns,
-            );
-        }
-        let _ = send_h2_local_decision(w, snap, conn_idx, ev.stream_id, dec, now_ns);
+        send_and_log_h2_local_decision(w, snap, dec, conn_idx, ev.stream_id, req_head, now_ns);
         return;
     }
+    let dec_r = dec.route_idx;
+    let dec_p = dec.pool_idx;
     let sidx, ok_s = init_h2_stream_from_decision(
         w, snap, dec, conn_idx, ev.stream_id, req_head, ev.end_stream, now_ns,
     );
     guard ok_s else {
-        let _ = send_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
-            "Service Unavailable", now_ns,
+        send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", dec_r, dec_p,
+            "stream_limit", now_ns,
         );
         return;
     }

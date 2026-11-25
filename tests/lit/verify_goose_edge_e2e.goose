@@ -439,7 +439,8 @@ fn build_initial_e2e_config(
     out.append("\"pool\":\"app\",\"disable_response_buffering\":true}],");
     out.append("\"runtime\":{\"workers\":2,\"max_conns_per_worker\":128,");
     out.append("\"drain_timeout_sec\":5,\"max_header_bytes\":8192,");
-    out.append("\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\"}}");
+    out.append("\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\",");
+    out.append("\"log_path\":\"build/tmp_e2e_access.log\"}}");
 }
 
 fn build_reloaded_e2e_config(
@@ -475,7 +476,8 @@ fn build_reloaded_e2e_config(
     out.append("\"pool\":\"app\",\"disable_response_buffering\":true}],");
     out.append("\"runtime\":{\"workers\":2,\"max_conns_per_worker\":128,");
     out.append("\"drain_timeout_sec\":5,\"max_header_bytes\":8192,");
-    out.append("\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\"}}");
+    out.append("\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\",");
+    out.append("\"log_path\":\"build/tmp_e2e_access.log\"}}");
 }
 
 // ---- Test Helpers & Scenario Verification ----------------------------------
@@ -840,6 +842,67 @@ fn wait_gateway_ready(gw_ready: const core::SpscRing&) -> bool {
     return false;
 }
 
+fn verify_access_log_hook_request(fe_v4_port: u16) {
+    let fd = connect_loopback("127.0.0.1", fe_v4_port, net::IpFamily.Ipv4Only);
+    assert(fd > 0);
+    assert(send_all_blocking(
+        fd,
+        "GET /hook/endpoint?token=secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    var rx: u8[..65536] = [];
+    assert(recv_until_pattern(fd, rx, ":/hook/endpoint?token=secret"));
+    assert(core::contains(rx[..], "HTTP/1.1 200 OK"));
+    net::tcp_close(fd);
+}
+
+fn verify_e2e_access_log_file(path: const u8[:]) {
+    var raw: u8[>..] = [];
+    assert(read_file(path, raw));
+    assert(raw.len > 0);
+    assert(!core::contains(raw[..], "token=secret"));
+
+    var pos:      i64 = 0;
+    var lines_ok: i64 = 0;
+    var seen_hook = false;
+    while pos < raw.len {
+        let rel = raw[pos..].index_of_byte('\n');
+        assert(rel > 0);
+        let line = raw[pos..(pos + rel)];
+        pos = pos + rel + 1;
+
+        var jdoc: json::Node[>..] = [];
+        var jdec: u8[>..]         = [];
+        let root, err = json::parse(line, jdoc, jdec);
+        assert(err.len == 0);
+
+        let ts, ok_ts = json::as_i64(json::member(root, "ts"));
+        let _, ok_wk = json::as_i64(json::member(root, "worker"));
+        let listener, ok_ls = json::as_string(json::member(root, "listener"));
+        let proto, ok_pr = json::as_string(json::member(root, "proto"));
+        let cip, ok_ip = json::as_string(json::member(root, "client_ip"));
+        let method, ok_mt = json::as_string(json::member(root, "method"));
+        let req_path, ok_pa = json::as_string(json::member(root, "path"));
+        let status, ok_st = json::as_i64(json::member(root, "status"));
+        let lat_us, ok_la = json::as_i64(json::member(root, "latency_us"));
+        let nbytes, ok_by = json::as_i64(json::member(root, "bytes"));
+        let route, ok_rt = json::as_string(json::member(root, "route"));
+        let pool, ok_pl = json::as_string(json::member(root, "pool"));
+        let target, ok_tg = json::as_string(json::member(root, "target"));
+        let err_s, ok_er = json::as_string(json::member(root, "err"));
+        assert(ok_ts && ts > 0 && ok_wk && ok_ls && listener.len > 0 && ok_pr && proto == "h1");
+        assert(ok_ip && cip.len > 0 && ok_mt && ok_pa && ok_st && ok_la && lat_us >= 0 && ok_by);
+        assert(ok_rt && ok_pl && ok_tg && ok_er);
+        lines_ok += 1;
+        if req_path == "/hook/endpoint" {
+            assert(method == "GET" && status == 200);
+            assert(route == "app" && pool == "app" && target.len > 0 && nbytes > 0);
+            assert(err_s.len == 0);
+            seen_hook = true;
+        }
+    }
+    assert(lines_ok >= 5 && seen_hook);
+}
+
 fn run_e2e_suite(
     fe_v4_port: u16,
     has_v6:     bool,
@@ -865,12 +928,14 @@ fn run_e2e_suite(
     var key_n1: u8[..32] = [];
     var key_n2: u8[..32] = [];
     verify_round_robin_and_consistent_hash(fe_v4_port, key_n1, key_n2);
+    verify_access_log_hook_request(fe_v4_port);
     verify_ipv6_xff(has_v6, fe_v6_port);
     verify_sse_drain_and_delete(fe_v4_port, ctrl_port, key_n1[..], key_n2[..], sse_rel);
     verify_add_target_status_and_metrics(fe_v4_port, ctrl_port, n3_port);
     verify_reload_and_graceful_drain(
         fe_v4_port, has_v6, fe_v6_port, ctrl_port, n2_port, n3_port, hold_rel, gw_tid,
     );
+    verify_e2e_access_log_file("build/tmp_e2e_access.log");
 }
 
 fn main() {
@@ -895,6 +960,9 @@ fn main() {
     assert(ok_fe4 && ok_ctrl);
 
     let _ = make_dir("build");
+    let log_path = "build/tmp_e2e_access.log";
+    let _ = delete_file(log_path);
+    defer { let _ = delete_file(log_path); };
     let cfg_path = "build/tmp_goose_edge_e2e.json";
     var cfg_json: u8[>..] = [];
     build_initial_e2e_config(fe_v4_port, has_v6, fe_v6_port, ctrl_port, n1_port, n2_port, cfg_json);

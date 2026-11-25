@@ -24,6 +24,7 @@ const HTTP_TAG_SSE_OPEN:   u32         = 1;
 const HTTP_TAG_SSE_FREE:   u32         = 2;
 const HTTP_TAG_LIVE_QUERY: u32         = 3;
 const HTTP_TAG_LIVE_FINAL: u32         = 4;
+const HTTP_TAG_ALOG_CHK:   u32         = 5;
 const HTTP_TAG_STOP:       u32         = 99;
 const WAIT_TIMEOUT_NS:     u64         = 10000000000;
 
@@ -573,6 +574,41 @@ struct WorkerRunnerArgs {
     live_tx:   core::SpscRing = core::SpscRing {},
 }
 
+fn drain_h2_worker_access_logs(
+    w:     dataplane::WorkerRuntime&,
+    batch: state::AccessLogEntry[>..]&,
+    all:   state::AccessLogEntry[>..]&,
+) {
+    guard dataplane::worker_drain_access_logs(w, batch) > 0 else { return; }
+    for &entry in batch {
+        all.push(entry);
+    }
+    batch.clear();
+}
+
+fn check_h2_worker_access_logs(all: const state::AccessLogEntry[:]) -> i64 {
+    var seen_200 = false;
+    var seen_hook = false;
+    var seen_404 = false;
+    var seen_502 = false;
+    var seen_503 = false;
+    for &e in all {
+        if e.proto != state::AccessLogProto.Http2 { continue; }
+        if e.status_code == 200 && e.path[..] == "/get-a" && e.route[..] == "root" &&
+           e.pool[..] == "up" && e.target[..] == "t0" && e.bytes_sent > 0 {
+            seen_200 = true;
+        }
+        if e.status_code == 404 && e.path[..] == "/hook/endpoint" && e.route[..] == "root" &&
+           e.pool[..] == "up" && e.target[..] == "t0" && e.bytes_sent > 0 {
+            seen_hook = true;
+        }
+        if e.status_code == 404 && e.err_code[..] == "no_route" { seen_404 = true; }
+        if e.status_code == 502 { seen_502 = true; }
+        if e.status_code == 503 { seen_503 = true; }
+    }
+    return if seen_200 && seen_hook && seen_404 && seen_502 && seen_503 { 1 } else { 0 };
+}
+
 thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
     var w = dataplane::WorkerRuntime { .. };
     assert(dataplane::worker_init(w, 0));
@@ -592,7 +628,9 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
     assert(state::decode_runtime_snapshot(wire[..], snap));
     dataplane::worker_reconcile_snapshot(w, snap);
 
-    var dec_buf: u8[>..] = [];
+    var dec_buf:    u8[>..]                    = [];
+    var alog_batch: state::AccessLogEntry[>..] = [];
+    var alogs:      state::AccessLogEntry[>..] = [];
     while true {
         if state::spsc_try_recv_framed_msg(args.stop_rx, tag, dec_buf) {
             if tag == HTTP_TAG_STOP { break; }
@@ -601,6 +639,13 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
                 let live_cnt = dataplane::worker_live_target_conns(w, 0, 0) as i64;
                 live_cnt.format_i64_dec(qmsg);
                 let _ = state::spsc_send_framed_msg(args.live_tx, HTTP_TAG_LIVE_QUERY, qmsg[..]);
+            }
+            if tag == HTTP_TAG_ALOG_CHK {
+                drain_h2_worker_access_logs(w, alog_batch, alogs);
+                var amsg: u8[..32] = [];
+                let ok_a = check_h2_worker_access_logs(alogs[..]);
+                ok_a.format_i64_dec(amsg);
+                let _ = state::spsc_send_framed_msg(args.live_tx, HTTP_TAG_ALOG_CHK, amsg[..]);
             }
         }
         if state::spsc_try_recv_framed_msg(args.snap_rx, tag, wire) && tag == state::SPSC_MSG_SNAPSHOT {
@@ -617,6 +662,7 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
             if !ok_acc { net::tcp_close(cfd); }
         }
         let _ = dataplane::worker_step_once(w, snap, dec, 2, core::as_nanos(core::monotonic_now()));
+        drain_h2_worker_access_logs(w, alog_batch, alogs);
     }
 
     var live_msg: u8[..32] = [];
@@ -1896,6 +1942,10 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
         snap_ring, snap_ver, w_stop_ring, live_ring, sse_free_ring, cli, expected_altsvc[..],
     );
     run_h2_removed_listener_503_check(base_opts, cert_pem[..], key_pem[..], snap_ring, snap_ver, cli);
+    h2_send_request_headers(cli, 37, "GET", "/hook/endpoint?token=secret", "", "", "", true);
+    pump_h2_until_stream_end(cli, 37);
+    let s37 .= cli.streams[find_or_add_h2_stream(cli, 37)];
+    assert(s37.status == rfc::STATUS_NOT_FOUND && s37.got_end);
     tls::tls_endpoint_close(cli.ep);
     net::tcp_close(cli.fd);
 
@@ -1906,6 +1956,20 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
     );
 
     core::sleep(core::millis(20));
+    assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_ALOG_CHK, "alog"));
+    var got_alog_ok = false;
+    var atag: u32     = 0;
+    var amsg: u8[>..] = [];
+    for _ in 200 {
+        if state::spsc_try_recv_framed_msg(live_ring, atag, amsg) && atag == HTTP_TAG_ALOG_CHK {
+            assert(amsg[..] == "1");
+            got_alog_ok = true;
+            break;
+        }
+        core::sleep(core::millis(2));
+    }
+    assert(got_alog_ok);
+
     assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_STOP, "stop"));
     assert(state::spsc_send_framed_msg(up_stop_ring, HTTP_TAG_STOP, "stop"));
     assert(state::spsc_send_framed_msg(tls_stop_ring, HTTP_TAG_STOP, "stop"));

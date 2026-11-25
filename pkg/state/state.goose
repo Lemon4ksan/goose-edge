@@ -10,3 +10,4 @@ import config from "../config";
 import .snapshot;
 import .metrics;
 import .coordinator;
+import .access_log;

@@ -493,6 +493,8 @@ fn dispatch_matched_route(
         return true;
     }
     if rt.max_body_bytes > 0 && head.content_length > rt.max_body_bytes {
+        out_dec.route_idx = route_idx;
+        out_dec.pool_idx = pool_idx;
         emit_error_decision(
             out_dec, rfc::STATUS_CONTENT_TOO_LARGE, "request entity too large", false, via_name, 0,
             altsvc_val,
@@ -510,6 +512,8 @@ fn dispatch_matched_route(
         snap, pool_idx, rt, rewritten_uri, head, req_arena, eff_scheme, via_name, eff_now, out_dec,
     );
     guard target_idx >= 0 else {
+        out_dec.route_idx = route_idx;
+        out_dec.pool_idx = pool_idx;
         let msg: const u8[:] = if err_st == rfc::STATUS_SERVICE_UNAVAILABLE {
             "no healthy upstream targets"
         } else {
