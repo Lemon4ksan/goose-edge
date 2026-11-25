@@ -29,15 +29,29 @@ fn build_https_redirect_location(norm_host: const u8[:], uri: const u8[:], out_l
     return true;
 }
 
+const H3_ALTSVC_MAX_AGE_SEC: u32 = 86400;
+
+fn format_listener_altsvc_value(listener_cfg: const config::ListenerConfig&, out: u8[..64]&) {
+    out.clear();
+    guard listener_cfg.protocol == config::ListenerProtocol.Https && listener_cfg.enable_h3 else {
+        return;
+    }
+    http::format_altsvc_header(out, "h3", listener_cfg.bind_port, H3_ALTSVC_MAX_AGE_SEC, false);
+}
+
 fn finalize_local_response(
     res:        http::Response&,
     action:     CoreAction,
     keep_alive: bool,
     via_name:   const u8[:],
     out_dec:    CoreDecision&,
+    altsvc_val: const u8[:] = "",
 ) {
     out_dec.action = action;
     out_dec.status_code = res.status_code;
+    if altsvc_val.len > 0 && !http::has_header(res.headers, "alt-svc") {
+        http::set_header(res.headers, "Alt-Svc", altsvc_val);
+    }
     // Preserve protocol-neutral headers for H2/H3 frontends before adding H1 Connection: close.
     out_dec.response_headers = res.headers;
     out_dec.response_body.clear();
@@ -58,6 +72,7 @@ fn emit_error_decision(
     keep_alive:      bool,
     via_name:        const u8[:],
     retry_after_sec: u64,
+    altsvc_val:      const u8[:] = "",
 ) {
     var res = http::Response { status_code: status_code, .. };
     http::set_header(res.headers, "Content-Type", "text/plain");
@@ -70,7 +85,7 @@ fn emit_error_decision(
     if message.len > 0 {
         res.body.append(message);
     }
-    finalize_local_response(res, CoreAction.RespondError, keep_alive, via_name, out_dec);
+    finalize_local_response(res, CoreAction.RespondError, keep_alive, via_name, out_dec, altsvc_val);
 }
 
 fn emit_acme_decision(
@@ -78,6 +93,7 @@ fn emit_acme_decision(
     key_auth:   const u8[:],
     keep_alive: bool,
     via_name:   const u8[:],
+    altsvc_val: const u8[:] = "",
 ) {
     var res = http::Response { status_code: rfc::STATUS_OK, .. };
     http::set_header(res.headers, "Content-Type", "text/plain");
@@ -85,7 +101,7 @@ fn emit_acme_decision(
     if key_auth.len > 0 {
         res.body.append(key_auth);
     }
-    finalize_local_response(res, CoreAction.ServeAcme, keep_alive, via_name, out_dec);
+    finalize_local_response(res, CoreAction.ServeAcme, keep_alive, via_name, out_dec, altsvc_val);
 }
 
 fn emit_redirect_decision(
@@ -93,11 +109,12 @@ fn emit_redirect_decision(
     location:   const u8[:],
     keep_alive: bool,
     via_name:   const u8[:],
+    altsvc_val: const u8[:] = "",
 ) {
     var res = http::Response { status_code: rfc::STATUS_PERMANENT_REDIRECT, .. };
     http::set_header(res.headers, "Location", location);
     http::set_header(res.headers, "Cache-Control", "no-store");
-    finalize_local_response(res, CoreAction.RedirectHttps, keep_alive, via_name, out_dec);
+    finalize_local_response(res, CoreAction.RedirectHttps, keep_alive, via_name, out_dec, altsvc_val);
 }
 
 fn resolve_snapshot_pool_idx(snap: const state::RuntimeSnapshot&, route_idx: i32, pool_name: const u8[:]) -> i32 {
@@ -249,12 +266,66 @@ fn build_forwarded_input_headers(
     return http::append_header_spill(fwd_headers, fwd_arena, "Transfer-Encoding", "chunked");
 }
 
+fn clone_spill_header_map(
+    src_hdrs:  const http::HeaderMap&,
+    src_arena: const http::OverflowArena&,
+    dst_hdrs:  http::HeaderMap&,
+    dst_arena: http::OverflowArena&,
+) -> bool {
+    let total = http::header_count_spill(src_hdrs, src_arena);
+    for idx in total {
+        let ent, ok_e = http::header_entry_at_spill(src_hdrs, src_arena, idx);
+        guard ok_e else { return false; }
+        let sn = http::entry_name_spill(src_hdrs, src_arena, ent);
+        let sv = http::entry_value_spill(src_hdrs, src_arena, ent);
+        guard http::append_header_spill(dst_hdrs, dst_arena, sn, sv) else { return false; }
+    }
+    return true;
+}
+
+fn resolve_route_hash_key(
+    pool:      const state::SnapshotPool&,
+    head:      const ProxyRequestHead&,
+    req_arena: const http::OverflowArena&,
+    hash_key:  u8[..256]&,
+) {
+    guard pool.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
+    let _ = router::extract_hash_key(
+        pool.hash_key, head.client_ip[..], head.uri[..], head.headers, hash_key,
+    );
+    let has_spill = req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0;
+    if hash_key.len == 0 && has_spill && pool.hash_key.kind == config::HashKeyKind.Header {
+        let hv = http::get_header_spill(head.headers, req_arena, pool.hash_key.param[..]);
+        let _ = hash_key.try_set(hv);
+    }
+}
+
+fn prepare_forwarded_headers(
+    head:        const ProxyRequestHead&,
+    req_arena:   const http::OverflowArena&,
+    fwd_headers: http::HeaderMap&,
+    fwd_arena:   http::OverflowArena&,
+) -> i32 {
+    if req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0 {
+        guard clone_spill_header_map(head.headers, req_arena, fwd_headers, fwd_arena) else {
+            return rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
+        }
+    } else {
+        fwd_headers = head.headers;
+    }
+    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
+        return rfc::STATUS_BAD_REQUEST;
+    }
+    return 0;
+}
+
 fn prepare_route_upstream(
     snap:          state::RuntimeSnapshot&,
     pool_idx:      i32,
     rt:            const config::RouteConfig&,
     rewritten_uri: const u8[:],
     head:          const ProxyRequestHead&,
+    req_arena:     const http::OverflowArena&,
     eff_scheme:    const u8[:],
     via_name:      const u8[:],
     eff_now:       u64,
@@ -267,17 +338,14 @@ fn prepare_route_upstream(
     }
 
     var hash_key: u8[..256] = [];
-    if pool.cluster.policy == proxy::LbPolicy.ConsistentHash {
-        let _ = router::extract_hash_key(
-            pool.hash_key, head.client_ip[..], head.uri[..], head.headers, hash_key,
-        );
-    }
+    resolve_route_hash_key(pool, head, req_arena, hash_key);
 
-    var fwd_headers = head.headers;
+    var fwd_headers = http::HeaderMap { .. };
     var fwd_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(fwd_arena);
-    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
-        return -1, rfc::STATUS_BAD_REQUEST;
+    let prep_err = prepare_forwarded_headers(head, req_arena, fwd_headers, fwd_arena);
+    guard prep_err == 0 else {
+        return -1, prep_err;
     }
 
     var sel_cluster = pool.cluster;
@@ -340,18 +408,20 @@ fn try_handle_pre_route_policy(
 }
 
 fn check_route_rate_limit_allowed(
-    limiters:  security::EdgeRateLimiter[>..]&,
-    route_idx: i32,
-    rt_cfg:    const config::RateLimitConfig&,
-    head:      const ProxyRequestHead&,
-    eff_now:   u64,
-    via_name:  const u8[:],
-    out_dec:   CoreDecision&,
+    limiters:   security::EdgeRateLimiter[>..]&,
+    route_idx:  i32,
+    rt_cfg:     const config::RateLimitConfig&,
+    head:       const ProxyRequestHead&,
+    eff_now:    u64,
+    via_name:   const u8[:],
+    altsvc_val: const u8[:],
+    out_dec:    CoreDecision&,
 ) -> bool {
     guard rt_cfg.enabled else { return true; }
     guard ensure_route_rate_limiter(limiters, route_idx, rt_cfg) else {
         emit_error_decision(
             out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false, via_name, 0,
+            altsvc_val,
         );
         return false;
     }
@@ -363,6 +433,7 @@ fn check_route_rate_limit_allowed(
     let retry_sec = max(calc_ceil_div_u64(rl_dec.retry_after_ns, NS_PER_SECOND), DEFAULT_RETRY_AFTER_SEC);
     emit_error_decision(
         out_dec, rfc::STATUS_TOO_MANY_REQUESTS, "rate limit exceeded", head.keep_alive, via_name, retry_sec,
+        altsvc_val,
     );
     return false;
 }
@@ -375,18 +446,23 @@ fn dispatch_matched_route(
     pool_idx:      i32,
     rewritten_uri: const u8[:],
     head:          const ProxyRequestHead&,
+    req_arena:     const http::OverflowArena&,
     via_name:      const u8[:],
+    altsvc_val:    const u8[:],
     eff_now:       u64,
     out_dec:       CoreDecision&,
 ) -> bool {
     let rt .= snap.routes[route_idx];
     guard check_route_rate_limit_allowed(
-        limiters, route_idx, rt.rate_limit, head, eff_now, via_name, out_dec,
+        limiters, route_idx, rt.rate_limit, head, eff_now, via_name, altsvc_val, out_dec,
     ) else {
         return true;
     }
     if rt.max_body_bytes > 0 && head.content_length > rt.max_body_bytes {
-        emit_error_decision(out_dec, rfc::STATUS_CONTENT_TOO_LARGE, "request entity too large", false, via_name, 0);
+        emit_error_decision(
+            out_dec, rfc::STATUS_CONTENT_TOO_LARGE, "request entity too large", false, via_name, 0,
+            altsvc_val,
+        );
         return true;
     }
 
@@ -397,7 +473,7 @@ fn dispatch_matched_route(
     };
     let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fallback_scheme };
     let target_idx, err_st = prepare_route_upstream(
-        snap, pool_idx, rt, rewritten_uri, head, eff_scheme, via_name, eff_now, out_dec,
+        snap, pool_idx, rt, rewritten_uri, head, req_arena, eff_scheme, via_name, eff_now, out_dec,
     );
     guard target_idx >= 0 else {
         let msg: const u8[:] = if err_st == rfc::STATUS_SERVICE_UNAVAILABLE {
@@ -405,7 +481,7 @@ fn dispatch_matched_route(
         } else {
             "upstream request preparation failed"
         };
-        emit_error_decision(out_dec, err_st, msg, false, via_name, 0);
+        emit_error_decision(out_dec, err_st, msg, false, via_name, 0, altsvc_val);
         return true;
     }
 
@@ -422,16 +498,17 @@ fn dispatch_matched_route(
 }
 
 // Evaluates policy, routing, rate limits, body limits, and upstream target selection on a
-// protocol-neutral `ProxyRequestHead`, populating `out_dec` with local wire/headers or upstream head.
+// protocol-neutral `ProxyRequestHead` and overflow header arena, populating `out_dec`.
 //
 // Example:
 //   listener_cfg = { protocol: Http, redirect_to_https: true }, head = { method: "GET", uri: "/app", host: "a.test" }
 //   returns: true, out_dec.action = CoreAction.RedirectHttps, out_dec.status_code = 308
-fn evaluate_request_core(
+fn evaluate_request_core_spill(
     snap:         state::RuntimeSnapshot&,
     limiters:     security::EdgeRateLimiter[>..]&,
     listener_cfg: const config::ListenerConfig&,
     head:         const ProxyRequestHead&,
+    req_arena:    const http::OverflowArena&,
     now_ns:       u64,
     out_dec:      CoreDecision&,
 ) -> bool {
@@ -442,12 +519,17 @@ fn evaluate_request_core(
     } else {
         "goose-edge"
     };
+    var altsvc_buf: u8[..64] = [];
+    format_listener_altsvc_value(listener_cfg, altsvc_buf);
+    let altsvc = altsvc_buf[..];
 
     var norm_host: u8[..255] = [];
     guard head.method.len > 0 &&
           is_valid_request_uri(head.uri[..]) &&
           router::normalize_host_header(head.host[..], norm_host) else {
-        emit_error_decision(out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0);
+        emit_error_decision(
+            out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0, altsvc,
+        );
         return true;
     }
     if try_handle_pre_route_policy(snap, listener_cfg, head, norm_host[..], via_name, out_dec) {
@@ -457,7 +539,9 @@ fn evaluate_request_core(
     var r_match = router::RouteMatch { .. };
     guard router::match_route(snap.routes[..], head.host[..], head.uri[..], r_match) &&
           r_match.route_idx >= 0 && r_match.route_idx < snap.routes.len else {
-        emit_error_decision(out_dec, rfc::STATUS_NOT_FOUND, "no matching route", head.keep_alive, via_name, 0);
+        emit_error_decision(
+            out_dec, rfc::STATUS_NOT_FOUND, "no matching route", head.keep_alive, via_name, 0, altsvc,
+        );
         return true;
     }
 
@@ -465,11 +549,26 @@ fn evaluate_request_core(
     guard pool_idx >= 0 && pool_idx < snap.pools.len else {
         emit_error_decision(
             out_dec, rfc::STATUS_SERVICE_UNAVAILABLE, "upstream pool unavailable", false, via_name, 0,
+            altsvc,
         );
         return true;
     }
     return dispatch_matched_route(
-        snap, limiters, listener_cfg, r_match.route_idx, pool_idx, r_match.rewritten_uri[..], head, via_name,
-        eff_now, out_dec,
+        snap, limiters, listener_cfg, r_match.route_idx, pool_idx, r_match.rewritten_uri[..], head,
+        req_arena, via_name, altsvc, eff_now, out_dec,
+    );
+}
+
+fn evaluate_request_core(
+    snap:         state::RuntimeSnapshot&,
+    limiters:     security::EdgeRateLimiter[>..]&,
+    listener_cfg: const config::ListenerConfig&,
+    head:         const ProxyRequestHead&,
+    now_ns:       u64,
+    out_dec:      CoreDecision&,
+) -> bool {
+    var empty_arena = http::OverflowArena { .. };
+    return evaluate_request_core_spill(
+        snap, limiters, listener_cfg, head, empty_arena, now_ns, out_dec,
     );
 }

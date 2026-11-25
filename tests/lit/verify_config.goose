@@ -23,6 +23,7 @@ fn test_valid_configs(cfg: config::EdgeConfig&) {
     assert(cfg.listeners[0].protocol == config::ListenerProtocol.Http);
     assert(cfg.listeners[0].alpn_protocols.len == 1);
     assert(cfg.listeners[0].alpn_protocols[0][..] == "http/1.1");
+    assert(cfg.listeners[0].enable_h2 && cfg.listeners[0].enable_h3);
     assert(cfg.control.bind_host[..] == "127.0.0.1");
     assert(cfg.control.bind_port == 9090);
     assert(cfg.runtime.workers == 4);
@@ -138,9 +139,13 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     assert(!config::parse_config_json("{\"listeners\":[", cfg));
     // Trailing bytes after root object
     assert(!config::parse_config_json("{\"listeners\":[]} trailing", cfg));
-    // Wrong JSON field types (string for bind_port, float for bind_port)
+    // Wrong JSON field types (string for bind_port, float for bind_port, non-bool enable_h2/enable_h3)
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":\"8080\"}]}", cfg));
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80.5}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"enable_h2\":\"yes\"}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"enable_h3\":1}]}", cfg));
+    assert(config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80,\"enable_h2\":false,\"enable_h3\":false}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}", cfg));
+    assert(!cfg.listeners[0].enable_h2 && !cfg.listeners[0].enable_h3);
     // Out-of-range / negative integer port
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":-1}]}", cfg));
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":70000}]}", cfg));

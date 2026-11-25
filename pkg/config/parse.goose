@@ -211,6 +211,10 @@ inline fn parse_listener_member(
         parse_sni_certs_arr(r, l, had_err);
     } else if key == "acme_enabled" {
         l.acme_enabled = read_json_bool_val(r, had_err);
+    } else if key == "enable_h2" {
+        l.enable_h2 = read_json_bool_val(r, had_err);
+    } else if key == "enable_h3" {
+        l.enable_h3 = read_json_bool_val(r, had_err);
     } else if key == "alpn_protocols" {
         parse_alpn_arr(r, l, had_err);
     } else {

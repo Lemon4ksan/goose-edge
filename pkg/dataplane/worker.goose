@@ -21,6 +21,12 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.active_conn_count = 0;
     w.conns.clear();
     w.free_slots.clear();
+    w.h2_streams.clear();
+    w.free_h2_streams.clear();
+    w.h2_slab_data.clear();
+    w.h2_slab_meta.clear();
+    w.free_h2_slabs.clear();
+    w.h2_drain_scratch.clear();
     w.limiters.clear();
     w.telem_queue.clear();
     for pi in TARGET_INDEX_CAP {
@@ -124,6 +130,50 @@ fn remap_slot_snapshot_indices(
     }
 }
 
+fn remap_one_h2_stream(
+    w:    WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+    hs:   H2StreamSlot&,
+) {
+    if hs.conn_idx >= 0 && hs.conn_idx < w.conns.len && w.conns[hs.conn_idx].in_use {
+        hs.listener_idx = w.conns[hs.conn_idx].listener_idx;
+    } else {
+        hs.listener_idx = -1;
+    }
+    let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
+    let r_idx = find_snapshot_route_idx(snap, hs.route_name[..]);
+    let t_idx = if p_idx >= 0 {
+        find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
+    } else {
+        -1
+    };
+    let valid = p_idx >= 0 && t_idx >= 0 && r_idx >= 0 &&
+        p_idx < TARGET_INDEX_CAP && t_idx < TARGET_INDEX_CAP;
+    if !valid {
+        hs.pool_idx = -1;
+        hs.target_idx = -1;
+        hs.route_idx = -1;
+        hs.indices_orphaned = true;
+        hs.counted_target_active = false;
+        return;
+    }
+    hs.pool_idx = p_idx;
+    hs.target_idx = t_idx;
+    hs.route_idx = r_idx;
+    hs.indices_orphaned = false;
+    if hs.counted_target_active {
+        w.target_active_conns[p_idx][t_idx] =
+            core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
+    }
+}
+
+fn h2_remap_streams_on_snapshot(w: WorkerRuntime&, snap: const state::RuntimeSnapshot&) {
+    for &hs in w.h2_streams {
+        guard hs.in_use else { continue; }
+        remap_one_h2_stream(w, snap, hs);
+    }
+}
+
 fn sync_snapshot_pool_active_conns(w: const WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     for pi in snap.pools.len {
         guard pi < TARGET_INDEX_CAP else { break; };
@@ -156,6 +206,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
             remap_slot_snapshot_indices(w, snap, slot);
         }
     }
+    h2_remap_streams_on_snapshot(w, snap);
     sync_snapshot_pool_active_conns(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
@@ -166,7 +217,16 @@ fn worker_close(w: WorkerRuntime&) {
     var empty_snap = state::RuntimeSnapshot { .. };
     for i in w.conns.len {
         if w.conns[i].in_use {
-            close_conn_slot(w, empty_snap, i as i32, 0);
+            if w.conns[i].stage == ConnStage.H2Multiplex {
+                close_h2_conn_and_streams(w, empty_snap, i as i32, 0);
+            } else {
+                close_conn_slot(w, empty_snap, i as i32, 0);
+            }
+        }
+    }
+    for si in w.h2_streams.len {
+        if w.h2_streams[si].in_use {
+            close_h2_stream_slot(w, empty_snap, si as i32, UpstreamEndMode.CloseSocket, 0);
         }
     }
     for &lim in w.limiters {
@@ -177,6 +237,13 @@ fn worker_close(w: WorkerRuntime&) {
     net::close_poller(w.poller);
     w.conns.clear();
     w.free_slots.clear();
+    w.h2_streams.clear();
+    w.free_h2_streams.clear();
+    w.h2_slab_data.clear();
+    w.h2_slab_meta.clear();
+    w.free_h2_slabs.clear();
+    core::secure_zeroize_slice(w.h2_drain_scratch[..]);
+    w.h2_drain_scratch.clear();
     w.telem_queue.clear();
     w.upstream_trust_store = tls::TrustAnchorStore { .. };
     w.upstream_insecure_skip_verify = false;
@@ -245,29 +312,37 @@ inline fn apply_poller_side_flags(
     if (ev.events & core::POLL_HANGUP) != 0 { hup = true; }
 }
 
+inline fn dispatch_one_poller_event(w: WorkerRuntime&, ev: core::PollReadyEvent) {
+    if ev.is_timer { return; }
+    let kind = ev.tag & 3;
+    if kind == POLL_TAG_H2_STREAM_UPSTREAM {
+        h2_dispatch_poller_event(w, ev);
+        return;
+    }
+    let conn_idx = (ev.tag >> 2) as i32;
+    if conn_idx < 0 || conn_idx >= w.conns.len { return; }
+    let slot .= w.conns[conn_idx];
+    if !slot.in_use { return; }
+    if kind == POLL_TAG_H1_UPSTREAM {
+        apply_poller_side_flags(
+            ev, slot.upstream_readable, slot.upstream_writable,
+            slot.upstream_err, slot.upstream_hup,
+        );
+    } else {
+        apply_poller_side_flags(
+            ev, slot.client_readable, slot.client_writable,
+            slot.client_err, slot.client_hup,
+        );
+    }
+}
+
 fn dispatch_poller_ready_events(
     w:      WorkerRuntime&,
     events: const core::PollReadyEvent[..64]&,
     count:  i32,
 ) {
     for ei in count {
-        let ev = events[ei];
-        if ev.is_timer { continue; }
-        let conn_idx = (ev.tag >> 1) as i32;
-        if conn_idx < 0 || conn_idx >= w.conns.len { continue; }
-        let slot .= w.conns[conn_idx];
-        if !slot.in_use { continue; }
-        if (ev.tag & 1) != 0 {
-            apply_poller_side_flags(
-                ev, slot.upstream_readable, slot.upstream_writable,
-                slot.upstream_err, slot.upstream_hup,
-            );
-        } else {
-            apply_poller_side_flags(
-                ev, slot.client_readable, slot.client_writable,
-                slot.client_err, slot.client_hup,
-            );
-        }
+        dispatch_one_poller_event(w, events[ei]);
     }
 }
 
@@ -287,28 +362,55 @@ fn slot_needs_step(slot: const ConnSlot&, now_ns: u64) -> bool {
     return conn_slot_has_pending_local_work(slot);
 }
 
+fn clamp_deadline_poll_ms(deadline_ns: u64, now_ns: u64, min_ms: i64&) -> bool {
+    if deadline_ns == 0 { return true; }
+    if now_ns >= deadline_ns { return false; }
+    let rem_ns = core::sub_sat_u64(deadline_ns, now_ns);
+    let ceil_ns = core::add_sat_u64(rem_ns, 999999);
+    let rem_ms = core::mulhi_u64(ceil_ns, NS_TO_MS_MULHI_RECIP) as i64;
+    if rem_ms < min_ms { min_ms = rem_ms; }
+    return true;
+}
+
+fn min_h2_stream_deadline_ms(
+    w:      const WorkerRuntime&,
+    now_ns: u64,
+    min_ms: i64&,
+) -> bool {
+    for &hs in w.h2_streams {
+        if !hs.in_use { continue; }
+        if !clamp_deadline_poll_ms(hs.deadline_ns, now_ns, min_ms) { return false; }
+    }
+    return true;
+}
+
+fn min_conn_deadline_ms(
+    w:      const WorkerRuntime&,
+    now_ns: u64,
+    min_ms: i64&,
+) -> bool {
+    for i in w.conns.len {
+        let s .= w.conns[i];
+        if !s.in_use { continue; }
+        let busy = if s.stage == ConnStage.H2Multiplex {
+            h2_conn_has_pending_local_work(w, i as i32, s)
+        } else {
+            conn_slot_has_pending_local_work(s)
+        };
+        if busy { return false; }
+        if !clamp_deadline_poll_ms(s.deadline_ns, now_ns, min_ms) { return false; }
+    }
+    return true;
+}
+
 fn calc_effective_poll_timeout_ms(
     w:          const WorkerRuntime&,
     timeout_ms: u32,
     now_ns:     u64,
 ) -> i64 {
     var min_ms: i64 = timeout_ms;
-    for i in w.conns.len {
-        let s .= w.conns[i];
-        if !s.in_use { continue; }
-        if conn_slot_has_pending_local_work(s) {
-            return 0;
-        }
-        if s.deadline_ns > 0 {
-            if now_ns >= s.deadline_ns {
-                return 0;
-            }
-            let rem_ns = core::sub_sat_u64(s.deadline_ns, now_ns);
-            let ceil_ns = core::add_sat_u64(rem_ns, 999999);
-            let rem_ms = core::mulhi_u64(ceil_ns, NS_TO_MS_MULHI_RECIP);
-            min_ms = min(min_ms, rem_ms as i64);
-        }
-    }
+    if !min_conn_deadline_ms(w, now_ns, min_ms) { return 0; }
+    if !min_h2_stream_deadline_ms(w, now_ns, min_ms) { return 0; }
     return max(min_ms, 0);
 }
 
@@ -332,8 +434,19 @@ fn worker_step_once(
 
     var stepped: i64 = 0;
     for i in w.conns.len {
+        let cidx = i as i32;
+        if w.conns[i].stage == ConnStage.H2Multiplex {
+            if h2_slot_needs_step(w, cidx, w.conns[i], now_ns) {
+                step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+                stepped = core::add_sat_i64(stepped, 1);
+            }
+            continue;
+        }
         if slot_needs_step(w.conns[i], now_ns) {
-            step_conn_slot(w, snap, dec, i as i32, now_ns);
+            step_conn_slot(w, snap, dec, cidx, now_ns);
+            if w.conns[i].in_use && w.conns[i].stage == ConnStage.H2Multiplex {
+                step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+            }
             stepped = core::add_sat_i64(stepped, 1);
         }
     }

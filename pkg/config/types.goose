@@ -60,6 +60,8 @@ struct ListenerConfig {
     tls:               ListenerTlsConfig   = ListenerTlsConfig { .. },
     sni_certs:         SniCertConfig[..32] = [],
     acme_enabled:      bool                = false,
+    enable_h2:         bool                = true,
+    enable_h3:         bool                = true,
     alpn_protocols:    u8[..16][..4]       = [],
 }
 

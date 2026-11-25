@@ -582,6 +582,41 @@ fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8
     return true;
 }
 
+fn recv_spsc_data_words(
+    ring:        const core::SpscRing&,
+    tag:         u32,
+    payload_len: u32,
+    data_words:  u64,
+    out_tag:     u32&,
+    out_payload: u8[>..]&,
+) -> bool {
+    var committed = false;
+    defer if !committed {
+        out_tag = 0;
+        scrub_payload_buf(out_payload);
+    };
+
+    var rem = payload_len as i64;
+    var w_idx: u64 = 0;
+    while w_idx < data_words && core::spsc_count(ring) > 0 {
+        var word: u64 = 0;
+        if !core::spsc_pop(ring, word) { break; }
+        let take = min(rem, 8);
+        unpack_word_le(word, take, out_payload);
+        rem = core::sub_sat_i64(rem, take);
+        w_idx = core::add_sat_u64(w_idx, 1);
+    }
+    if w_idx < data_words {
+        let _ = save_spsc_partial_frame(
+            ring.handle, tag, payload_len, data_words, w_idx, out_payload[..],
+        );
+        return false;
+    }
+    out_tag = tag;
+    committed = true;
+    return true;
+}
+
 // Non-blockingly receives one framed message from `ring` into `out_tag` and `out_payload`.
 // Buffers in-flight partial words per `ring.handle` in pooled 4 KiB slabs without popping
 // when all 128 partial slots are occupied, and scrubs `out_payload` on entry and false.
@@ -612,40 +647,13 @@ fn spsc_try_recv_framed_msg(
     let payload_len = (hdr_word & 0xFFFFFFFF) as! u32;
     guard payload_len <= MAX_SPSC_FRAME_BYTES else { return false; }
 
-    let data_words = ((payload_len as u64) + 7) >> 3;
+    let data_words = core::add_sat_u64(payload_len, 7) >> 3;
     guard core::add_sat_u64(1, data_words) <= ring.capacity else { return false; }
     if data_words == 0 {
         out_tag = tag;
         return true;
     }
-
-    var committed = false;
-    defer if !committed {
-        out_tag = 0;
-        scrub_payload_buf(out_payload);
-    };
-
-    var rem = payload_len as i64;
-    var w_idx: u64 = 0;
-    while w_idx < data_words && core::spsc_count(ring) > 0 {
-        var word: u64 = 0;
-        if !core::spsc_pop(ring, word) { break; }
-        let take = min(rem, 8);
-        unpack_word_le(word, take, out_payload);
-        rem = core::sub_sat_i64(rem, take);
-        w_idx = core::add_sat_u64(w_idx, 1);
-    }
-    if w_idx < data_words {
-        guard save_spsc_partial_frame(
-            ring.handle, tag, payload_len, data_words, w_idx, out_payload[..],
-        ) else {
-            return false;
-        }
-        return false;
-    }
-    out_tag = tag;
-    committed = true;
-    return true;
+    return recv_spsc_data_words(ring, tag, payload_len, data_words, out_tag, out_payload);
 }
 
 fn sync_snapshot_sni(snap: RuntimeSnapshot&) -> bool {
@@ -768,6 +776,35 @@ inline fn read_str_u16_into<B>(c: core::ByteCursor&, dst: B&) -> bool {
     return dst.try_set(raw);
 }
 
+inline fn encode_listener_sni_certs(
+    b: core::ByteBuilder&,
+    l: const config::ListenerConfig&,
+) -> bool {
+    b.put_u16(l.sni_certs.len as! u16);
+    for &sc in l.sni_certs {
+        guard put_str_u16(b, sc.domain[..]) &&
+            put_str_u16(b, sc.cert_file[..]) &&
+            put_str_u16(b, sc.key_file[..]) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline fn encode_listener_caps_and_alpn(
+    b: core::ByteBuilder&,
+    l: const config::ListenerConfig&,
+) -> bool {
+    b.put_u8(if l.acme_enabled { 1 } else { 0 });
+    b.put_u8(if l.enable_h2 { 1 } else { 0 });
+    b.put_u8(if l.enable_h3 { 1 } else { 0 });
+    b.put_u8(l.alpn_protocols.len as! u8);
+    for &alpn in l.alpn_protocols {
+        guard put_str_u8(b, alpn[..]) else { return false; }
+    }
+    return true;
+}
+
 inline fn encode_listener_cfg(b: core::ByteBuilder&, l: const config::ListenerConfig&) -> bool {
     guard put_str_u8(b, l.name[..]) && put_str_u8(b, l.bind_host[..]) else { return false; }
     b.put_u16(l.bind_port);
@@ -777,20 +814,8 @@ inline fn encode_listener_cfg(b: core::ByteBuilder&, l: const config::ListenerCo
     guard put_str_u16(b, l.tls.cert_file[..]) && put_str_u16(b, l.tls.key_file[..]) else {
         return false;
     }
-    b.put_u16(l.sni_certs.len as! u16);
-    for &sc in l.sni_certs {
-        guard put_str_u16(b, sc.domain[..]) &&
-            put_str_u16(b, sc.cert_file[..]) &&
-            put_str_u16(b, sc.key_file[..]) else {
-            return false;
-        }
-    }
-    b.put_u8(if l.acme_enabled { 1 } else { 0 });
-    b.put_u8(l.alpn_protocols.len as! u8);
-    for &alpn in l.alpn_protocols {
-        guard put_str_u8(b, alpn[..]) else { return false; }
-    }
-    return true;
+    guard encode_listener_sni_certs(b, l) else { return false; }
+    return encode_listener_caps_and_alpn(b, l);
 }
 
 inline fn policy_to_wire(p: proxy::LbPolicy) -> u8 {
@@ -948,6 +973,43 @@ inline fn encode_snapshot_sni_certs(b: core::ByteBuilder&, snap: const RuntimeSn
     return true;
 }
 
+inline fn encode_snapshot_header_and_runtime(
+    b:    core::ByteBuilder&,
+    snap: const RuntimeSnapshot&,
+) -> bool {
+    b.put_u32(SNAPSHOT_MAGIC);
+    b.put_u16(SNAPSHOT_FORMAT_VERSION);
+    put_u64_be(b, snap.config_version);
+    b.put_u8(if snap.is_draining { 1 } else { 0 });
+
+    b.put_u32(snap.runtime.workers as! u32);
+    b.put_u32(snap.runtime.max_conns_per_worker as! u32);
+    b.put_u32(snap.runtime.drain_timeout_sec as! u32);
+    put_u64_be(b, snap.runtime.max_header_bytes as! u64);
+    b.put_u8(if snap.runtime.trust_xff { 1 } else { 0 });
+    return put_str_u8(b, snap.runtime.via_pseudonym[..]) &&
+        put_str_u8(b, snap.runtime.log_level[..]) &&
+        put_str_u16(b, snap.runtime.log_path[..]);
+}
+
+inline fn encode_snapshot_routes_and_acme(
+    b:    core::ByteBuilder&,
+    snap: const RuntimeSnapshot&,
+) -> bool {
+    b.put_u16(snap.routes.len as! u16);
+    for &rt, i in snap.routes {
+        let pid = if i < snap.route_pool_indices.len { snap.route_pool_indices[i] } else { -1 };
+        guard encode_snapshot_route(b, rt, pid) else { return false; }
+    }
+    b.put_u16(snap.acme_challenges.len as! u16);
+    for &ch in snap.acme_challenges {
+        guard put_str_u8(b, ch.token[..]) && put_str_u16(b, ch.key_auth[..]) else {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Serializes `snap` into a self-contained binary payload for cross-thread SPSC transfer.
 // Clears and zeroizes temporary buffers on exit or failure.
 //
@@ -959,21 +1021,7 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
     var b = core::builder_init();
     defer core::secure_zeroize_slice(b.buf[..]);
 
-    b.put_u32(SNAPSHOT_MAGIC);
-    b.put_u16(SNAPSHOT_FORMAT_VERSION);
-    put_u64_be(b, snap.config_version);
-    b.put_u8(if snap.is_draining { 1 } else { 0 });
-
-    b.put_u32(snap.runtime.workers as! u32);
-    b.put_u32(snap.runtime.max_conns_per_worker as! u32);
-    b.put_u32(snap.runtime.drain_timeout_sec as! u32);
-    put_u64_be(b, snap.runtime.max_header_bytes as! u64);
-    b.put_u8(if snap.runtime.trust_xff { 1 } else { 0 });
-    guard put_str_u8(b, snap.runtime.via_pseudonym[..]) &&
-        put_str_u8(b, snap.runtime.log_level[..]) &&
-        put_str_u16(b, snap.runtime.log_path[..]) else {
-        return false;
-    }
+    guard encode_snapshot_header_and_runtime(b, snap) else { return false; }
 
     b.put_u16(snap.listeners.len as! u16);
     for &l in snap.listeners {
@@ -985,28 +1033,65 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
         guard encode_snapshot_pool(b, p) else { return false; }
     }
 
-    b.put_u16(snap.routes.len as! u16);
-    for &rt, i in snap.routes {
-        let pid = if i < snap.route_pool_indices.len { snap.route_pool_indices[i] } else { -1 };
-        guard encode_snapshot_route(b, rt, pid) else { return false; }
-    }
+    guard encode_snapshot_routes_and_acme(b, snap) else { return false; }
+    guard encode_snapshot_sni_certs(b, snap) else { return false; }
+    out.append(b.buf[..]);
+    return true;
+}
 
-    b.put_u16(snap.acme_challenges.len as! u16);
-    for &ch in snap.acme_challenges {
-        guard put_str_u8(b, ch.token[..]) && put_str_u16(b, ch.key_auth[..]) else {
+// Decodes listener SNI certificate records from `c` into `l`.
+// Advances `c` past the encoded SNI list or leaves `l` partial on `false`.
+//
+// Example:
+//   c = [u16 count=0] -> returns true, l.sni_certs = []
+inline fn decode_listener_sni_certs(
+    c: core::ByteCursor&,
+    l: config::ListenerConfig&,
+) -> bool {
+    let sni_cnt, ok_sc = c.read_u16();
+    guard ok_sc && sni_cnt <= config::MAX_SNI_CERTS else { return false; }
+    for _ in (sni_cnt as i64) {
+        var sc = config::SniCertConfig { .. };
+        guard read_str_u16_into(c, sc.domain) &&
+            read_str_u16_into(c, sc.cert_file) &&
+            read_str_u16_into(c, sc.key_file) &&
+            l.sni_certs.try_push(sc) else {
             return false;
         }
     }
+    return true;
+}
 
-    guard encode_snapshot_sni_certs(b, snap) else { return false; }
-    out.append(b.buf[..]);
+// Decodes ACME/HTTP capability flags and ALPN protocol list from `c` into `l`.
+// Advances `c` past the capability flags and ALPN list or returns `false`.
+//
+// Example:
+//   c = [acme=0, h2=1, h3=1, alpn_cnt=1, ...] -> returns true, l.enable_h2 = true
+inline fn decode_listener_caps_and_alpn(
+    c: core::ByteCursor&,
+    l: config::ListenerConfig&,
+) -> bool {
+    let acme_b, ok_ac = c.read_u8();
+    let h2_b, ok_h2 = c.read_u8();
+    let h3_b, ok_h3 = c.read_u8();
+    let alpn_cnt, ok_al = c.read_u8();
+    guard ok_ac && ok_h2 && ok_h3 && ok_al && alpn_cnt <= config::MAX_ALPN_PROTOCOLS else {
+        return false;
+    }
+    l.acme_enabled = acme_b != 0;
+    l.enable_h2 = h2_b != 0;
+    l.enable_h3 = h3_b != 0;
+    for _ in (alpn_cnt as i64) {
+        var alpn: u8[..16] = [];
+        guard read_str_u8_into(c, alpn) && l.alpn_protocols.try_push(alpn) else { return false; }
+    }
     return true;
 }
 
 inline fn decode_listener_cfg(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
     guard out.listeners.len < config::MAX_LISTENERS else { return false; }
     out.listeners.push(config::ListenerConfig { .. });
-    let l .= out.listeners[out.listeners.len - 1];
+    let l .= out.listeners[core::sub_sat_i64(out.listeners.len, 1)];
 
     guard read_str_u8_into(c, l.name) && read_str_u8_into(c, l.bind_host) else { return false; }
     let port, ok_p = c.read_u16();
@@ -1020,28 +1105,8 @@ inline fn decode_listener_cfg(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bo
     guard read_str_u16_into(c, l.tls.cert_file) && read_str_u16_into(c, l.tls.key_file) else {
         return false;
     }
-
-    let sni_cnt, ok_sc = c.read_u16();
-    guard ok_sc && sni_cnt <= config::MAX_SNI_CERTS else { return false; }
-    for _ in (sni_cnt as i64) {
-        var sc = config::SniCertConfig { .. };
-        guard read_str_u16_into(c, sc.domain) &&
-            read_str_u16_into(c, sc.cert_file) &&
-            read_str_u16_into(c, sc.key_file) &&
-            l.sni_certs.try_push(sc) else {
-            return false;
-        }
-    }
-
-    let acme_b, ok_ac = c.read_u8();
-    let alpn_cnt, ok_al = c.read_u8();
-    guard ok_ac && ok_al && alpn_cnt <= config::MAX_ALPN_PROTOCOLS else { return false; }
-    l.acme_enabled = acme_b != 0;
-    for _ in (alpn_cnt as i64) {
-        var alpn: u8[..16] = [];
-        guard read_str_u8_into(c, alpn) && l.alpn_protocols.try_push(alpn) else { return false; }
-    }
-    return true;
+    guard decode_listener_sni_certs(c, l) else { return false; }
+    return decode_listener_caps_and_alpn(c, l);
 }
 
 inline fn decode_snapshot_target(c: core::ByteCursor&, p: SnapshotPool&) -> bool {
@@ -1280,6 +1345,48 @@ inline fn decode_snapshot_acme_challenges(c: core::ByteCursor&, out: RuntimeSnap
     return true;
 }
 
+// Decodes listener configs from `c` into `out.listeners`.
+// Advances `c` past the listener array or returns `false` on truncation/overflow.
+//
+// Example:
+//   c = [u16 count=0] -> returns true, out.listeners.len = 0
+inline fn decode_snapshot_listeners(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+    let l_cnt, ok_lc = c.read_u16();
+    guard ok_lc && l_cnt <= config::MAX_LISTENERS else { return false; }
+    for _ in (l_cnt as i64) {
+        guard decode_listener_cfg(c, out) else { return false; }
+    }
+    return true;
+}
+
+// Decodes pool entries from `c` into `out.pools`.
+// Advances `c` past the pool array or returns `false` on truncation/overflow.
+//
+// Example:
+//   c = [u16 count=0] -> returns true, out.pools.len = 0
+inline fn decode_snapshot_pools(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+    let p_cnt, ok_pc = c.read_u16();
+    guard ok_pc && p_cnt <= config::MAX_POOLS else { return false; }
+    for _ in (p_cnt as i64) {
+        guard decode_snapshot_pool(c, out) else { return false; }
+    }
+    return true;
+}
+
+// Decodes route entries from `c` into `out.routes` and `out.route_pool_indices`.
+// Advances `c` past the route array or returns `false` on truncation/overflow.
+//
+// Example:
+//   c = [u16 count=0] -> returns true, out.routes.len = 0
+inline fn decode_snapshot_routes(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+    let r_cnt, ok_rc = c.read_u16();
+    guard ok_rc && r_cnt <= config::MAX_ROUTES else { return false; }
+    for _ in (r_cnt as i64) {
+        guard decode_snapshot_route(c, out) else { return false; }
+    }
+    return true;
+}
+
 // Decodes a serialized snapshot payload into `out` and populates worker-local `out.sni`.
 // On any framing, range, or SNI error, rolls back and zeroizes `out`.
 //
@@ -1292,25 +1399,9 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
 
     var c = core::cursor_from(raw);
     guard decode_snapshot_header_and_runtime(c, out) else { return false; }
-
-    let l_cnt, ok_lc = c.read_u16();
-    guard ok_lc && l_cnt <= config::MAX_LISTENERS else { return false; }
-    for _ in (l_cnt as i64) {
-        guard decode_listener_cfg(c, out) else { return false; }
-    }
-
-    let p_cnt, ok_pc = c.read_u16();
-    guard ok_pc && p_cnt <= config::MAX_POOLS else { return false; }
-    for _ in (p_cnt as i64) {
-        guard decode_snapshot_pool(c, out) else { return false; }
-    }
-
-    let r_cnt, ok_rc = c.read_u16();
-    guard ok_rc && r_cnt <= config::MAX_ROUTES else { return false; }
-    for _ in (r_cnt as i64) {
-        guard decode_snapshot_route(c, out) else { return false; }
-    }
-
+    guard decode_snapshot_listeners(c, out) else { return false; }
+    guard decode_snapshot_pools(c, out) else { return false; }
+    guard decode_snapshot_routes(c, out) else { return false; }
     guard decode_snapshot_acme_challenges(c, out) else { return false; }
     guard decode_snapshot_sni_certs(c, out) else { return false; }
     guard c.buf.len == 0 else { return false; }

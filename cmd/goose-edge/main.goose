@@ -452,12 +452,19 @@ fn count_pending_accept_fds(args: const WorkerArgs&) -> i32 {
 
 fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
     var total: i32 = 0;
-    for &slot in w.conns {
+    for &slot, i in w.conns {
         if !slot.in_use { continue; }
         if slot.stage == dataplane::ConnStage.KeepAliveIdle &&
            slot.client_rx.len == 0 &&
            slot.client_tx.len == 0 &&
            slot.upstream_fd < 0 {
+            continue;
+        }
+        if slot.stage == dataplane::ConnStage.H2Multiplex &&
+           !dataplane::h2_conn_has_active_streams(w, i as i32) &&
+           slot.h2_tx_bytes == 0 &&
+           slot.client_rx.len == 0 &&
+           slot.client_tls_tx.len == 0 {
             continue;
         }
         total = core::add_sat_i64(total, 1) as i32;

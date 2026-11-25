@@ -446,6 +446,18 @@ fn test_control_mutations_and_metrics() {
     defer state::zeroize_runtime_snapshot(snap_rx);
     assert(state::decode_runtime_snapshot(rx_wire[..], snap_rx));
     assert(snap_rx.config_version == 4);
+    assert(snap_rx.listeners.len == 1 && snap_rx.listeners[0].enable_h2 && snap_rx.listeners[0].enable_h3);
+
+    var snap_dis = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap_dis);
+    snap_tx.listeners[0].enable_h2 = false;
+    snap_tx.listeners[0].enable_h3 = false;
+    var wire_dis: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap_tx, wire_dis));
+    assert(state::decode_runtime_snapshot(wire_dis[..], snap_dis));
+    assert(!snap_dis.listeners[0].enable_h2 && !snap_dis.listeners[0].enable_h3);
+    snap_tx.listeners[0].enable_h2 = true;
+    snap_tx.listeners[0].enable_h3 = true;
     assert(snap_rx.pools.len == 1 && snap_rx.pools[0].cluster.targets.len == 2);
     assert(snap_rx.pools[0].cluster.ketama_ring.points.len > 0);
     assert(snap_rx.route_pool_indices.len == 1 && snap_rx.route_pool_indices[0] == 0);
