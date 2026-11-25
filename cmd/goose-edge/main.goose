@@ -795,34 +795,25 @@ fn set_gateway_error_reply(
     reply.body.push('}');
 }
 
-fn load_reload_candidate_config(
-    st:      const state::CoordinatorState&,
-    cmd:     const state::ControlCmd&,
-    out_cfg: config::EdgeConfig&,
-) -> bool {
-    if cmd.config_json.len > 0 {
-        return config::parse_config_json(cmd.config_json[..], out_cfg);
-    }
-    let path = if cmd.config_path.len > 0 { cmd.config_path[..] } else { st.config_path[..] };
-    guard path.len > 0 else { return false; }
-    return config::load_config_file(path, out_cfg) && config::apply_env_overrides(out_cfg);
-}
-
 fn preflight_reload_snapshot_fits(
     st:   const state::CoordinatorState&,
     cmd:  const state::ControlCmd&,
+    gw:   const GatewayHandles&,
     snap: state::RuntimeSnapshot&,
 ) -> bool {
     guard cmd.op == state::ControlOp.ReloadConfig else { return true; }
     var cfg = config::EdgeConfig { .. };
     defer config::reset_edge_config(cfg);
-    guard load_reload_candidate_config(st, cmd, cfg) && config::validate_config(cfg) else {
+    guard state::load_reload_target_config(st, cmd, cfg) && config::validate_config(cfg) else {
         return true;
     }
 
     var staged = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(staged);
-    guard state::init_coordinator_state(cfg, st.started_at_sec, staged) else { return true; }
+    guard state::init_coordinator_state(cfg, st.started_at_sec, staged) &&
+        state::preserve_acme_state_on_reload(st, staged) else {
+        return true;
+    }
 
     defer state::zeroize_runtime_snapshot(snap);
     guard state::build_runtime_snapshot(staged, snap) else { return false; }
@@ -834,10 +825,9 @@ fn preflight_reload_snapshot_fits(
     };
     guard state::encode_runtime_snapshot(snap, wire) else { return false; }
 
-    let acme_pad = core::add_sat_i64(st.sni_cert_arena.len, st.sni_key_arena.len);
-    let est_bytes = core::add_sat_i64(wire.len, core::add_sat_i64(acme_pad, 2048));
-    let est_words = core::add_sat_u64(1, ((est_bytes as u64) + 7) >> 3);
-    return est_words <= COORD_TO_WORKER_RING_CAP;
+    let data_words = ((wire.len as u64) + 7) >> 3;
+    let total_words = core::add_sat_u64(1, data_words);
+    return wait_for_all_workers_space(gw, total_words);
 }
 
 fn capture_cmd_rollback(
@@ -870,35 +860,49 @@ fn revert_scalar_cmd_mutation(
     st:   state::CoordinatorState&,
     cmd:  const state::ControlCmd&,
     mark: const CmdRollbackMark&,
-) {
-    st.is_draining = mark.prev_draining;
-    st.config_version = mark.prev_cfg_ver;
+) -> bool {
+    if cmd.op == state::ControlOp.SetDrain && cmd.pool_name.len == 0 && cmd.target_id.len == 0 {
+        st.is_draining = mark.prev_draining;
+        st.config_version = mark.prev_cfg_ver;
+        return true;
+    }
+    guard cmd.op == state::ControlOp.SetDrain || cmd.op == state::ControlOp.SetWeight else {
+        return false;
+    }
     let pi = mark.pool_idx;
     let ti = mark.target_idx;
-    guard pi >= 0 && pi < st.pools.len else { return; }
+    guard pi >= 0 && pi < st.pools.len else { return false; }
     let pool .= st.pools[pi];
-    guard ti >= 0 && ti < pool.cluster.targets.len else { return; }
+    guard ti >= 0 && ti < pool.cluster.targets.len else { return false; }
     if cmd.op == state::ControlOp.SetDrain {
-        let _ = proxy::set_target_draining(pool.cluster, ti as! i32, mark.prev_tgt_draining);
-    } else if cmd.op == state::ControlOp.SetWeight {
-        let _ = proxy::set_target_weight(pool.cluster, ti as! i32, mark.prev_tgt_weight);
+        guard proxy::set_target_draining(pool.cluster, ti as! i32, mark.prev_tgt_draining) else {
+            return false;
+        }
+        st.config_version = mark.prev_cfg_ver;
+        return true;
     }
+    guard proxy::set_target_weight(pool.cluster, ti as! i32, mark.prev_tgt_weight) else {
+        return false;
+    }
+    st.config_version = mark.prev_cfg_ver;
+    return true;
 }
 
 fn process_single_control_cmd(
-    st:        state::CoordinatorState&,
-    snap:      state::RuntimeSnapshot&,
-    gw:        const GatewayHandles&,
-    drain_seq: u64&,
-    cmd:       state::ControlCmd&,
-    now_sec:   i64,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              const GatewayHandles&,
+    drain_seq:       u64&,
+    need_snap_retry: bool&,
+    cmd:             state::ControlCmd&,
+    now_sec:         i64,
 ) -> bool {
     defer state::zeroize_control_cmd(cmd);
     var reply = state::ControlReply { .. };
     defer zeroize_control_reply(reply);
 
-    guard preflight_reload_snapshot_fits(st, cmd, snap) else {
-        set_gateway_error_reply(reply, cmd.req_id, 500, "reloaded snapshot exceeds worker ring capacity");
+    guard preflight_reload_snapshot_fits(st, cmd, gw, snap) else {
+        set_gateway_error_reply(reply, cmd.req_id, 500, "reloaded snapshot cannot fit worker ring");
         let _ = qput(reply);
         return true;
     }
@@ -909,9 +913,12 @@ fn process_single_control_cmd(
     if snap_dirty {
         if !broadcast_snapshot_to_workers(st, snap, gw) {
             write_stderr("error: failed to broadcast runtime snapshot to workers\n");
-            revert_scalar_cmd_mutation(st, cmd, mark);
+            if !revert_scalar_cmd_mutation(st, cmd, mark) {
+                need_snap_retry = true;
+            }
             set_gateway_error_reply(reply, cmd.req_id, 500, "failed to broadcast runtime snapshot");
         } else {
+            need_snap_retry = false;
             let _, _ = query_workers_live_conns(st, gw, drain_seq, -1, -1);
         }
     }
@@ -920,26 +927,30 @@ fn process_single_control_cmd(
 }
 
 fn process_coordinator_control_cmds(
-    st:        state::CoordinatorState&,
-    snap:      state::RuntimeSnapshot&,
-    gw:        const GatewayHandles&,
-    drain_seq: u64&,
-    now_sec:   i64,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              const GatewayHandles&,
+    drain_seq:       u64&,
+    need_snap_retry: bool&,
+    now_sec:         i64,
 ) -> bool {
     var processed = false;
     for _ in 16 {
         var cmd, has_cmd = qpoll<state::ControlCmd>();
         if !has_cmd { break; }
         processed = true;
-        let _ = process_single_control_cmd(st, snap, gw, drain_seq, cmd, now_sec);
+        let _ = process_single_control_cmd(
+            st, snap, gw, drain_seq, need_snap_retry, cmd, now_sec,
+        );
     }
     return processed;
 }
 
 fn process_coordinator_acme_events(
-    st:   state::CoordinatorState&,
-    snap: state::RuntimeSnapshot&,
-    gw:   const GatewayHandles&,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              const GatewayHandles&,
+    need_snap_retry: bool&,
 ) -> bool {
     var processed = false;
     for _ in 16 {
@@ -950,7 +961,14 @@ fn process_coordinator_acme_events(
         state::zeroize_acme_event(ev);
         var ack_ok = changed;
         if changed {
-            ack_ok = broadcast_snapshot_to_workers(st, snap, gw);
+            if broadcast_snapshot_to_workers(st, snap, gw) {
+                need_snap_retry = false;
+                ack_ok = true;
+            } else {
+                write_stderr("error: failed to broadcast ACME runtime snapshot to workers\n");
+                need_snap_retry = true;
+                ack_ok = false;
+            }
         }
         let _ = core::spsc_push(gw.acme_ack_ring, if ack_ok { 1 } else { 0 });
     }
@@ -958,19 +976,20 @@ fn process_coordinator_acme_events(
 }
 
 fn process_sighup_reload(
-    st:        state::CoordinatorState&,
-    snap:      state::RuntimeSnapshot&,
-    gw:        const GatewayHandles&,
-    drain_seq: u64&,
-    now_sec:   i64,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              const GatewayHandles&,
+    drain_seq:       u64&,
+    need_snap_retry: bool&,
+    now_sec:         i64,
 ) -> bool {
     guard net::consume_reload_signal() else { return false; }
     var reload_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     var reply = state::ControlReply { .. };
     defer zeroize_control_reply(reply);
 
-    guard preflight_reload_snapshot_fits(st, reload_cmd, snap) else {
-        write_stderr("error: SIGHUP reload snapshot exceeds worker ring capacity\n");
+    guard preflight_reload_snapshot_fits(st, reload_cmd, gw, snap) else {
+        write_stderr("error: SIGHUP reload snapshot cannot fit worker ring\n");
         return true;
     }
     guard state::apply_control_cmd(st, reload_cmd, 0, now_sec, reply) else {
@@ -979,8 +998,10 @@ fn process_sighup_reload(
     }
     if !broadcast_snapshot_to_workers(st, snap, gw) {
         write_stderr("error: failed to broadcast runtime snapshot after SIGHUP reload\n");
+        need_snap_retry = true;
         return true;
     }
+    need_snap_retry = false;
     let _, _ = query_workers_live_conns(st, gw, drain_seq, -1, -1);
     return true;
 }
@@ -1264,46 +1285,55 @@ fn boot_gateway(
 }
 
 fn step_gateway_coordinator_tick(
-    st:        state::CoordinatorState&,
-    snap:      state::RuntimeSnapshot&,
-    gw:        const GatewayHandles&,
-    drain_seq: u64&,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              const GatewayHandles&,
+    drain_seq:       u64&,
+    need_snap_retry: bool&,
 ) -> bool {
     let now_sec = core::now().unix();
     let now_ms = core::as_nanos(core::monotonic_now()) / 1000000;
     var did_work = false;
     var need_snap = drain_coordinator_telemetry(st, now_sec);
 
-    if process_coordinator_acme_events(st, snap, gw) {
+    if process_coordinator_acme_events(st, snap, gw, need_snap_retry) {
         did_work = true;
     }
-    if process_sighup_reload(st, snap, gw, drain_seq, now_sec) {
+    if process_sighup_reload(st, snap, gw, drain_seq, need_snap_retry, now_sec) {
         did_work = true;
     }
-    if process_coordinator_control_cmds(st, snap, gw, drain_seq, now_sec) {
+    if process_coordinator_control_cmds(st, snap, gw, drain_seq, need_snap_retry, now_sec) {
         did_work = true;
     }
     if state::step_coordinator_health(st, now_ms) {
         need_snap = true;
     }
-    if need_snap {
-        if !broadcast_snapshot_to_workers(st, snap, gw) {
-            write_stderr("error: failed to broadcast health snapshot to workers\n");
+    if need_snap || need_snap_retry {
+        if broadcast_snapshot_to_workers(st, snap, gw) {
+            need_snap_retry = false;
+            did_work = true;
+        } else {
+            need_snap_retry = true;
+            write_stderr("error: failed to broadcast runtime snapshot to workers\n");
         }
     }
     return did_work;
 }
 
 fn graceful_drain_gateway(
-    st:        state::CoordinatorState&,
-    snap:      state::RuntimeSnapshot&,
-    gw:        GatewayHandles&,
-    drain_seq: u64&,
+    st:              state::CoordinatorState&,
+    snap:            state::RuntimeSnapshot&,
+    gw:              GatewayHandles&,
+    drain_seq:       u64&,
+    need_snap_retry: bool&,
 ) {
     stop_and_close_acceptors(gw);
     st.is_draining = true;
     st.config_version = core::add_sat_u64(st.config_version, 1);
-    if !broadcast_snapshot_to_workers(st, snap, gw) {
+    if broadcast_snapshot_to_workers(st, snap, gw) {
+        need_snap_retry = false;
+    } else {
+        need_snap_retry = true;
         write_stderr("error: failed to broadcast drain snapshot to workers\n");
     }
 
@@ -1312,9 +1342,14 @@ fn graceful_drain_gateway(
     while dl.remaining().nanos > 0 {
         let now_sec = core::now().unix();
         let _ = drain_coordinator_telemetry(st, now_sec);
-        let _ = process_coordinator_control_cmds(st, snap, gw, drain_seq, now_sec);
+        let _ = process_coordinator_control_cmds(
+            st, snap, gw, drain_seq, need_snap_retry, now_sec,
+        );
+        if need_snap_retry && broadcast_snapshot_to_workers(st, snap, gw) {
+            need_snap_retry = false;
+        }
         let inflight, ok_q = query_workers_live_conns(st, gw, drain_seq, -1, -1);
-        if ok_q && inflight == 0 { break; }
+        if ok_q && inflight == 0 && !need_snap_retry { break; }
         sleep_ms(10);
     }
     shutdown_gateway_immediate(st, snap, gw);
@@ -1333,7 +1368,8 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     var st = state::CoordinatorState { .. };
     var snap = state::RuntimeSnapshot { .. };
     var gw = GatewayHandles { .. };
-    var drain_seq: u64 = 0;
+    var drain_seq:       u64  = 0;
+    var need_snap_retry: bool = false;
 
     if !boot_gateway(cfg, config_path, st, snap, gw) {
         shutdown_gateway_immediate(st, snap, gw);
@@ -1345,12 +1381,12 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     }
 
     while !net::shutdown_requested() {
-        let active = step_gateway_coordinator_tick(st, snap, gw, drain_seq);
+        let active = step_gateway_coordinator_tick(st, snap, gw, drain_seq, need_snap_retry);
         if !active && !net::shutdown_requested() {
             sleep_ms(COORD_IDLE_SLEEP_MS);
         }
     }
-    graceful_drain_gateway(st, snap, gw, drain_seq);
+    graceful_drain_gateway(st, snap, gw, drain_seq, need_snap_retry);
     return true;
 }
 

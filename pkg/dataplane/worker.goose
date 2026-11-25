@@ -138,6 +138,7 @@ fn sync_snapshot_pool_active_conns(w: const WorkerRuntime&, snap: state::Runtime
 // Reconciles worker state when `snap.config_version` changes (releases stale route limiters,
 // remaps live connections by pool/target/route/listener identity, and resynchronizes counts).
 fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
+    guard snap.config_version > 0 else { return; }
     if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
         return;
     }
