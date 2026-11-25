@@ -347,6 +347,7 @@ struct H3StreamSlot {
     up_head_head_slab:        i32                            = -1,
     up_head_tail_slab:        i32                            = -1,
     up_head_bytes:            i64                            = 0,
+    up_head_sent_off:         i64                            = 0,
     req_body_head_slab:       i32                            = -1,
     req_body_tail_slab:       i32                            = -1,
     req_body_bytes_queued:    i64                            = 0,
