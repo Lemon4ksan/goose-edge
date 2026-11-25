@@ -849,7 +849,7 @@ fn init_single_pool_config(
         cfg_json.append("\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],");
         cfg_json.append("\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",");
         cfg_json.append("\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",");
-        cfg_json.append("\"domains\":[\"a.example.test\",\"*.b.example.test\"],\"accept_tos\":true},");
+        cfg_json.append("\"domains\":[\"a.example.test\",\"b.example.test\"],\"accept_tos\":true},");
     } else {
         cfg_json.append("\",\"alpn_protocols\":[\"http/1.1\"]}],");
     }
@@ -1208,7 +1208,7 @@ fn test_tls_sni_multicert() {
 fn append_retry_pool_json(cfg_json: u8[>..]&, name: const u8[:], bad_port: u16, up_port: u16) {
     cfg_json.append("{\"name\":\"");
     cfg_json.append(name);
-    cfg_json.append("\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,");
+    cfg_json.append("\",\"max_fails\":2,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,");
     cfg_json.append("\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",");
     cfg_json.append("\"host\":\"127.0.0.1\",\"port\":");
     core::format_u64_dec(bad_port, cfg_json);
@@ -1251,8 +1251,16 @@ fn run_retry_and_chunk_boundary_requests(fe_port: u16, up_hits: const core::Spsc
     var b1: u8[..131072] = [];
     assert(recv_until_pattern(c1, b1, "200 OK"));
     net::tcp_close(c1);
+
+    // Second GET /retry MUST hit bad0 again before bad0 reaches max_fails=2 (retry masking must not eject early).
+    let c1b = connect_client_blocking(fe_port);
+    assert(c1b >= 0);
+    assert(send_all_blocking(c1b, "GET /retry HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    var b1b: u8[..131072] = [];
+    assert(recv_until_pattern(c1b, b1b, "200 OK"));
+    net::tcp_close(c1b);
     let hits_after_get = core::spsc_count(up_hits);
-    assert(hits_after_get == 1);
+    assert(hits_after_get == 2);
 
     let c2 = connect_client_blocking(fe_port);
     assert(c2 >= 0);
@@ -1296,7 +1304,7 @@ fn run_retry_and_chunk_boundary_requests(fe_port: u16, up_hits: const core::Spsc
 }
 
 fn verify_retry_telemetry_counts(telem_ring: const core::SpscRing&) {
-    var seen_p0_t0_fail = false;
+    var p0_t0_fail_cnt: i64 = 0;
     var seen_p0_t1_2xx = false;
     var seen_p1_5xx = false;
     var ev: u64 = 0;
@@ -1304,7 +1312,7 @@ fn verify_retry_telemetry_counts(telem_ring: const core::SpscRing&) {
         let pool_idx = (ev >> 16) & 0xFF;
         let target_idx = (ev >> 8) & 0xFF;
         if pool_idx == 0 && target_idx == 0 && (ev & 1) != 0 {
-            seen_p0_t0_fail = true;
+            p0_t0_fail_cnt += 1;
         }
         if pool_idx == 0 && target_idx == 1 && (ev & 2) != 0 {
             seen_p0_t1_2xx = true;
@@ -1313,7 +1321,7 @@ fn verify_retry_telemetry_counts(telem_ring: const core::SpscRing&) {
             seen_p1_5xx = true;
         }
     }
-    assert(seen_p0_t0_fail && seen_p0_t1_2xx && seen_p1_5xx);
+    assert(p0_t0_fail_cnt == 2 && seen_p0_t1_2xx && seen_p1_5xx);
 }
 
 fn test_retry_and_telemetry() {
@@ -1667,9 +1675,16 @@ fn build_upstream_tls_test_config(
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
     cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
     core::format_u64_dec(up_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]},");
+    cfg_json.append("{\"name\":\"ptls_echo\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,");
+    cfg_json.append("\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":5000},\"targets\":[");
+    cfg_json.append("{\"id\":\"tls_echo1\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]}],\"routes\":[");
     cfg_json.append("{\"name\":\"rtls_fin\",\"host\":\"*\",\"path_prefix\":\"/tls-fin-retry\",");
     cfg_json.append("\"pool\":\"ptls_fin\",\"retry_idempotent_on_connect_fail\":1},");
+    cfg_json.append("{\"name\":\"rtls_echo\",\"host\":\"*\",\"path_prefix\":\"/tls-echo\",");
+    cfg_json.append("\"pool\":\"ptls_echo\",\"max_body_bytes\":65536},");
     cfg_json.append("{\"name\":\"rtls\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"ptls\",");
     cfg_json.append("\"retry_idempotent_on_connect_fail\":1,\"max_body_bytes\":65536}],");
     cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":64,\"max_header_bytes\":8192}}");

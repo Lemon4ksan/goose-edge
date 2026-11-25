@@ -71,7 +71,7 @@ fn validate_listeners(listeners: const ListenerConfig[:], acme: const AcmeConfig
         for j in i {
             if listeners[j].name[..] == l.name[..] { return false; }
             if listeners[j].bind_port == l.bind_port &&
-               listeners[j].bind_host[..] == l.bind_host[..] {
+               listeners[j].bind_host[..].eq_ascii_fold(l.bind_host[..]) {
                 return false;
             }
         }
@@ -91,52 +91,75 @@ fn validate_control(ctrl: const ControlConfig&) -> bool {
     return true;
 }
 
+fn is_valid_acme_domain(dom: const u8[:]) -> bool {
+    guard dom.len > 0 && dom.len <= MAX_DOMAIN_NAME_LEN else { return false; }
+    guard dom.contains_byte('.') && !dom.contains_byte('*') else { return false; }
+    guard !dom.eq_ascii_fold("account") else { return false; }
+    return tls::validate_san_dns_name(dom);
+}
+
 fn validate_acme(acme: const AcmeConfig&) -> bool {
     if !acme.enabled { return true; }
     let dir_url = acme.directory_url[..];
     let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");
     guard has_http_scheme && dir_url.len > 8 else { return false; }
-    guard acme.contact_email.len > 0 && acme.contact_email[..].contains_byte('@') else {
+    let email = acme.contact_email[..];
+    guard email.len > 0 && email.len <= MAX_ACME_CONTACT_LEN else { return false; }
+    let local, domain, ok_at = email.split_once_byte('@');
+    guard ok_at && local.len > 0 && domain.len > 0 && !domain.contains_byte('@') else {
         return false;
     }
     guard acme.storage_dir.len > 0 && acme.domains.len > 0 else { return false; }
     for &dom in acme.domains {
-        guard dom.len > 0 else { return false; }
+        guard is_valid_acme_domain(dom[..]) else { return false; }
     }
     guard acme.accept_tos else { return false; }
     return acme.renew_before_days >= MIN_ACME_RENEW_DAYS &&
         acme.renew_before_days <= MAX_ACME_RENEW_DAYS;
 }
 
+fn validate_pool_health_check(hc: const HealthCheckConfig&) -> bool {
+    guard hc.path.len <= 64 else { return false; }
+    if !hc.enabled { return true; }
+    guard hc.path.len > 0 && hc.path[0] == '/' else { return false; }
+    guard hc.interval_ms > 0 && hc.timeout_ms > 0 && hc.timeout_ms <= hc.interval_ms else {
+        return false;
+    }
+    guard hc.healthy_threshold > 0 && hc.unhealthy_threshold > 0 else { return false; }
+    return hc.expected_status >= 100 && hc.expected_status <= 599;
+}
+
+fn validate_pool_targets(targets: const TargetConfig[:]) -> bool {
+    guard targets.len > 0 else { return false; }
+    for &t, i in targets {
+        guard t.id.len > 0 && t.host.len > 0 && t.host.len <= 128 && t.sni_host.len <= 128 &&
+            t.port > 0 && t.weight >= 1 else {
+            return false;
+        }
+        for j in i {
+            if targets[j].id[..] == t.id[..] { return false; }
+        }
+    }
+    return true;
+}
+
 fn validate_pool(pool: const PoolConfig&) -> bool {
-    guard pool.name.len > 0 && pool.targets.len > 0 else { return false; }
-    guard pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else { return false; }
+    guard pool.name.len > 0 && pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else {
+        return false;
+    }
     guard pool.timeouts.connect_ms > 0 && pool.timeouts.read_ms > 0 &&
         pool.timeouts.write_ms > 0 && pool.timeouts.idle_ms > 0 else {
         return false;
     }
-    if pool.policy == proxy::LbPolicy.ConsistentHash {
-        guard pool.hash_key.kind != HashKeyKind.None else { return false; }
+    if pool.policy == proxy::LbPolicy.ConsistentHash && pool.hash_key.kind == HashKeyKind.None {
+        return false;
     }
-    if pool.hash_key.kind == HashKeyKind.Header || pool.hash_key.kind == HashKeyKind.Query {
-        guard pool.hash_key.param.len > 0 else { return false; }
+    if (pool.hash_key.kind == HashKeyKind.Header || pool.hash_key.kind == HashKeyKind.Query) &&
+       pool.hash_key.param.len == 0 {
+        return false;
     }
-    if pool.health_check.enabled {
-        let hc .= pool.health_check;
-        guard hc.path.len > 0 && hc.path[0] == '/' else { return false; }
-        guard hc.interval_ms > 0 && hc.timeout_ms > 0 && hc.timeout_ms <= hc.interval_ms else {
-            return false;
-        }
-        guard hc.healthy_threshold > 0 && hc.unhealthy_threshold > 0 else { return false; }
-        guard hc.expected_status >= 100 && hc.expected_status <= 599 else { return false; }
-    }
-    for &t, i in pool.targets {
-        guard t.id.len > 0 && t.host.len > 0 && t.port > 0 && t.weight >= 1 else { return false; }
-        for j in i {
-            if pool.targets[j].id[..] == t.id[..] { return false; }
-        }
-    }
-    return true;
+    guard validate_pool_health_check(pool.health_check) else { return false; }
+    return validate_pool_targets(pool.targets[..]);
 }
 
 fn validate_pools(pools: const PoolConfig[:]) -> bool {
@@ -157,20 +180,21 @@ fn pool_exists(pools: const PoolConfig[:], name: const u8[:]) -> bool {
     return false;
 }
 
+fn validate_single_route(rt: const RouteConfig&, pools: const PoolConfig[:]) -> bool {
+    guard rt.name.len > 0 && rt.host.len > 0 && rt.pool.len > 0 else { return false; }
+    guard rt.path_prefix.len > 0 && rt.path_prefix[0] == '/' else { return false; }
+    if rt.strip_prefix.len > 0 && rt.strip_prefix[0] != '/' { return false; }
+    guard pool_exists(pools, rt.pool[..]) && rt.max_body_bytes >= 0 else { return false; }
+    if rt.rate_limit.enabled && (rt.rate_limit.rps <= 0 || rt.rate_limit.burst <= 0) {
+        return false;
+    }
+    return rt.retry_idempotent_on_connect_fail <= MAX_RETRY_CONNECT_FAIL;
+}
+
 fn validate_routes(routes: const RouteConfig[:], pools: const PoolConfig[:]) -> bool {
     guard routes.len > 0 && routes.len <= MAX_ROUTES else { return false; }
     for &rt in routes {
-        guard rt.name.len > 0 && rt.host.len > 0 && rt.pool.len > 0 else { return false; }
-        guard rt.path_prefix.len > 0 && rt.path_prefix[0] == '/' else { return false; }
-        if rt.strip_prefix.len > 0 {
-            guard rt.strip_prefix[0] == '/' else { return false; }
-        }
-        guard pool_exists(pools, rt.pool[..]) else { return false; }
-        guard rt.max_body_bytes >= 0 else { return false; }
-        if rt.rate_limit.enabled {
-            guard rt.rate_limit.rps > 0 && rt.rate_limit.burst > 0 else { return false; }
-        }
-        guard rt.retry_idempotent_on_connect_fail <= MAX_RETRY_CONNECT_FAIL else { return false; }
+        guard validate_single_route(rt, pools) else { return false; }
     }
     return true;
 }
@@ -186,6 +210,9 @@ fn validate_runtime(rt: const RuntimeConfig&) -> bool {
     }
     guard rt.via_pseudonym.len > 0 && is_valid_log_level(rt.log_level[..]) else {
         return false;
+    }
+    for b in rt.via_pseudonym[..] {
+        guard core::is_tchar(b) else { return false; }
     }
     return true;
 }

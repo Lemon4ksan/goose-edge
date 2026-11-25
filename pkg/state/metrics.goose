@@ -57,8 +57,18 @@ inline fn append_json_kv_i64(out: u8[>..]&, key: const u8[:], val: i64, comma: b
     val.format_i64_dec(out);
 }
 
-inline fn append_json_kv_bool(out: u8[>..]&, key: const u8[:], val: bool, comma: bool) {
-    if comma { out.push(','); }
+enum JsonFieldSep {
+    First,
+    Next,
+}
+
+inline fn append_json_kv_bool(
+    out: u8[>..]&,
+    key: const u8[:],
+    val: bool,
+    sep: JsonFieldSep,
+) {
+    if sep == JsonFieldSep.Next { out.push(','); }
     core::format_json_key(out, key);
     append_json_bool(out, val);
 }
@@ -88,8 +98,8 @@ fn append_status_certs_json(st: const CoordinatorState&, out: u8[>..]&) {
         out.push('{');
         append_json_kv_str(out, "domain", dom, false);
         append_json_kv_i64(out, "not_after_unix", meta.not_after_unix, true);
-        append_json_kv_bool(out, "is_default", meta.is_default, true);
-        append_json_kv_bool(out, "from_acme", meta.from_acme, true);
+        append_json_kv_bool(out, "is_default", meta.is_default, JsonFieldSep.Next);
+        append_json_kv_bool(out, "from_acme", meta.from_acme, JsonFieldSep.Next);
         out.push('}');
     }
     out.push(']');
@@ -106,10 +116,10 @@ fn append_status_target_json(
     append_json_kv_str(out, "host", tgt.host[..], true);
     append_json_kv_u64(out, "port", tgt.port, true);
     append_json_kv_u64(out, "weight", tgt.weight, true);
-    append_json_kv_bool(out, "use_tls", tgt.use_tls, true);
+    append_json_kv_bool(out, "use_tls", tgt.use_tls, JsonFieldSep.Next);
     append_json_kv_str(out, "health", health_state_to_name(tgt.health_state), true);
-    append_json_kv_bool(out, "healthy", tgt.is_healthy, true);
-    append_json_kv_bool(out, "draining", tgt.draining, true);
+    append_json_kv_bool(out, "healthy", tgt.is_healthy, JsonFieldSep.Next);
+    append_json_kv_bool(out, "draining", tgt.draining, JsonFieldSep.Next);
     append_json_kv_i64(out, "active_conns", stats.active_conns, true);
     append_json_kv_u64(out, "last_rtt_us", stats.last_rtt_us, true);
     append_json_kv_u64(out, "requests_total", stats.requests_total, true);
@@ -128,7 +138,7 @@ fn append_status_pools_json(st: const CoordinatorState&, out: u8[>..]&) {
         out.push('{');
         append_json_kv_str(out, "name", p.name[..], false);
         append_json_kv_str(out, "policy", policy_to_name(p.cluster.policy), true);
-        append_json_kv_bool(out, "circuit_open", p.cluster.circuit_open, true);
+        append_json_kv_bool(out, "circuit_open", p.cluster.circuit_open, JsonFieldSep.Next);
         append_json_kv_u64(out, "requests_total", p.stats.requests_total, true);
         append_json_kv_u64(out, "status_2xx", p.stats.status_2xx_total, true);
         append_json_kv_u64(out, "status_4xx", p.stats.status_4xx_total, true);
@@ -158,7 +168,7 @@ fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) 
     out.push('{');
     append_json_kv_u64(out, "config_version", st.config_version, false);
     append_json_kv_i64(out, "uptime_sec", uptime_sec, true);
-    append_json_kv_bool(out, "draining", st.is_draining, true);
+    append_json_kv_bool(out, "draining", st.is_draining, JsonFieldSep.Next);
     out.push(',');
     append_status_listeners_json(st, out);
     out.push(',');
@@ -350,7 +360,7 @@ fn append_prom_target_counter_metrics(st: const CoordinatorState&, out: u8[>..]&
     }
 }
 
-fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) {
+fn append_prom_target_health_and_drain(st: const CoordinatorState&, out: u8[>..]&) {
     append_prom_header(
         out, "edge_target_health", "gauge", "Target health state (1 = healthy, 0 = unhealthy).",
     );
@@ -372,7 +382,9 @@ fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) 
             append_prom_target_i64(out, "edge_target_draining", p.name[..], p.target_ids[j][..], d_val);
         }
     }
+}
 
+fn append_prom_target_conn_and_rtt(st: const CoordinatorState&, out: u8[>..]&) {
     append_prom_header(
         out, "edge_target_active_conns", "gauge", "Current active connections to each upstream target.",
     );
@@ -380,10 +392,7 @@ fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) 
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             append_prom_target_i64(
-                out,
-                "edge_target_active_conns",
-                p.name[..],
-                p.target_ids[j][..],
+                out, "edge_target_active_conns", p.name[..], p.target_ids[j][..],
                 p.target_stats[j].active_conns,
             );
         }
@@ -396,14 +405,16 @@ fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) 
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             append_prom_target_u64(
-                out,
-                "edge_target_rtt_us",
-                p.name[..],
-                p.target_ids[j][..],
+                out, "edge_target_rtt_us", p.name[..], p.target_ids[j][..],
                 p.target_stats[j].last_rtt_us,
             );
         }
     }
+}
+
+fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) {
+    append_prom_target_health_and_drain(st, out);
+    append_prom_target_conn_and_rtt(st, out);
 }
 
 // Formats live gateway, pool, target, and certificate metrics in Prometheus text exposition 0.0.4 format.

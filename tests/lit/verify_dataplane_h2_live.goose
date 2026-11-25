@@ -1340,7 +1340,9 @@ fn push_test_snapshot_with_coord(
     out_coord: state::CoordinatorState&,
 ) {
     assert(state::init_coordinator_state(cfg, 1700000000, out_coord));
-    assert(state::upsert_sni_cert_storage(out_coord, "edge.local", cert_pem, key_pem, 0, true, false));
+    assert(state::upsert_sni_cert_storage(
+        out_coord, "edge.local", cert_pem, key_pem, 0, state::SniCertKind.DefaultListener,
+    ));
     snap_ver += 1;
     out_coord.config_version = snap_ver;
     var snap = state::RuntimeSnapshot { .. };

@@ -780,32 +780,42 @@ fn unpack_h2_slab_chain(w: const WorkerRuntime&, head: i32, out: u8[>..]&) {
     }
 }
 
-fn rebuild_h2_retry_up_head_slabs(
-    w:             WorkerRuntime&,
-    new_tgt:       const proxy::UpstreamTarget&,
-    preserve_host: bool,
-    stream:        H2StreamSlot&,
+fn unpack_and_parse_slab_up_head(
+    w:          const WorkerRuntime&,
+    head_slab:  i32,
+    raw:        u8[>..]&,
+    out_method: u8[..16]&,
+    out_uri:    u8[>..]&,
+    out_hdrs:   http::HeaderMap&,
+    out_arena:  http::OverflowArena&,
 ) -> bool {
-    guard !preserve_host else { return true; }
-    var raw: u8[>..] = [];
-    defer {
-        core::secure_zeroize_slice(raw[..]);
-        raw.clear();
-    };
-    unpack_h2_slab_chain(w, stream.up_head_head_slab, raw);
+    out_uri.clear();
+    unpack_h2_slab_chain(w, head_slab, raw);
     let crlf = core::find_crlf(raw[..]);
     guard crlf > 0 else { return false; }
     let method, after_m, ok_m = raw[..crlf].split_once_byte(' ');
     let uri, _, ok_u = after_m.split_once_byte(' ');
-    guard ok_m && ok_u && method.len > 0 && uri.len > 0 else { return false; }
-
-    var hdrs = http::HeaderMap { .. };
-    var arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(arena);
-    guard http::parse_request_headers_with_overflow(raw[..], hdrs, arena, false) ==
-        http::HeaderParseError.None else {
+    guard ok_m && ok_u && method.len > 0 && uri.len > 0 && out_method.try_set(method) else {
         return false;
     }
+    out_uri.append(uri);
+    return http::parse_request_headers_with_overflow(raw[..], out_hdrs, out_arena, false) ==
+        http::HeaderParseError.None;
+}
+
+fn commit_slab_retry_up_head(
+    w:             WorkerRuntime&,
+    new_tgt:       const proxy::UpstreamTarget&,
+    preserve_host: bool,
+    method:        const u8[:],
+    uri:           const u8[:],
+    hdrs:          http::HeaderMap&,
+    arena:         http::OverflowArena&,
+    head_slab:     i32&,
+    tail_slab:     i32&,
+    bytes:         i64&,
+) -> bool {
+    guard !preserve_host else { return true; }
     var host_buf: u8[..160] = [];
     guard proxy_internal::format_upstream_authority(new_tgt.host[..], new_tgt.port, false, host_buf) else {
         return false;
@@ -825,12 +835,10 @@ fn rebuild_h2_retry_up_head_slabs(
     var n_tail:  i32 = -1;
     var n_bytes: i64 = 0;
     guard h2_slab_append(w, n_head, n_tail, n_bytes, new_wire[..]) else { return false; }
-    free_h2_slab_chain(
-        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
-    );
-    stream.up_head_head_slab = n_head;
-    stream.up_head_tail_slab = n_tail;
-    stream.up_head_bytes = n_bytes;
+    free_h2_slab_chain(w, head_slab, tail_slab, bytes);
+    head_slab = n_head;
+    tail_slab = n_tail;
+    bytes = n_bytes;
     return true;
 }
 
@@ -847,22 +855,44 @@ fn select_h2_retry_target(
     let pool_cfg .= snap.pools[stream.pool_idx];
     let route_cfg .= snap.routes[stream.route_idx];
     let worker_cap = calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
-    var sel_cluster = pool_cfg.cluster;
-    for i in sel_cluster.targets.len {
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
-        if (stream.tried_target_mask & bit) != 0 {
-            sel_cluster.targets[i].is_healthy = false;
-        }
+    var sel_cluster = proxy::UpstreamCluster { .. };
+    guard init_masked_retry_cluster(
+        pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
+    ) else {
+        return false;
     }
-    mask_saturated_targets(sel_cluster, worker_cap);
-    guard has_selectable_target(sel_cluster, worker_cap) else { return false; }
 
-    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, stream.req_method[..]);
+    var raw:     u8[>..]  = [];
+    var m_buf:   u8[..16] = [];
+    var uri_buf: u8[>..]  = [];
+    var hdrs = http::HeaderMap { .. };
+    var arena = http::OverflowArena { .. };
+    defer {
+        core::secure_zeroize_slice(raw[..]);
+        raw.clear();
+        uri_buf.clear();
+        http::reset_overflow_arena(arena);
+    };
+    guard unpack_and_parse_slab_up_head(
+        w, stream.up_head_head_slab, raw, m_buf, uri_buf, hdrs, arena,
+    ) else {
+        return false;
+    }
+    var peer_ip: u8[..64] = [];
+    if stream.conn_idx >= 0 && stream.conn_idx < w.conns.len && w.conns[stream.conn_idx].in_use {
+        let _ = peer_ip.try_set(w.conns[stream.conn_idx].client_ip[..]);
+    }
+    var hash_key: u8[..256] = [];
+    build_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
+
+    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
     guard ok_sel && new_idx >= 0 && new_idx < pool_cfg.cluster.targets.len else {
         return false;
     }
-    guard rebuild_h2_retry_up_head_slabs(
-        w, pool_cfg.cluster.targets[new_idx], route_cfg.preserve_host, stream,
+    guard commit_slab_retry_up_head(
+        w, pool_cfg.cluster.targets[new_idx], route_cfg.preserve_host,
+        m_buf[..], uri_buf[..], hdrs, arena,
+        stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
     ) else {
         proxy::release_upstream_connection(sel_cluster, new_idx);
         return false;
@@ -1694,15 +1724,13 @@ fn finish_h2_stream_relay(
     now_ns:     u64,
 ) {
     let stream .= w.h2_streams[stream_idx];
-    if !stream.indices_orphaned {
-        let live_after = worker_live_target_conns(w, stream.pool_idx, stream.target_idx);
-        emit_slot_telemetry(
-            w, stream.pool_idx, stream.target_idx, stream.req_start_ns,
-            stream.last_resp_status, TelemetryOutcomeFlag.Normal, live_after, now_ns,
-        );
-    }
+    let p_idx = stream.pool_idx;
+    let t_idx = stream.target_idx;
+    let orphaned = stream.indices_orphaned;
+    let rstart = stream.req_start_ns;
+    let sc = stream.last_resp_status;
     let can_pool = stream.upstream_keep_alive
-        && !stream.indices_orphaned
+        && !orphaned
         && !stream.has_upstream_tls
         && !stream.upstream_use_tls
         && stream.req_end_seen
@@ -1722,6 +1750,14 @@ fn finish_h2_stream_relay(
         UpstreamEndMode.CloseSocket
     };
     close_h2_stream_slot(w, snap, stream_idx, end_mode, now_ns);
+    if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
+       t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
+        proxy::record_upstream_success(snap.pools[p_idx].cluster, t_idx);
+        let live_after = worker_live_target_conns(w, p_idx, t_idx);
+        emit_slot_telemetry(
+            w, p_idx, t_idx, rstart, sc, TelemetryOutcomeFlag.Normal, live_after, now_ns,
+        );
+    }
 }
 
 fn pump_h2_relay_resp_phase(

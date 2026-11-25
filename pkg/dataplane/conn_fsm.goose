@@ -1195,6 +1195,39 @@ fn pump_tls_feed_loop(
     return true;
 }
 
+fn pump_tls_established_rx(
+    fd:           i64,
+    ep:           tls::TlsEndpoint&,
+    app_rx:       u8[..16384]&,
+    tls_rx:       u8[..16384]&,
+    tls_tx:       u8[..20480]&,
+    eof_flag:     bool&,
+    feed_stalled: bool&,
+    more_in:      bool&,
+) -> bool {
+    var drained = false;
+    for pass in 4 {
+        if pass > 0 {
+            guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag, feed_stalled) else { return false; };
+            guard drain_tls_to_wire_buf(ep, tls_tx) else { return false; };
+        }
+        let app_before = app_rx.len;
+        guard read_tls_app_into_rx(ep, app_rx, eof_flag, more_in) else { return false; };
+        drained = app_rx.len > app_before;
+        if more_in || tls_rx.len == 0 || !drained || app_rx.len >= app_rx.cap {
+            break;
+        }
+        if !feed_stalled {
+            more_in = true;
+            return true;
+        }
+    }
+    if !more_in && tls_rx.len > 0 && (!feed_stalled || drained) {
+        more_in = true;
+    }
+    return true;
+}
+
 fn pump_tls_side_rx(
     fd:       i64,
     ep:       tls::TlsEndpoint&,
@@ -1211,11 +1244,9 @@ fn pump_tls_side_rx(
         more_in = tls_rx.len > 0 && !feed_stalled;
         return true;
     }
-    guard read_tls_app_into_rx(ep, app_rx, eof_flag, more_in) else { return false; };
-    if tls_rx.len > 0 && !feed_stalled {
-        more_in = true;
-    }
-    return true;
+    return pump_tls_established_rx(
+        fd, ep, app_rx, tls_rx, tls_tx, eof_flag, feed_stalled, more_in,
+    );
 }
 
 fn pump_client_rx(slot: ConnSlot&) -> bool {

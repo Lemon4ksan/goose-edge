@@ -85,8 +85,14 @@ matching `control.bearer_token`. The `/healthz` endpoint requires no token.
 - `GET /_lb/status`: Returns JSON status with `config_version`, pools, and
   target health state.
 - `POST /_lb/reload`: Atomically applies a JSON body or the on-disk config file
-  when empty. Invalid configs return `400 Bad Request` and leave active traffic
-  unaffected.
+  when empty (`apply_env_overrides` runs for both paths). Hot reloads update
+  `pools`, `routes`, `runtime`, `sni_certs`, and listener flags (`enable_h2`,
+  `enable_h3`, `redirect_to_https`, TLS credentials) cleanly for active clients.
+  Changes to boot-pinned listener sockets (`listeners` count, `bind_host`,
+  `bind_port`, `protocol`) return `409 Conflict`. Changes to `control`
+  (`bind_host`, `bind_port`, `bearer_token`, `tls`) or `acme` (`enabled`,
+  `domains`, `directory_url`, `storage_dir`) also return `409 Conflict`.
+  Invalid configs return `400 Bad Request` and keep active traffic unaffected.
 - `POST /_lb/pools/<pool>/targets`: Registers a target JSON object (`id`,
   `host`, `port`, `weight`).
 - `POST /_lb/pools/<pool>/targets/<id>/drain`: Marks a target for drain so new

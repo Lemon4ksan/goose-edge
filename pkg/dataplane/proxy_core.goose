@@ -215,9 +215,6 @@ fn sync_selected_cluster_state(
     for &t, i in dst.targets {
         if i < src.targets.len {
             t.wrr_current_weight = src.targets[i].wrr_current_weight;
-            t.health_state = src.targets[i].health_state;
-            t.is_healthy = src.targets[i].is_healthy;
-            t.ejected_until_ms = src.targets[i].ejected_until_ms;
         }
     }
     if t_idx >= 0 && t_idx < dst.targets.len && t_idx < src.targets.len {
@@ -281,6 +278,41 @@ fn clone_spill_header_map(
         guard http::append_header_spill(dst_hdrs, dst_arena, sn, sv) else { return false; }
     }
     return true;
+}
+
+fn init_masked_retry_cluster(
+    pool_cfg:          const state::SnapshotPool&,
+    tried_target_mask: u16,
+    worker_cap:        i32,
+    out_cluster:       proxy::UpstreamCluster&,
+) -> bool {
+    out_cluster = pool_cfg.cluster;
+    for i in out_cluster.targets.len {
+        let bit = core::shl_sat_u64(1, i as u32) as u16;
+        if (tried_target_mask & bit) != 0 {
+            out_cluster.targets[i].is_healthy = false;
+        }
+    }
+    mask_saturated_targets(out_cluster, worker_cap);
+    return has_selectable_target(out_cluster, worker_cap);
+}
+
+fn build_retry_hash_key(
+    pool_cfg: const state::SnapshotPool&,
+    peer_ip:  const u8[:],
+    uri:      const u8[:],
+    hdrs:     const http::HeaderMap&,
+    arena:    const http::OverflowArena&,
+    out_key:  u8[..256]&,
+) {
+    out_key.clear();
+    guard pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
+    let _ = router::extract_hash_key(pool_cfg.hash_key, peer_ip, uri, hdrs, out_key);
+    let has_spill = arena.spill_raw.len > 0 || arena.spill_entries.len > 0;
+    if out_key.len == 0 && has_spill && pool_cfg.hash_key.kind == config::HashKeyKind.Header {
+        let hv = http::get_header_spill(hdrs, arena, pool_cfg.hash_key.param[..]);
+        let _ = out_key.try_set(hv);
+    }
 }
 
 fn resolve_route_hash_key(
@@ -526,6 +558,13 @@ fn evaluate_request_core_spill(
     let altsvc = altsvc_buf[..];
 
     var norm_host: u8[..255] = [];
+    guard !head.method[..].eq_ascii_fold("CONNECT") else {
+        emit_error_decision(
+            out_dec, rfc::STATUS_METHOD_NOT_ALLOWED, "connect method not allowed", false,
+            via_name, 0, altsvc,
+        );
+        return true;
+    }
     guard head.method.len > 0 &&
           is_valid_request_uri(head.uri[..]) &&
           router::normalize_host_header(head.host[..], norm_host) else {

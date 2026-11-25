@@ -1272,26 +1272,31 @@ fn close_test_h3_client(c: TestH3Client&) {
     }
 }
 
+fn cli_install_level_secrets(
+    c:     TestH3Client&,
+    sec:   const tls::QuicTlsSecrets&,
+    is_hs: bool,
+) {
+    if sec.has_read {
+        let rx_s = sec.read_secret[..sec.hash_len];
+        assert(quic::install_tls_secret(c.conn, sec.level, true, rx_s, sec.cipher_suite));
+        if is_hs { c.hs_installed_rx = true; }
+    }
+    if sec.has_write {
+        let tx_s = sec.write_secret[..sec.hash_len];
+        assert(quic::install_tls_secret(c.conn, sec.level, false, tx_s, sec.cipher_suite));
+        if is_hs { c.hs_installed_tx = true; }
+    }
+    if !is_hs { c.app_installed = true; }
+}
+
 fn cli_pull_tls_secrets(c: TestH3Client&) {
     var sec = tls::QuicTlsSecrets { .. };
     while tls::quic_tls_client_take_secrets(c.tls_cli, sec) {
         if sec.level == tls::QuicTlsLevel.Handshake {
-            if sec.has_read {
-                assert(quic::install_tls_secret(c.conn, sec.level, true, sec.read_secret[..sec.hash_len], sec.cipher_suite));
-                c.hs_installed_rx = true;
-            }
-            if sec.has_write {
-                assert(quic::install_tls_secret(c.conn, sec.level, false, sec.write_secret[..sec.hash_len], sec.cipher_suite));
-                c.hs_installed_tx = true;
-            }
+            cli_install_level_secrets(c, sec, true);
         } else if sec.level == tls::QuicTlsLevel.Application {
-            if sec.has_read {
-                assert(quic::install_tls_secret(c.conn, sec.level, true, sec.read_secret[..sec.hash_len], sec.cipher_suite));
-            }
-            if sec.has_write {
-                assert(quic::install_tls_secret(c.conn, sec.level, false, sec.write_secret[..sec.hash_len], sec.cipher_suite));
-            }
-            c.app_installed = true;
+            cli_install_level_secrets(c, sec, false);
         }
     }
 }
@@ -1368,6 +1373,45 @@ fn cli_process_h3_uni_stream(c: TestH3Client&, s_idx: i64) {
     }
 }
 
+fn cli_handle_h3_headers_frame(c: TestH3Client&, s: TestH3CliStream&, pay: const u8[:]) {
+    var pseudo = http3::PseudoHeaders { .. };
+    var hdrs = http::HeaderMap { .. };
+    var arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(arena);
+    let qerr = http3::decode_or_track_blocked_qpack_to_map_spill(
+        c.qpack, s.stream_id, pay, pseudo, hdrs, arena, 65535,
+    );
+    assert(qerr == http3::QpackError.None);
+    s.status = pseudo.status;
+    if pseudo.status >= 100 && pseudo.status < 200 {
+        s.interim_status = pseudo.status;
+        let lk = http::get_header_spill(hdrs, arena, "link");
+        if lk.len > 0 { let _ = s.interim_link.try_set(lk); }
+    } else if pseudo.status >= 200 {
+        s.head_done = true;
+        let av = http::get_header_spill(hdrs, arena, "alt-svc");
+        if av.len > 0 { let _ = s.alt_svc.try_set(av); }
+        if http::get_header_spill(hdrs, arena, "x-secret-hop").len > 0 {
+            s.x_secret_seen = true;
+        }
+        s.x_big_resp_len = http::get_header_spill(hdrs, arena, "x-big-resp").len;
+    }
+}
+
+fn cli_handle_h3_data_frame(s: TestH3CliStream&, pay: const u8[:]) {
+    for bi in pay.len {
+        if pay[bi] != pattern_byte_at(s.body_len + bi) {
+            s.body_match = false;
+        }
+    }
+    s.body_len += pay.len;
+    let avail = core::sub_sat_i64(s.body.cap, s.body.len);
+    let take = min(pay.len, avail);
+    if take > 0 {
+        assert(s.body.try_append(pay[..take]));
+    }
+}
+
 fn cli_process_h3_bidi_stream(c: TestH3Client&, s_idx: i64) {
     let s .= c.streams[s_idx];
     while s.h3_rx.len > 0 {
@@ -1377,38 +1421,9 @@ fn cli_process_h3_bidi_stream(c: TestH3Client&, s_idx: i64) {
         if s.h3_rx.len < total { break; }
         let pay = s.h3_rx[(fhdr.header_len as i64)..total];
         if fhdr.frame_type == rfc::H3_FRAME_HEADERS {
-            var pseudo = http3::PseudoHeaders { .. };
-            var hdrs = http::HeaderMap { .. };
-            var arena = http::OverflowArena { .. };
-            defer http::reset_overflow_arena(arena);
-            let qerr = http3::decode_or_track_blocked_qpack_to_map_spill(
-                c.qpack, s.stream_id, pay, pseudo, hdrs, arena, 65535,
-            );
-            assert(qerr == http3::QpackError.None);
-            s.status = pseudo.status;
-            if pseudo.status >= 100 && pseudo.status < 200 {
-                s.interim_status = pseudo.status;
-                let lk = http::get_header_spill(hdrs, arena, "link");
-                if lk.len > 0 { let _ = s.interim_link.try_set(lk); }
-            } else if pseudo.status >= 200 {
-                s.head_done = true;
-                let av = http::get_header_spill(hdrs, arena, "alt-svc");
-                if av.len > 0 { let _ = s.alt_svc.try_set(av); }
-                if http::get_header_spill(hdrs, arena, "x-secret-hop").len > 0 {
-                    s.x_secret_seen = true;
-                }
-                s.x_big_resp_len = http::get_header_spill(hdrs, arena, "x-big-resp").len;
-            }
+            cli_handle_h3_headers_frame(c, s, pay);
         } else if fhdr.frame_type == rfc::H3_FRAME_DATA {
-            for bi in pay.len {
-                if pay[bi] != pattern_byte_at(s.body_len + bi) {
-                    s.body_match = false;
-                }
-            }
-            s.body_len += pay.len;
-            if s.body.len + pay.len <= s.body.cap {
-                assert(s.body.try_append(pay));
-            }
+            cli_handle_h3_data_frame(s, pay);
         }
         s.h3_rx.compact_wire_buffer(total);
     }
@@ -1451,6 +1466,35 @@ fn cli_inspect_plain(c: TestH3Client&, plain: const u8[:]) {
     }
 }
 
+fn cli_pump_app_acks(c: TestH3Client&) {
+    guard c.need_app_ack && c.app_installed else { return; }
+    c.need_app_ack = false;
+    var plain: u8[..512] = [];
+    if c.conn.app_space.recv_ranges.len > 0 {
+        let ack, ok_a = quic::build_ack_frame(c.conn.app_space.recv_ranges, 0);
+        if ok_a { assert(quic::encode_ack_frame(ack, plain)); }
+    }
+    if c.total_stream_rx + 131072 > c.max_data_limit {
+        c.max_data_limit = c.total_stream_rx + 262144;
+        if c.max_data_limit > c.conn.flow_ctrl.max_data_local {
+            c.conn.flow_ctrl.max_data_local = c.max_data_limit;
+        }
+        assert(quic::encode_max_data_frame(c.max_data_limit, plain));
+    }
+    for &s in c.streams {
+        guard s.consumed + 65536 > s.fc_limit else { continue; }
+        s.fc_limit = s.consumed + 131072;
+        let st_i, ok_st = quic::find_stream(c.conn.stream_table, s.stream_id);
+        if ok_st && s.fc_limit > c.conn.stream_table.streams[st_i].recv_max_data {
+            c.conn.stream_table.streams[st_i].recv_max_data = s.fc_limit;
+        }
+        let _ = quic::encode_max_stream_data_frame(s.stream_id, s.fc_limit, plain);
+    }
+    if plain.len > 0 {
+        cli_send_sealed_packet(c, quic::QuicHeaderType.OneRtt, plain[..]);
+    }
+}
+
 fn cli_pump_crypto_and_acks(c: TestH3Client&) {
     if c.conn.initial_crypto.buf.len > 0 {
         let st = tls::quic_tls_client_provide_crypto(
@@ -1489,33 +1533,18 @@ fn cli_pump_crypto_and_acks(c: TestH3Client&) {
             cli_send_sealed_packet(c, quic::QuicHeaderType.Handshake, plain[..]);
         }
     }
-    if c.need_app_ack && c.app_installed {
-        c.need_app_ack = false;
-        var plain: u8[..512] = [];
-        if c.conn.app_space.recv_ranges.len > 0 {
-            let ack, ok_a = quic::build_ack_frame(c.conn.app_space.recv_ranges, 0);
-            if ok_a { assert(quic::encode_ack_frame(ack, plain)); }
-        }
-        if c.total_stream_rx + 131072 > c.max_data_limit {
-            c.max_data_limit = c.total_stream_rx + 262144;
-            if c.max_data_limit > c.conn.flow_ctrl.max_data_local {
-                c.conn.flow_ctrl.max_data_local = c.max_data_limit;
-            }
-            assert(quic::encode_max_data_frame(c.max_data_limit, plain));
-        }
-        for &s in c.streams {
-            if s.consumed + 65536 > s.fc_limit {
-                s.fc_limit = s.consumed + 131072;
-                let st_i, ok_st = quic::find_stream(c.conn.stream_table, s.stream_id);
-                if ok_st && s.fc_limit > c.conn.stream_table.streams[st_i].recv_max_data {
-                    c.conn.stream_table.streams[st_i].recv_max_data = s.fc_limit;
-                }
-                let _ = quic::encode_max_stream_data_frame(s.stream_id, s.fc_limit, plain);
-            }
-        }
-        if plain.len > 0 {
-            cli_send_sealed_packet(c, quic::QuicHeaderType.OneRtt, plain[..]);
-        }
+    cli_pump_app_acks(c);
+}
+
+fn cli_maybe_adopt_scid(c: TestH3Client&, htype: quic::QuicHeaderType, rem: const u8[:]) {
+    guard !c.adopted_scid else { return; }
+    guard htype == quic::QuicHeaderType.Initial || htype == quic::QuicHeaderType.Handshake else { return; }
+    let ph, ok_ph = quic_internal::parse_quic_long_header(
+        rem, rem[0], quic_internal::QuicHeaderOptions { is_masked: true, .. },
+    );
+    if ok_ph && ph.scid.len > 0 {
+        assert(c.conn.dcid.try_set(ph.scid[..]));
+        c.adopted_scid = true;
     }
 }
 
@@ -1536,15 +1565,7 @@ fn h3_cli_pump(c: TestH3Client&) {
             var htype = quic::QuicHeaderType.OneRtt;
             let cons, res = quic::process_coalesced_packet(c.conn, rem, nr, now_us, ack, plain, htype);
             if !res.handled || cons <= 0 { break; }
-            if !c.adopted_scid && (htype == quic::QuicHeaderType.Initial || htype == quic::QuicHeaderType.Handshake) {
-                let ph, ok_ph = quic_internal::parse_quic_long_header(
-                    rem, rem[0], quic_internal::QuicHeaderOptions { is_masked: true, .. },
-                );
-                if ok_ph && ph.scid.len > 0 {
-                    assert(c.conn.dcid.try_set(ph.scid[..]));
-                    c.adopted_scid = true;
-                }
-            }
+            cli_maybe_adopt_scid(c, htype, rem);
             if htype == quic::QuicHeaderType.Handshake && res.needs_ack { c.need_hs_ack = true; }
             if htype == quic::QuicHeaderType.OneRtt && res.needs_ack { c.need_app_ack = true; }
             if plain.len > 0 { cli_inspect_plain(c, plain[..]); }
@@ -2192,6 +2213,201 @@ fn verify_multiworker_h3_gateway(
     assert(thread_wait(gw_tid));
 }
 
+fn run_h3_big_hdrs_eof_and_reset_phase(
+    ca:          TestH3Client&,
+    cb:          TestH3Client&,
+    sse_open_tx: const core::SpscRing&,
+    w_stop_tx:   const core::SpscRing&,
+    w_live_tx:   const core::SpscRing&,
+    coord_v2:    state::CoordinatorState&,
+    del_cmd:     const state::ControlCmd&,
+    del_rep:     state::ControlReply&,
+) {
+    var big_req_val: u8[>..] = [];
+    for _ in H3_BIG_HDR_LEN { big_req_val.push('p'); }
+    h3_cli_send_request(ca, 12, "GET", "a.example.test", "/big-resp-hdrs", "x-big-req", big_req_val[..], true);
+    let s12_idx = find_or_add_cli_stream(ca, 12);
+    pump_clients_until(ca, cb, s12_idx, 0);
+    assert(ca.streams[s12_idx].status == 200 && ca.streams[s12_idx].body[..] == "bighead");
+    assert(!ca.streams[s12_idx].x_secret_seen && ca.streams[s12_idx].x_big_resp_len == H3_BIG_HDR_LEN);
+
+    h3_cli_send_request(ca, 16, "GET", "a.example.test", "/eof-early", "", "", true);
+    let s16_idx = find_or_add_cli_stream(ca, 16);
+    pump_clients_until(ca, cb, s16_idx, 0);
+    assert(ca.streams[s16_idx].status == 502);
+
+    h3_cli_send_request(ca, 20, "GET", "a.example.test", "/sse", "", "", true);
+    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 1);
+    h3_cli_send_reset(ca, 20, rfc::H3_ERR_REQUEST_CANCELLED);
+    let dl_rst = wait_deadline_ns(3000);
+    var zeroed = false;
+    while core::as_nanos(core::monotonic_now()) < dl_rst {
+        h3_cli_pump(ca);
+        if query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 0 {
+            zeroed = true;
+            break;
+        }
+        core::sleep(core::millis(5));
+    }
+    assert(zeroed);
+    assert(state::apply_control_cmd(coord_v2, del_cmd, 0, 1002, del_rep));
+    assert(del_rep.status_code == 200);
+}
+
+fn finish_h3_multiplex_streams(
+    ca:          TestH3Client&,
+    cb:          TestH3Client&,
+    s8_idx:      i64,
+    post_body:   const u8[:],
+    sse_free_tx: const core::SpscRing&,
+    w_stop_tx:   const core::SpscRing&,
+    w_live_tx:   const core::SpscRing&,
+) {
+    h3_cli_send_data_paced(ca, 4, post_body[16384..], true);
+    assert(state::spsc_send_framed_msg(sse_free_tx, H3_TAG_SSE_FREE, "go"));
+    let s0_idx = find_or_add_cli_stream(ca, 0);
+    let s4_idx = find_or_add_cli_stream(ca, 4);
+    pump_clients_until(ca, cb, s0_idx, 0);
+    pump_clients_until(ca, cb, s4_idx, 0);
+    pump_clients_until(ca, cb, s8_idx, 0);
+    assert(ca.streams[s0_idx].status == 200 && ca.streams[s0_idx].body[..] == "alpha");
+    assert(core::contains(ca.streams[s0_idx].alt_svc[..], "h3=\":"));
+    assert(ca.streams[s4_idx].status == 200 && ca.streams[s4_idx].body[..] == "ok:66560");
+    assert(ca.streams[s8_idx].body[..] == "data: tick-1\n\ndata: tick-2\n\n");
+    let telem_max_act = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_TELEM);
+    assert(telem_max_act >= 0 && telem_max_act <= 4);
+}
+
+fn build_h3_pattern_body(n_bytes: i64) -> u8[>..] {
+    var out: u8[>..] = [];
+    for i in n_bytes { out.push(pattern_byte_at(i)); }
+    return out;
+}
+
+fn run_h3_multiplex_and_reload_phase(
+    ca:          TestH3Client&,
+    cb:          TestH3Client&,
+    tcp_port:    u16,
+    udp_port:    u16,
+    up_port:     u16,
+    bad_port:    u16,
+    tls_up_port: u16,
+    rst_port:    u16,
+    ca_a_der:    const u8[:],
+    def_cert_p:  const u8[:],
+    def_key_p:   const u8[:],
+    cert_a_pem:  const u8[:],
+    key_a_pem:   const u8[:],
+    cert_b_pem:  const u8[:],
+    key_b_pem:   const u8[:],
+    sse_open_tx: const core::SpscRing&,
+    sse_free_tx: const core::SpscRing&,
+    w_stop_tx:   const core::SpscRing&,
+    w_live_tx:   const core::SpscRing&,
+    snap_tx:     const core::SpscRing&,
+    coord:       state::CoordinatorState&,
+) {
+    h3_cli_send_request(ca, 0, "GET", "a.example.test", "/get-a", "", "", true);
+    h3_cli_send_request(ca, 4, "POST", "a.example.test", "/post-64k", "", "", false);
+    let post_body = build_h3_pattern_body(H3_TEST_POST_LEN);
+    h3_cli_send_data_paced(ca, 4, post_body[..16384], false);
+    h3_cli_send_request(ca, 8, "GET", "a.example.test", "/sse", "", "", true);
+
+    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
+    let s8_idx = find_or_add_cli_stream(ca, 8);
+    pump_clients_until(ca, cb, s8_idx, 1);
+    assert(ca.streams[s8_idx].status == 200 && ca.streams[s8_idx].body[..] == "data: tick-1\n\n");
+
+    let live_during_sse = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY);
+    assert(live_during_sse >= 1);
+    var del_cmd = state::ControlCmd { req_id: 1, op: state::ControlOp.DeleteTarget, .. };
+    assert(del_cmd.pool_name.try_set("up-pool") && del_cmd.target_id.try_set("up-1"));
+    var del_rep = state::ControlReply { .. };
+    assert(!state::apply_control_cmd(coord, del_cmd, live_during_sse as i32, 1001, del_rep));
+    assert(del_rep.status_code == 409);
+
+    h3_cli_send_request(cb, 0, "GET", "b.example.test", "/get-a", "", "", true);
+    let cb0 = find_or_add_cli_stream(cb, 0);
+    pump_clients_until(ca, cb, cb0, 2);
+    assert(cb.streams[cb0].status == 200 && cb.streams[cb0].body[..] == "alpha");
+    verify_concurrent_tcp_tls_get(tcp_port, ca_a_der);
+
+    var coord_v2 = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_v2);
+    init_h3_coordinator(
+        udp_port, up_port, bad_port, tls_up_port, rst_port, 0, def_cert_p, def_key_p,
+        cert_a_pem, key_a_pem, cert_b_pem, key_b_pem, "route-renamed", true, coord_v2,
+    );
+    coord_v2.config_version = 2;
+    push_h3_snapshot(coord_v2, snap_tx);
+    core::sleep(core::millis(20));
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) >= 1);
+
+    finish_h3_multiplex_streams(
+        ca, cb, s8_idx, post_body[..], sse_free_tx, w_stop_tx, w_live_tx,
+    );
+    run_h3_big_hdrs_eof_and_reset_phase(
+        ca, cb, sse_open_tx, w_stop_tx, w_live_tx, coord_v2, del_cmd, del_rep,
+    );
+}
+
+fn run_h3_drain_and_disable_checks(
+    ca:          TestH3Client&,
+    cb:          TestH3Client&,
+    udp_port:    u16,
+    up_port:     u16,
+    bad_port:    u16,
+    tls_up_port: u16,
+    rst_port:    u16,
+    def_cert_p:  const u8[:],
+    def_key_p:   const u8[:],
+    cert_a_pem:  const u8[:],
+    key_a_pem:   const u8[:],
+    cert_b_pem:  const u8[:],
+    key_b_pem:   const u8[:],
+    w_stop_tx:   const core::SpscRing&,
+    w_live_tx:   const core::SpscRing&,
+    snap_tx:     const core::SpscRing&,
+) {
+    var coord_v3 = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_v3);
+    init_h3_coordinator(
+        udp_port, up_port, bad_port, tls_up_port, rst_port, bad_port, def_cert_p, def_key_p,
+        cert_a_pem, key_a_pem, cert_b_pem, key_b_pem, "route-reindexed", true, coord_v3,
+    );
+    coord_v3.config_version = 3;
+    push_h3_snapshot(coord_v3, snap_tx);
+    core::sleep(core::millis(20));
+    h3_cli_send_request(ca, 60, "GET", "a.example.test", "/get-a", "", "", true);
+    let s60 = pump_client_stream_fin(ca, 60);
+    assert(ca.streams[s60].status == 200 && ca.streams[s60].body[..] == "alpha");
+
+    coord_v3.is_draining = true;
+    coord_v3.config_version = 4;
+    push_h3_snapshot(coord_v3, snap_tx);
+    pump_clients_until(ca, cb, 0, 3);
+    assert(cb.goaway_seen);
+
+    core::sleep(core::millis(80));
+    h3_cli_pump(ca);
+    h3_cli_pump(cb);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 0);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
+
+    var coord_v5 = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_v5);
+    init_h3_coordinator(
+        udp_port, up_port, bad_port, tls_up_port, rst_port, 0, def_cert_p, def_key_p,
+        cert_a_pem, key_a_pem, cert_b_pem, key_b_pem, "route-noh3", false, coord_v5,
+    );
+    coord_v5.config_version = 5;
+    push_h3_snapshot(coord_v5, snap_tx);
+    core::sleep(core::millis(20));
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_IDLE_CHK) > 0);
+}
+
 fn main() {
     let _ = make_dir("build");
     let def_cert_path = "build/test_h3_default.crt";
@@ -2287,29 +2503,16 @@ fn main() {
     };
 
     let up_tid = thread_spawn(run_mock_upstream_loop, MockServerArgs {
-        listen_fd:   up_fd,
-        rst_fd:      rst_up_fd,
-        sse_open_tx: sse_open_tx,
-        sse_free_rx: sse_free_tx,
-        rst_kill_rx: rst_kill_tx,
-        rst_ack_tx:  rst_ack_tx,
-        stop_rx:     up_stop_tx,
+        listen_fd:   up_fd, rst_fd: rst_up_fd, sse_open_tx: sse_open_tx,
+        sse_free_rx: sse_free_tx, rst_kill_rx: rst_kill_tx, rst_ack_tx: rst_ack_tx, stop_rx: up_stop_tx,
     });
     var tls_args = MockTlsServerArgs { listen_fd: tls_up_fd, stop_rx: tls_stop_tx, .. };
-    assert(tls_args.cert_pem.try_set(cert_a_pem[..]));
-    assert(tls_args.key_pem.try_set(key_a_pem[..]));
+    assert(tls_args.cert_pem.try_set(cert_a_pem[..]) && tls_args.key_pem.try_set(key_a_pem[..]));
     let tls_up_tid = thread_spawn(run_mock_tls_up_loop, tls_args);
 
     var w_args = WorkerRunnerArgs {
-        tcp_fd:          tcp_fd,
-        udp_fd:          udp_fd,
-        snap_rx:         snap_tx,
-        stop_rx:         w_stop_tx,
-        live_tx:         w_live_tx,
-        enable_rst_hook: true,
-        rst_kill_tx:     rst_kill_tx,
-        rst_ack_rx:      rst_ack_tx,
-        ..
+        tcp_fd:  tcp_fd, udp_fd: udp_fd, snap_rx: snap_tx, stop_rx: w_stop_tx,
+        live_tx: w_live_tx, enable_rst_hook: true, rst_kill_tx: rst_kill_tx, rst_ack_rx: rst_ack_tx, ..
     };
     assert(w_args.up_ca_der.try_set(ca_a_der[..]));
     let w_tid = thread_spawn(run_h3_worker_loop, w_args);
@@ -2318,12 +2521,10 @@ fn main() {
     defer state::zeroize_coordinator_state(coord);
     init_h3_coordinator(
         udp_port, up_port, bad_port, tls_up_port, rst_port, 0, def_cert_path, def_key_path,
-        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-main", true, coord,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], "route-main", true, coord,
     );
     push_h3_snapshot(coord, snap_tx);
 
-    // 3. Connect dual-stack clients: IPv4 ECDSA fullchain + IPv6 "::1" RSA + default cert fallback.
     var ca = TestH3Client { .. };
     let od_a: u8[8] = [0xA1, 1, 2, 3, 4, 5, 6, 7];
     let sc_a: u8[4] = [0xB1, 1, 2, 3];
@@ -2341,162 +2542,33 @@ fn main() {
     let sc_c: u8[4] = [0xB3, 1, 2, 3];
     h3_cli_connect("127.0.0.1", "127.0.0.1", udp_port, "edge.local", def_cert_pem[..], od_c[..], sc_c[..], cc);
     defer close_test_h3_client(cc);
-
-    // Verify idle poll timeout does not busy-spin (never returns 0ms while idle).
     assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_IDLE_CHK) > 0);
 
-    // 4. Multiplex concurrently on Client A: GET /get-a (0), POST >64KiB /post-64k (4), live SSE /sse (8).
-    h3_cli_send_request(ca, 0, "GET", "a.example.test", "/get-a", "", "", true);
-    h3_cli_send_request(ca, 4, "POST", "a.example.test", "/post-64k", "", "", false);
-    var post_body: u8[>..] = [];
-    for i in H3_TEST_POST_LEN { post_body.push(pattern_byte_at(i)); }
-    h3_cli_send_data_paced(ca, 4, post_body[..16384], false);
-    h3_cli_send_request(ca, 8, "GET", "a.example.test", "/sse", "", "", true);
-
-    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
-    let s8_idx = find_or_add_cli_stream(ca, 8);
-    pump_clients_until(ca, cb, s8_idx, 1);
-    assert(ca.streams[s8_idx].status == 200 && ca.streams[s8_idx].body[..] == "data: tick-1\n\n");
-
-    // While H3 SSE is held open: verify Client B (IPv6 RSA) & concurrent TCP TLS H1 client & 409 drain + route-rename reload!
-    let live_during_sse = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY);
-    assert(live_during_sse >= 1);
-    var del_cmd = state::ControlCmd { req_id: 1, op: state::ControlOp.DeleteTarget, .. };
-    assert(del_cmd.pool_name.try_set("up-pool") && del_cmd.target_id.try_set("up-1"));
-    var del_rep = state::ControlReply { .. };
-    assert(!state::apply_control_cmd(coord, del_cmd, live_during_sse as i32, 1001, del_rep));
-    assert(del_rep.status_code == 409);
-
-    h3_cli_send_request(cb, 0, "GET", "b.example.test", "/get-a", "", "", true);
-    let cb0 = find_or_add_cli_stream(cb, 0);
-    pump_clients_until(ca, cb, cb0, 2);
-    assert(cb.streams[cb0].status == 200 && cb.streams[cb0].body[..] == "alpha");
-    verify_concurrent_tcp_tls_get(tcp_port, ca_a_der[..]);
-
-    var coord_v2 = state::CoordinatorState { .. };
-    defer state::zeroize_coordinator_state(coord_v2);
-    init_h3_coordinator(
-        udp_port, up_port, bad_port, tls_up_port, rst_port, 0, def_cert_path, def_key_path,
-        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-renamed", true, coord_v2,
+    run_h3_multiplex_and_reload_phase(
+        ca, cb, tcp_port, udp_port, up_port, bad_port, tls_up_port, rst_port,
+        ca_a_der[..], def_cert_path, def_key_path, cert_a_pem[..], key_a_pem[..],
+        cert_b_pem[..], key_b_pem[..], sse_open_tx, sse_free_tx, w_stop_tx, w_live_tx, snap_tx, coord,
     );
-    coord_v2.config_version = 2;
-    push_h3_snapshot(coord_v2, snap_tx);
-    core::sleep(core::millis(20));
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) >= 1);
-
-    // Complete POST >64KiB streaming body after route-rename reload, then release SSE tick-2.
-    h3_cli_send_data_paced(ca, 4, post_body[16384..], true);
-    assert(state::spsc_send_framed_msg(sse_free_tx, H3_TAG_SSE_FREE, "go"));
-    let s0_idx = find_or_add_cli_stream(ca, 0);
-    let s4_idx = find_or_add_cli_stream(ca, 4);
-    pump_clients_until(ca, cb, s0_idx, 0);
-    pump_clients_until(ca, cb, s4_idx, 0);
-    pump_clients_until(ca, cb, s8_idx, 0);
-    assert(ca.streams[s0_idx].status == 200 && ca.streams[s0_idx].body[..] == "alpha");
-    assert(core::contains(ca.streams[s0_idx].alt_svc[..], "h3=\":"));
-    assert(ca.streams[s4_idx].status == 200 && ca.streams[s4_idx].body[..] == "ok:66560");
-    assert(ca.streams[s8_idx].body[..] == "data: tick-1\n\ndata: tick-2\n\n");
-    let telem_max_act = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_TELEM);
-    assert(telem_max_act >= 0 && telem_max_act <= 4);
-
-    // 5. >8 KiB OverflowArena request & response headers + Connection-header hop-by-hop scrub.
-    var big_req_val: u8[>..] = [];
-    for _ in H3_BIG_HDR_LEN { big_req_val.push('p'); }
-    h3_cli_send_request(ca, 12, "GET", "a.example.test", "/big-resp-hdrs", "x-big-req", big_req_val[..], true);
-    let s12_idx = find_or_add_cli_stream(ca, 12);
-    pump_clients_until(ca, cb, s12_idx, 0);
-    assert(ca.streams[s12_idx].status == 200 && ca.streams[s12_idx].body[..] == "bighead");
-    assert(!ca.streams[s12_idx].x_secret_seen);
-    assert(ca.streams[s12_idx].x_big_resp_len == H3_BIG_HDR_LEN);
-
-    // 6. Premature upstream EOF before headers -> 502 Bad Gateway.
-    h3_cli_send_request(ca, 16, "GET", "a.example.test", "/eof-early", "", "", true);
-    let s16_idx = find_or_add_cli_stream(ca, 16);
-    pump_clients_until(ca, cb, s16_idx, 0);
-    assert(ca.streams[s16_idx].status == 502);
-
-    // 7. QUIC RESET_STREAM / STOP_SENDING clears active upstream target (409 -> close -> 200 OK).
-    h3_cli_send_request(ca, 20, "GET", "a.example.test", "/sse", "", "", true);
-    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 1);
-    h3_cli_send_reset(ca, 20, rfc::H3_ERR_REQUEST_CANCELLED);
-    let dl_rst = wait_deadline_ns(3000);
-    var zeroed = false;
-    while core::as_nanos(core::monotonic_now()) < dl_rst {
-        h3_cli_pump(ca);
-        if query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 0 {
-            zeroed = true;
-            break;
-        }
-        core::sleep(core::millis(5));
-    }
-    assert(zeroed);
-    assert(state::apply_control_cmd(coord_v2, del_cmd, 0, 1002, del_rep));
-    assert(del_rep.status_code == 200);
-
     verify_h3_resilience_scenarios(ca, cc, w_stop_tx, w_live_tx);
     verify_h3_keepalive_and_rst_failover(ca, w_stop_tx, w_live_tx);
-
-    // 10. Listener reindex reload keeps active H3 connection valid; GOAWAY + enable_h3=false close cleanly.
-    var coord_v3 = state::CoordinatorState { .. };
-    defer state::zeroize_coordinator_state(coord_v3);
-    init_h3_coordinator(
-        udp_port, up_port, bad_port, tls_up_port, rst_port, bad_port, def_cert_path, def_key_path,
-        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-reindexed", true, coord_v3,
+    run_h3_drain_and_disable_checks(
+        ca, cb, udp_port, up_port, bad_port, tls_up_port, rst_port, def_cert_path, def_key_path,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], w_stop_tx, w_live_tx, snap_tx,
     );
-    coord_v3.config_version = 3;
-    push_h3_snapshot(coord_v3, snap_tx);
-    core::sleep(core::millis(20));
-    h3_cli_send_request(ca, 60, "GET", "a.example.test", "/get-a", "", "", true);
-    let s60 = pump_client_stream_fin(ca, 60);
-    assert(ca.streams[s60].status == 200 && ca.streams[s60].body[..] == "alpha");
-
-    coord_v3.is_draining = true;
-    coord_v3.config_version = 4;
-    push_h3_snapshot(coord_v3, snap_tx);
-    pump_clients_until(ca, cb, 0, 3);
-    assert(cb.goaway_seen);
-
-    core::sleep(core::millis(80));
-    h3_cli_pump(ca);
-    h3_cli_pump(cb);
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 0);
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
-
-    var coord_v5 = state::CoordinatorState { .. };
-    defer state::zeroize_coordinator_state(coord_v5);
-    init_h3_coordinator(
-        udp_port, up_port, bad_port, tls_up_port, rst_port, 0, def_cert_path, def_key_path,
-        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-noh3", false, coord_v5,
-    );
-    coord_v5.config_version = 5;
-    push_h3_snapshot(coord_v5, snap_tx);
-    core::sleep(core::millis(20));
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
-    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_IDLE_CHK) > 0);
 
     assert(state::spsc_send_framed_msg(w_stop_tx, H3_TAG_STOP, "stop"));
     wait_spsc_tag(w_live_tx, H3_TAG_FINAL);
     assert(thread_wait(w_tid));
-
-    // 10b. Multi-stream (si > 0) h3_close_all_listeners teardown cleanly closes non-zero slots.
     verify_h3_multistream_teardown(
         up_port, bad_port, tls_up_port, def_cert_path, def_key_path,
-        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        trust_a_pem[..], sse_open_tx,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], trust_a_pem[..], sse_open_tx,
     );
-
-    // 11. Multi-worker (workers=2) full gateway binary path binds UDP once without EADDRINUSE.
     verify_multiworker_h3_gateway(up_port, def_cert_path, def_key_path, def_cert_pem[..]);
 
     assert(state::spsc_send_framed_msg(up_stop_tx, H3_TAG_STOP, "stop"));
     assert(thread_wait(up_tid));
     assert(state::spsc_send_framed_msg(tls_stop_tx, H3_TAG_STOP, "stop"));
     assert(thread_wait(tls_up_tid));
-
     net::tcp_close(rst_up_fd);
     net::tcp_close(tls_up_fd);
     net::tcp_close(tcp_fd);

@@ -33,7 +33,7 @@ fn is_valid_port_str(port_str: const u8[:]) -> bool {
 inline fn is_valid_domain_char(b: u8) -> bool {
     if b <= 0x20 || b >= 0x7F { return false; }
     return b != '/' && b != '\\' && b != '@' && b != '?' && b != '#' &&
-        b != '[' && b != ']' && b != ':';
+        b != '[' && b != ']' && b != ':' && b != '*';
 }
 
 fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
@@ -46,15 +46,13 @@ fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool
     }
     let ip, ok = core::parse_ip_addr(inner);
     guard ok && ip.family == core::IpFamily.V6 else { return false; }
-    guard inner.len <= out_host.cap else { return false; }
-    inner.to_lower_ascii(out_host);
-    return true;
+    return core::format_ip_addr(ip, out_host);
 }
 
 // Normalizes an HTTP `Host` header value by lowercasing ASCII, stripping
-// optional `:port`, stripping trailing dots, and unbracketing IPv6 literals.
-// Rejects empty hosts, invalid ports, whitespace/control chars, `/`, `@`, and
-// unbracketed IPv6 literals. Clears `out_host` on failure.
+// optional `:port`, stripping at most one trailing dot, and unbracketing IPv6
+// literals. Rejects empty hosts, invalid ports, whitespace/control chars, `/`,
+// `@`, `*`, double dots, and unbracketed IPv6 literals. Clears `out_host` on failure.
 //
 // Example:
 //   raw_host = "API.Example.COM.:443"
@@ -77,9 +75,10 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
         guard is_valid_port_str(raw_host[first_colon + 1..]) else { return false; }
     }
 
-    host_part = host_part.trim_end_byte('.');
+    let trimmed_host, _ = host_part.strip_suffix(".");
+    host_part = trimmed_host;
     guard host_part.len > 0 && host_part.len <= out_host.cap else { return false; }
-    guard host_part[0] != '.' else { return false; }
+    guard host_part[0] != '.' && host_part[host_part.len - 1] != '.' else { return false; }
 
     var prev_dot = false;
     for b in host_part {
@@ -163,6 +162,35 @@ fn rewrite_route_uri(
     return true;
 }
 
+inline fn is_valid_match_uri(uri: const u8[:]) -> bool {
+    guard uri.len > 0 && uri[0] == '/' else { return false; }
+    guard core::swar_find_ctl(uri) == uri.len && !uri.contains_byte(0x7F) else { return false; }
+    return !uri.contains_byte(' ') && !uri.contains_byte('#');
+}
+
+fn select_best_route_idx(
+    routes:    const config::RouteConfig[:],
+    norm_host: const u8[:],
+    path:      const u8[:],
+) -> i64 {
+    var best_idx:    i64 = -1;
+    var best_tier:   i32 = HOST_TIER_NONE;
+    var best_pfx_ln: i64 = -1;
+    for &rt, i in routes {
+        let tier = classify_host_match(rt.host[..], norm_host);
+        if tier == HOST_TIER_NONE || !matches_path_prefix(path, rt.path_prefix[..]) {
+            continue;
+        }
+        let pfx_len = rt.path_prefix.len;
+        if tier > best_tier || (tier == best_tier && pfx_len > best_pfx_ln) {
+            best_idx = i;
+            best_tier = tier;
+            best_pfx_ln = pfx_len;
+        }
+    }
+    return best_idx;
+}
+
 // Selects the highest-precedence matching route (exact host > wildcard `*.dom`
 // > `*`, then longest segment-aware `path_prefix`) and writes the rewritten
 // query-preserving URI into `out_match`. Leaves `out_match.pool_idx = -1`.
@@ -177,8 +205,7 @@ fn match_route(
     out_match: RouteMatch&,
 ) -> bool {
     reset_route_match(out_match);
-    guard uri.len > 0 && uri[0] == '/' else { return false; }
-    guard core::swar_find_ctl(uri) == uri.len && !uri.contains_byte(0x7F) else { return false; }
+    guard is_valid_match_uri(uri) else { return false; }
 
     var norm_host: u8[..255] = [];
     guard normalize_host_header(host_hdr, norm_host) else { return false; }
@@ -186,23 +213,7 @@ fn match_route(
     let path, query, has_query = uri.split_once_byte('?');
     guard path.len > 0 && path[0] == '/' else { return false; }
 
-    var best_idx:    i64 = -1;
-    var best_tier:   i32 = HOST_TIER_NONE;
-    var best_pfx_ln: i64 = -1;
-
-    for &rt, i in routes {
-        let tier = classify_host_match(rt.host[..], norm_host[..]);
-        if tier == HOST_TIER_NONE { continue; }
-        if !matches_path_prefix(path, rt.path_prefix[..]) { continue; }
-
-        let pfx_len = rt.path_prefix.len;
-        if tier > best_tier || (tier == best_tier && pfx_len > best_pfx_ln) {
-            best_idx = i;
-            best_tier = tier;
-            best_pfx_ln = pfx_len;
-        }
-    }
-
+    let best_idx = select_best_route_idx(routes, norm_host[..], path);
     guard best_idx >= 0 else { return false; }
     let winner .= routes[best_idx];
     guard rewrite_route_uri(path, query, has_query, winner.strip_prefix[..], out_match.rewritten_uri) else {

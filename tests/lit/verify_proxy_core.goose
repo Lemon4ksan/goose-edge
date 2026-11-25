@@ -26,18 +26,22 @@ fn make_route(
     return rt;
 }
 
+struct ListenerTestOpts {
+    redirect_to_https: bool = false,
+    acme_enabled:      bool = false,
+}
+
 fn make_listener(
-    name:              const u8[:],
-    port:              u16,
-    protocol:          config::ListenerProtocol,
-    redirect_to_https: bool,
-    acme_enabled:      bool,
+    name:     const u8[:],
+    port:     u16,
+    protocol: config::ListenerProtocol,
+    opts:     ListenerTestOpts = ListenerTestOpts { .. },
 ) -> config::ListenerConfig {
     var lst = config::ListenerConfig {
         bind_port:         port,
         protocol:          protocol,
-        redirect_to_https: redirect_to_https,
-        acme_enabled:      acme_enabled,
+        redirect_to_https: opts.redirect_to_https,
+        acme_enabled:      opts.acme_enabled,
         ..
     };
     assert(lst.name.try_set(name));
@@ -61,7 +65,13 @@ fn make_pool(
     return sp;
 }
 
-fn add_pool_target(sp: state::SnapshotPool&, id: const u8[:], host: const u8[:], port: u16, healthy: bool = true) {
+fn add_pool_target(
+    sp:      state::SnapshotPool&,
+    id:      const u8[:],
+    host:    const u8[:],
+    port:    u16,
+    healthy: bool = true,
+) {
     assert(proxy::add_upstream_target_tls(sp.cluster, host, port, 10, false, ""));
     let idx = sp.cluster.targets.len - 1;
     sp.cluster.targets[idx].is_healthy = healthy;
@@ -98,10 +108,12 @@ fn test_h1_request_head_parsing() {
     assert(dataplane::parse_http1_request_head("", 8192, "10.0.0.1", false, head, body_off) == 0);
     assert(dataplane::parse_http1_request_head("\r", 8192, "10.0.0.1", false, head, body_off) == 0);
     assert(dataplane::parse_http1_request_head("\r\n", 8192, "10.0.0.1", false, head, body_off) == 0);
-    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: a\r\n", 8192, "10.0.0.1", false, head, body_off) == 0);
+    let partial_h1: const u8[:] = "GET / HTTP/1.1\r\nHost: a\r\n";
+    assert(dataplane::parse_http1_request_head(partial_h1, 8192, "10.0.0.1", false, head, body_off) == 0);
 
     // Malformed preambles return -1 (400).
-    assert(dataplane::parse_http1_request_head(" GET / HTTP/1.1\r\nHost: a\r\n\r\n", 8192, "10.0.0.1", false, head, body_off) == -1);
+    let lead_sp_h1: const u8[:] = " GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(lead_sp_h1, 8192, "10.0.0.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
     assert(dataplane::parse_http1_request_head("\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 8192, "10.0.0.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
@@ -162,7 +174,8 @@ fn test_h1_request_head_parsing() {
     // Missing Host in HTTP/1.1, empty Host, bad Host, trailing colon, duplicate Host -> 400.
     assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
-    assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: \r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
+    let bad_empty_h: const u8[:] = "GET / HTTP/1.1\r\nHost: \r\n\r\n";
+    assert(dataplane::parse_http1_request_head(bad_empty_h, 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
     assert(dataplane::parse_http1_request_head("GET / HTTP/1.1\r\nHost: bad/host\r\n\r\n", 8192, "1.1.1.1", false, head, body_off) == -1);
     assert(head.error_status == 400);
@@ -212,7 +225,7 @@ fn test_h1_request_head_parsing() {
 
     let raw_bad_exp: const u8[:] = "POST /up HTTP/1.1\r\nHost: api.test\r\nExpect: unsupported\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_bad_exp, 8192, "10.0.0.3", false, head, body_off) == -1);
-    assert(head.error_status == 417);
+    assert(head.error_status == 417 && head.host.len == 0);
 
     // WebSocket upgrade detection; Upgrade + non-zero Content-Length is NOT a valid WS upgrade.
     let raw_ws: const u8[:] = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
@@ -225,12 +238,40 @@ fn test_h1_request_head_parsing() {
     assert(!head.is_ws_upgrade);
 }
 
+fn test_invalid_uri_and_connect_rejects(
+    snap:     state::RuntimeSnapshot&,
+    limiters: security::EdgeRateLimiter[>..]&,
+) {
+    var dec = dataplane::CoreDecision { .. };
+    let bad_uris: const u8[:][3] = [".attacker.com:443", "*", "/bad\r\nInjected: 1"];
+    for u in bad_uris {
+        var u_head = dataplane::ProxyRequestHead { .. };
+        assert(u_head.method.try_set("GET"));
+        assert(u_head.uri.try_set(u));
+        assert(u_head.host.try_set("example.com"));
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], u_head, 1000000000, dec));
+        assert(dec.action == dataplane::CoreAction.RespondError);
+        assert(dec.status_code == 400);
+        assert(!http::has_header(dec.response_headers, "connection"));
+    }
+
+    var conn_head = dataplane::ProxyRequestHead { .. };
+    assert(conn_head.method.try_set("CONNECT"));
+    assert(conn_head.uri.try_set("/"));
+    assert(conn_head.host.try_set("example.com"));
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], conn_head, 1000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError && dec.status_code == 405);
+}
+
 fn test_acme_before_https_redirect() {
     var snap = state::RuntimeSnapshot { .. };
     snap.runtime.workers = 1;
     assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
 
-    let lst = make_listener("http-redir", 80, config::ListenerProtocol.Http, true, true);
+    let lst = make_listener(
+        "http-redir", 80, config::ListenerProtocol.Http,
+        ListenerTestOpts { redirect_to_https: true, acme_enabled: true },
+    );
     snap.listeners.push(lst);
 
     var ch = auth::AcmeChallenge { .. };
@@ -288,18 +329,8 @@ fn test_acme_before_https_redirect() {
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 1000000000, dec));
     assert(dec.action == dataplane::CoreAction.RedirectHttps);
 
-    // Non-origin-form or CTL uri in protocol-neutral ProxyRequestHead -> 400 before redirect/ACME.
-    let bad_uris: const u8[:][3] = [".attacker.com:443", "*", "/bad\r\nInjected: 1"];
-    for u in bad_uris {
-        var u_head = dataplane::ProxyRequestHead { .. };
-        assert(u_head.method.try_set("GET"));
-        assert(u_head.uri.try_set(u));
-        assert(u_head.host.try_set("example.com"));
-        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], u_head, 1000000000, dec));
-        assert(dec.action == dataplane::CoreAction.RespondError);
-        assert(dec.status_code == 400);
-        assert(!http::has_header(dec.response_headers, "connection"));
-    }
+    // Non-origin-form or CTL uri and CONNECT in protocol-neutral ProxyRequestHead reject before redirect.
+    test_invalid_uri_and_connect_rejects(snap, limiters);
 }
 
 fn test_rate_limit_body_limit_and_errors() {
@@ -307,7 +338,7 @@ fn test_rate_limit_body_limit_and_errors() {
     snap.runtime.workers = 1;
     assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
 
-    let lst = make_listener("http-main", 8080, config::ListenerProtocol.Http, false, false);
+    let lst = make_listener("http-main", 8080, config::ListenerProtocol.Http);
     snap.listeners.push(lst);
 
     var p_ok = make_pool("up-ok", proxy::LbPolicy.RoundRobin, config::HashKeyKind.ClientIp, "");
@@ -417,7 +448,7 @@ fn test_multi_target_worker_cap_failover() {
     snap.runtime.workers = 2;
     assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
 
-    let lst = make_listener("http-rr", 8080, config::ListenerProtocol.Http, false, false);
+    let lst = make_listener("http-rr", 8080, config::ListenerProtocol.Http);
     snap.listeners.push(lst);
 
     var p_rr = make_pool("rr-pool", proxy::LbPolicy.RoundRobin, config::HashKeyKind.None, "");
@@ -461,115 +492,13 @@ fn test_multi_target_worker_cap_failover() {
     assert(!snap.pools[0].cluster.targets[1].draining);
 }
 
-fn test_retry_ws_preserve_host_and_consistent_hash() {
-    var snap = state::RuntimeSnapshot { .. };
-    snap.runtime.workers = 1;
-    snap.runtime.trust_xff = false;
-    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
-
-    let lst = make_listener("https-main", 443, config::ListenerProtocol.Https, false, false);
-    snap.listeners.push(lst);
-
-    var p_ch = make_pool("hash-pool", proxy::LbPolicy.ConsistentHash, config::HashKeyKind.Header, "X-Key");
-    add_pool_target(p_ch, "n0", "127.0.0.1", 19201, true);
-    add_pool_target(p_ch, "n1", "127.0.0.1", 19202, true);
-    snap.pools.push(p_ch);
-
-    var rt_api = make_route("api", "edge.test", "/api", "/api", "hash-pool");
-    rt_api.preserve_host = false;
-    rt_api.allow_websocket = false;
-    rt_api.disable_response_buffering = true;
-    rt_api.retry_idempotent_on_connect_fail = 1;
-    snap.routes.push(rt_api);
-
-    var rt_no_retry = make_route("no-retry", "edge.test", "/strict", "", "hash-pool");
-    rt_no_retry.preserve_host = true;
-    rt_no_retry.retry_idempotent_on_connect_fail = 0;
-    snap.routes.push(rt_no_retry);
-
-    var rt_ws = make_route("ws", "edge.test", "/ws", "", "hash-pool");
-    rt_ws.allow_websocket = true;
-    snap.routes.push(rt_ws);
-
-    wire_snapshot_routes(snap);
-
-    var limiters: security::EdgeRateLimiter[>..] = [];
-    defer release_limiters(limiters);
-
+fn test_consistent_hash_distribution(
+    snap:     state::RuntimeSnapshot&,
+    limiters: security::EdgeRateLimiter[>..]&,
+) {
     var head = dataplane::ProxyRequestHead { .. };
     var body_off: i64 = 0;
     var dec = dataplane::CoreDecision { .. };
-
-    // GET sets allow_retry_connect == true, strips /api, replaces spoofed XFF, injects Via.
-    let raw_get: const u8[:] = "GET /api/v1/users?active=1 HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 9.9.9.9\r\nX-Key: user-a\r\n\r\n";
-    assert(dataplane::parse_http1_request_head(raw_get, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000000, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(dec.allow_retry_connect);
-    assert(dec.disable_buffering);
-    assert(!dec.is_ws_upgrade);
-    assert(core::starts_with(dec.upstream_head[..], "GET /v1/users?active=1 HTTP/1.1\r\n"));
-    assert(core::contains(dec.upstream_head[..], "X-Forwarded-For: 192.0.2.10\r\n"));
-    assert(!core::contains(dec.upstream_head[..], "9.9.9.9"));
-    assert(core::contains(dec.upstream_head[..], "Via: 1.1 goose-edge\r\n"));
-    assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
-    assert(core::contains(dec.upstream_head[..], "\r\nX-Forwarded-Host: edge.test\r\n"));
-    assert(!core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
-    assert(core::contains(dec.upstream_head[..], "\r\nHost: 127.0.0.1:1920"));
-
-    // Idempotent PUT/HEAD/OPTIONS/DELETE all enable allow_retry_connect; POST disables it.
-    let idem_methods: const u8[:][4] = ["HEAD", "OPTIONS", "PUT", "DELETE"];
-    for m in idem_methods {
-        var r_idem: u8[..256] = [];
-        assert(r_idem.try_set(m));
-        assert(r_idem.try_append(" /api/ping HTTP/1.1\r\nHost: edge.test\r\n\r\n"));
-        assert(dataplane::parse_http1_request_head(r_idem[..], 8192, "192.0.2.10", true, head, body_off) == 1);
-        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000100, dec));
-        assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-        assert(dec.allow_retry_connect);
-    }
-
-    let raw_post: const u8[:] = "POST /api/orders HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 2\r\n\r\n{}";
-    assert(dataplane::parse_http1_request_head(raw_post, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000200, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(!dec.allow_retry_connect);
-
-    // retry_idempotent_on_connect_fail == 0 disables connect retry even for GET; preserve_host keeps Host.
-    let raw_strict: const u8[:] = "GET /strict HTTP/1.1\r\nHost: edge.test\r\n\r\n";
-    assert(dataplane::parse_http1_request_head(raw_strict, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000300, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(!dec.allow_retry_connect);
-    assert(core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
-
-    // WebSocket upgrade preserved when allow_websocket == true, stripped when false.
-    let raw_ws_allow: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    assert(dataplane::parse_http1_request_head(raw_ws_allow, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000400, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(dec.is_ws_upgrade);
-    assert(core::contains(dec.upstream_head[..], "Upgrade: websocket\r\n"));
-    assert(core::contains(dec.upstream_head[..], "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
-
-    let raw_ws_strip: const u8[:] = "GET /api/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
-    assert(dataplane::parse_http1_request_head(raw_ws_strip, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000500, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(!dec.is_ws_upgrade);
-    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
-
-    // Invalid WS upgrade (Content-Length: 5) on allow_websocket == true route must STILL strip WS headers.
-    let raw_ws_body: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
-    assert(dataplane::parse_http1_request_head(raw_ws_body, 8192, "192.0.2.10", true, head, body_off) == 1);
-    assert(!head.is_ws_upgrade);
-    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000550, dec));
-    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
-    assert(!dec.is_ws_upgrade);
-    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
-    assert(!core::contains(dec.upstream_head[..], "Sec-WebSocket-Key"));
-
-    // ConsistentHash: identical X-Key maps deterministically to the same target; distinct keys cover both targets.
     var saw_t0 = false;
     var saw_t1 = false;
     var k: i64 = 0;
@@ -579,18 +508,24 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
         k.format_i64_dec(req_k);
         assert(req_k.try_append("\r\n\r\n"));
         assert(dataplane::parse_http1_request_head(req_k[..], 8192, "192.0.2.10", true, head, body_off) == 1);
-
         assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000600, dec));
         let first_t = dec.target_idx;
         assert(first_t == 0 || first_t == 1);
-
         assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000700, dec));
         assert(dec.target_idx == first_t);
-
         if first_t == 0 { saw_t0 = true; } else { saw_t1 = true; }
         k += 1;
     }
     assert(saw_t0 && saw_t1);
+}
+
+fn test_consistent_hash_and_overflow_spill(
+    snap:     state::RuntimeSnapshot&,
+    limiters: security::EdgeRateLimiter[>..]&,
+) {
+    test_consistent_hash_distribution(snap, limiters);
+
+    var dec = dataplane::CoreDecision { .. };
 
     // Protocol-neutral ProxyRequestHead (as constructed by H2/H3 frontends) works without raw H1 bytes.
     var h2_head = dataplane::ProxyRequestHead { .. };
@@ -643,11 +578,180 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
     assert(core::contains(dec.upstream_head[..], "Via: 1.1 goose-edge\r\n"));
 }
 
+fn test_max_fails_retry_mask_preserves_health() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+    snap.listeners.push(make_listener("http-mf", 8080, config::ListenerProtocol.Http));
+
+    var p_rr = state::SnapshotPool {
+        cluster: proxy::new_upstream_cluster(proxy::LbPolicy.RoundRobin, 2),
+        ..
+    };
+    assert(p_rr.name.try_set("mf2-pool"));
+    p_rr.max_conns_per_target = 16;
+    add_pool_target(p_rr, "t0", "127.0.0.1", 19401, true);
+    add_pool_target(p_rr, "t1", "127.0.0.1", 19402, true);
+    snap.pools.push(p_rr);
+    snap.routes.push(make_route("all", "*", "/", "", "mf2-pool"));
+    wire_snapshot_routes(snap);
+
+    var w = dataplane::WorkerRuntime { .. };
+    var slot = dataplane::ConnSlot { in_use: true, pool_idx: 0, route_idx: 0, target_idx: 0, .. };
+    assert(slot.req_head.method.try_set("GET"));
+    assert(slot.req_head.uri.try_set("/ping"));
+    assert(slot.req_head.host.try_set("svc.test"));
+    assert(slot.req_head.scheme.try_set("http"));
+    assert(slot.req_head.client_ip.try_set("127.0.0.1"));
+    slot.tried_target_mask = 1;
+
+    proxy::record_upstream_failure(snap.pools[0].cluster, 0);
+    assert(snap.pools[0].cluster.targets[0].is_healthy);
+    assert(dataplane::select_retry_upstream_target(w, snap, slot, 5000000000));
+    assert(slot.target_idx == 1);
+    assert(snap.pools[0].cluster.targets[0].is_healthy);
+
+    proxy::record_upstream_failure(snap.pools[0].cluster, 0);
+    assert(!snap.pools[0].cluster.targets[0].is_healthy);
+}
+
+fn test_ws_upgrade_policy(
+    snap:     state::RuntimeSnapshot&,
+    limiters: security::EdgeRateLimiter[>..]&,
+) {
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    var dec = dataplane::CoreDecision { .. };
+
+    let raw_ws_allow: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ws_allow, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000400, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.is_ws_upgrade);
+    assert(core::contains(dec.upstream_head[..], "Upgrade: websocket\r\n"));
+    assert(core::contains(dec.upstream_head[..], "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+
+    let raw_ws_strip: const u8[:] = "GET /api/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_ws_strip, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000500, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.is_ws_upgrade);
+    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
+
+    let raw_ws_body: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
+    assert(dataplane::parse_http1_request_head(raw_ws_body, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(!head.is_ws_upgrade);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000550, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.is_ws_upgrade);
+    assert(!core::contains(dec.upstream_head[..], "Upgrade: websocket"));
+    assert(!core::contains(dec.upstream_head[..], "Sec-WebSocket-Key"));
+}
+
+fn test_retry_idempotent_methods(
+    snap:     state::RuntimeSnapshot&,
+    limiters: security::EdgeRateLimiter[>..]&,
+) {
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    var dec = dataplane::CoreDecision { .. };
+    let idem_methods: const u8[:][4] = ["HEAD", "OPTIONS", "PUT", "DELETE"];
+    for m in idem_methods {
+        var r_idem: u8[..256] = [];
+        assert(r_idem.try_set(m));
+        assert(r_idem.try_append(" /api/ping HTTP/1.1\r\nHost: edge.test\r\n\r\n"));
+        assert(dataplane::parse_http1_request_head(r_idem[..], 8192, "192.0.2.10", true, head, body_off) == 1);
+        assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000100, dec));
+        assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+        assert(dec.allow_retry_connect);
+    }
+}
+
+fn test_retry_ws_preserve_host_and_consistent_hash() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    snap.runtime.trust_xff = false;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+
+    let lst = make_listener("https-main", 443, config::ListenerProtocol.Https);
+    snap.listeners.push(lst);
+
+    var p_ch = make_pool("hash-pool", proxy::LbPolicy.ConsistentHash, config::HashKeyKind.Header, "X-Key");
+    add_pool_target(p_ch, "n0", "127.0.0.1", 19201, true);
+    add_pool_target(p_ch, "n1", "127.0.0.1", 19202, true);
+    snap.pools.push(p_ch);
+
+    var rt_api = make_route("api", "edge.test", "/api", "/api", "hash-pool");
+    rt_api.preserve_host = false;
+    rt_api.allow_websocket = false;
+    rt_api.disable_response_buffering = true;
+    rt_api.retry_idempotent_on_connect_fail = 1;
+    snap.routes.push(rt_api);
+
+    var rt_no_retry = make_route("no-retry", "edge.test", "/strict", "", "hash-pool");
+    rt_no_retry.preserve_host = true;
+    rt_no_retry.retry_idempotent_on_connect_fail = 0;
+    snap.routes.push(rt_no_retry);
+
+    var rt_ws = make_route("ws", "edge.test", "/ws", "", "hash-pool");
+    rt_ws.allow_websocket = true;
+    snap.routes.push(rt_ws);
+
+    wire_snapshot_routes(snap);
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    var dec = dataplane::CoreDecision { .. };
+
+    // GET sets allow_retry_connect == true, strips /api, replaces spoofed XFF, injects Via.
+    let raw_get: const u8[:] = "GET /api/v1/users?active=1 HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 9.9.9.9\r\nX-Key: user-a\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_get, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000000, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(dec.allow_retry_connect);
+    assert(dec.disable_buffering);
+    assert(!dec.is_ws_upgrade);
+    assert(core::starts_with(dec.upstream_head[..], "GET /v1/users?active=1 HTTP/1.1\r\n"));
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-For: 192.0.2.10\r\n"));
+    assert(!core::contains(dec.upstream_head[..], "9.9.9.9"));
+    assert(core::contains(dec.upstream_head[..], "Via: 1.1 goose-edge\r\n"));
+    assert(core::contains(dec.upstream_head[..], "X-Forwarded-Proto: https\r\n"));
+    assert(core::contains(dec.upstream_head[..], "\r\nX-Forwarded-Host: edge.test\r\n"));
+    assert(!core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
+    assert(core::contains(dec.upstream_head[..], "\r\nHost: 127.0.0.1:1920"));
+
+    // Idempotent PUT/HEAD/OPTIONS/DELETE all enable allow_retry_connect; POST disables it.
+    test_retry_idempotent_methods(snap, limiters);
+
+    let raw_post: const u8[:] = "POST /api/orders HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 2\r\n\r\n{}";
+    assert(dataplane::parse_http1_request_head(raw_post, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000200, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.allow_retry_connect);
+
+    // retry_idempotent_on_connect_fail == 0 disables connect retry even for GET; preserve_host keeps Host.
+    let raw_strict: const u8[:] = "GET /strict HTTP/1.1\r\nHost: edge.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_strict, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000300, dec));
+    assert(dec.action == dataplane::CoreAction.ForwardUpstream);
+    assert(!dec.allow_retry_connect);
+    assert(core::contains(dec.upstream_head[..], "\r\nHost: edge.test\r\n"));
+
+    // WebSocket upgrade preserved when allow_websocket == true, stripped when false.
+    test_ws_upgrade_policy(snap, limiters);
+
+    test_consistent_hash_and_overflow_spill(snap, limiters);
+}
+
 fn main() {
     test_h1_request_head_parsing();
     test_acme_before_https_redirect();
     test_rate_limit_body_limit_and_errors();
     test_multi_target_worker_cap_failover();
     test_retry_ws_preserve_host_and_consistent_hash();
+    test_max_fails_retry_mask_preserves_health();
     print("EDGE_PROXY_CORE_OK\n");
 }

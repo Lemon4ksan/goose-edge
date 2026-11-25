@@ -60,20 +60,27 @@ inline fn zeroize_arena_span(arena: u8[>..]&, off: i64, len: i64) {
     }
 }
 
+enum SniCertKind {
+    DefaultListener,
+    StaticNamed,
+    AcmeManaged,
+}
+
 fn upsert_sni_cert_storage(
     st:           CoordinatorState&,
     domain:       const u8[:],
     cert_pem:     const u8[:],
     key_pem:      const u8[:],
     listener_idx: i32,
-    is_default:   bool,
-    from_acme:    bool,
+    kind:         SniCertKind,
 ) -> bool {
     guard cert_pem.len > 0 && cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
         key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
         return false;
     }
 
+    let is_default = kind == SniCertKind.DefaultListener;
+    let from_acme = kind == SniCertKind.AcmeManaged;
     let norm_domain = if is_default { "" } else { tls::x509_strip_trailing_dot(domain) };
     if !is_default {
         guard norm_domain.len > 0 && norm_domain.len <= 255 else { return false; }
@@ -148,9 +155,8 @@ fn load_pem_pair_from_disk(
         cert_raw.clear();
     };
     guard read_file(cert_path, cert_raw) && read_file(key_path, key_raw) else { return false; }
-    return upsert_sni_cert_storage(
-        st, domain, cert_raw[..], key_raw[..], listener_idx, is_default, false,
-    );
+    let kind = if is_default { SniCertKind.DefaultListener } else { SniCertKind.StaticNamed };
+    return upsert_sni_cert_storage(st, domain, cert_raw[..], key_raw[..], listener_idx, kind);
 }
 
 fn init_single_pool(p_cfg: const config::PoolConfig&, out: CoordinatorState&) -> bool {
@@ -240,7 +246,13 @@ fn init_coordinator_state(
     return true;
 }
 
-inline fn set_json_reply(out: ControlReply&, req_id: u64, status: i32, msg: const u8[:], is_ok: bool) {
+inline fn set_json_reply(
+    out:    ControlReply&,
+    req_id: u64,
+    status: i32,
+    msg:    const u8[:],
+    is_ok:  bool,
+) {
     out.req_id = req_id;
     out.status_code = status;
     let _ = out.content_type.try_set("application/json");
@@ -431,8 +443,7 @@ fn preserve_acme_state_on_reload(old_st: const CoordinatorState&, staged: Coordi
             old_st.sni_cert_arena[meta.cert_off..c_end],
             old_st.sni_key_arena[meta.key_off..k_end],
             -1,
-            false,
-            true,
+            SniCertKind.AcmeManaged,
         ) else {
             return false;
         }
@@ -492,12 +503,55 @@ fn load_reload_target_config(
     cmd:     const ControlCmd&,
     out_cfg: config::EdgeConfig&,
 ) -> bool {
+    var ok = false;
     if cmd.config_json.len > 0 {
-        return config::parse_config_json(cmd.config_json[..], out_cfg);
+        ok = config::parse_config_json(cmd.config_json[..], out_cfg) &&
+            config::apply_env_overrides(out_cfg);
+    } else {
+        let path = if cmd.config_path.len > 0 { cmd.config_path[..] } else { st.config_path[..] };
+        guard path.len > 0 else { return false; }
+        ok = config::load_config_file(path, out_cfg) && config::apply_env_overrides(out_cfg);
     }
-    let path = if cmd.config_path.len > 0 { cmd.config_path[..] } else { st.config_path[..] };
-    guard path.len > 0 else { return false; }
-    return config::load_config_file(path, out_cfg) && config::apply_env_overrides(out_cfg);
+    if !ok {
+        config::reset_edge_config(out_cfg);
+    }
+    return ok;
+}
+
+fn is_reload_topology_compatible(
+    st:      const CoordinatorState&,
+    new_cfg: const config::EdgeConfig&,
+) -> bool {
+    guard st.listeners.len == new_cfg.listeners.len else { return false; }
+    for &old_l, i in st.listeners {
+        let new_l .= new_cfg.listeners[i];
+        guard old_l.bind_port == new_l.bind_port &&
+            old_l.protocol == new_l.protocol &&
+            old_l.bind_host[..].eq_ascii_fold(new_l.bind_host[..]) else {
+            return false;
+        }
+    }
+    guard st.control.bind_port == new_cfg.control.bind_port &&
+        st.control.bind_host[..].eq_ascii_fold(new_cfg.control.bind_host[..]) &&
+        core::ct_eq_bytes(st.control.bearer_token[..], new_cfg.control.bearer_token[..]) &&
+        st.control.tls.cert_file[..] == new_cfg.control.tls.cert_file[..] &&
+        st.control.tls.key_file[..] == new_cfg.control.tls.key_file[..] else {
+        return false;
+    }
+    guard st.acme.enabled == new_cfg.acme.enabled &&
+        st.acme.domains.len == new_cfg.acme.domains.len else {
+        return false;
+    }
+    for &old_d, i in st.acme.domains {
+        guard old_d[..].eq_ascii_fold(new_cfg.acme.domains[i][..]) else { return false; }
+    }
+    if st.acme.enabled {
+        guard st.acme.directory_url[..] == new_cfg.acme.directory_url[..] &&
+            st.acme.storage_dir[..] == new_cfg.acme.storage_dir[..] else {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn handle_reload_config(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
@@ -508,12 +562,19 @@ fn handle_reload_config(st: CoordinatorState&, cmd: const ControlCmd&, out_reply
         set_json_reply(out_reply, cmd.req_id, 400, "invalid configuration", false);
         return false;
     }
-
     var staged = CoordinatorState { .. };
     defer zeroize_coordinator_state(staged);
     guard init_coordinator_state(new_cfg, st.started_at_sec, staged) &&
         preserve_acme_state_on_reload(st, staged) else {
         set_json_reply(out_reply, cmd.req_id, 400, "failed to stage reloaded state", false);
+        return false;
+    }
+    guard is_reload_topology_compatible(st, new_cfg) else {
+        set_json_reply(
+            out_reply, cmd.req_id, 409,
+            "reload requires restart: listener sockets, control, and acme are boot-pinned",
+            false,
+        );
         return false;
     }
 
@@ -631,35 +692,40 @@ fn apply_telemetry_batch(
     }
 }
 
+fn step_single_pool_health(pool: CoordinatorPool&, now_ms: u64) -> bool {
+    guard pool.health_check_enabled else { return false; }
+    var prev_states: proxy::UpstreamHealthState[16] = [proxy::UpstreamHealthState.Up; 16];
+    let t_cnt = min(pool.cluster.targets.len, 16);
+    for j in t_cnt {
+        prev_states[j] = pool.cluster.targets[j].health_state;
+    }
+    let probed = proxy::step_due_health_probes(pool.health_checker, pool.cluster, now_ms);
+    guard probed > 0 else { return false; }
+
+    for &slot in pool.health_checker.slots {
+        if slot.in_use && slot.target_idx >= 0 &&
+           slot.target_idx < pool.target_stats.len &&
+           slot.health.last_rtt_us > 0 {
+            pool.target_stats[slot.target_idx].last_rtt_us = slot.health.last_rtt_us;
+        }
+    }
+    for j in t_cnt {
+        if pool.cluster.targets[j].health_state != prev_states[j] {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Steps due active HTTP/HTTPS health probes across all enabled pools at `now_ms`.
 // Returns true if any target health state changed (and bumps `st.config_version`).
 fn step_coordinator_health(st: CoordinatorState&, now_ms: u64) -> bool {
     var any_changed = false;
-    var prev_states: proxy::UpstreamHealthState[16] = [proxy::UpstreamHealthState.Up; 16];
-
     for &pool in st.pools {
-        guard pool.health_check_enabled else { continue; }
-        let t_cnt = min(pool.cluster.targets.len, 16);
-        for j in t_cnt {
-            prev_states[j] = pool.cluster.targets[j].health_state;
-        }
-        let probed = proxy::step_due_health_probes(pool.health_checker, pool.cluster, now_ms);
-        guard probed > 0 else { continue; }
-
-        for &slot in pool.health_checker.slots {
-            if slot.in_use && slot.target_idx >= 0 &&
-               slot.target_idx < pool.target_stats.len &&
-               slot.health.last_rtt_us > 0 {
-                pool.target_stats[slot.target_idx].last_rtt_us = slot.health.last_rtt_us;
-            }
-        }
-        for j in t_cnt {
-            if pool.cluster.targets[j].health_state != prev_states[j] {
-                any_changed = true;
-            }
+        if step_single_pool_health(pool, now_ms) {
+            any_changed = true;
         }
     }
-
     if any_changed {
         st.config_version = core::add_sat_u64(st.config_version, 1);
     }
@@ -716,7 +782,7 @@ fn apply_acme_event(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> b
         ClearHttp01 => handle_clear_http01(st, ev),
         InstallSniCert => {
             guard upsert_sni_cert_storage(
-                st, ev.domain[..], ev.cert_pem[..], ev.key_pem[..], -1, false, true,
+                st, ev.domain[..], ev.cert_pem[..], ev.key_pem[..], -1, SniCertKind.AcmeManaged,
             ) else {
                 return false;
             }

@@ -111,6 +111,38 @@ fn drain_and_shutdown_plain_tcp(conn_fd: i64) {
     }
 }
 
+fn send_control_parse_error_wire(
+    tr:       net::Transport,
+    status:   server::H1WireParseStatus,
+    wire_out: u8[>..]&,
+) {
+    serialize_control_parse_error(status, wire_out);
+    let _ = send_all_transport(tr, wire_out[..]);
+}
+
+fn try_parse_control_chunk(
+    tr:       net::Transport,
+    chunk:    const u8[:],
+    in_buf:   u8[>..]&,
+    req:      http::Request&,
+    wire_out: u8[>..]&,
+) -> i32 {
+    let next_len = core::add_sat_i64(in_buf.len, chunk.len);
+    if next_len > MAX_CONTROL_WIRE_BYTES {
+        send_control_parse_error_wire(tr, server::H1WireParseStatus.ContentTooLarge, wire_out);
+        return -1;
+    }
+    in_buf.append(chunk);
+    zeroize_control_request(req);
+    let parse_st, consumed = server::parse_http1_wire_request_with_limits(
+        in_buf[..], req, MAX_CONTROL_HEADER_BYTES, MAX_CONTROL_BODY_BYTES,
+    );
+    if parse_st == server::H1WireParseStatus.Ok && consumed > 0 { return 1; }
+    if parse_st == server::H1WireParseStatus.Incomplete { return 0; }
+    send_control_parse_error_wire(tr, parse_st, wire_out);
+    return -1;
+}
+
 fn read_control_wire_request(
     tr:       net::Transport,
     in_buf:   u8[>..]&,
@@ -126,37 +158,13 @@ fn read_control_wire_request(
         guard rem_ns > 0 else { break; }
         let rem_ms = min(div_euclid(core::add_sat_i64(rem_ns, 999999), 1000000), 0x7FFFFFFF) as! u32;
         let recvd = tr.recv_slice(chunk[..], rem_ms);
-        if recvd <= 0 {
-            if in_buf.len > 0 {
-                serialize_control_parse_error(server::H1WireParseStatus.BadRequest, wire_out);
-                let _ = send_all_transport(tr, wire_out[..]);
-            }
-            return false;
-        }
-        let next_len = core::add_sat_i64(in_buf.len, recvd);
-        if next_len > MAX_CONTROL_WIRE_BYTES {
-            serialize_control_parse_error(server::H1WireParseStatus.ContentTooLarge, wire_out);
-            let _ = send_all_transport(tr, wire_out[..]);
-            return false;
-        }
-        in_buf.append(chunk[..recvd]);
-
-        zeroize_control_request(req);
-        let parse_st, consumed = server::parse_http1_wire_request_with_limits(
-            in_buf[..], req, MAX_CONTROL_HEADER_BYTES, MAX_CONTROL_BODY_BYTES,
-        );
-        if parse_st == server::H1WireParseStatus.Ok && consumed > 0 {
-            return true;
-        }
-        if parse_st != server::H1WireParseStatus.Incomplete {
-            serialize_control_parse_error(parse_st, wire_out);
-            let _ = send_all_transport(tr, wire_out[..]);
-            return false;
-        }
+        guard recvd > 0 else { break; }
+        let step_rc = try_parse_control_chunk(tr, chunk[..recvd], in_buf, req, wire_out);
+        if step_rc > 0 { return true; }
+        if step_rc < 0 { return false; }
     }
     if in_buf.len > 0 {
-        serialize_control_parse_error(server::H1WireParseStatus.BadRequest, wire_out);
-        let _ = send_all_transport(tr, wire_out[..]);
+        send_control_parse_error_wire(tr, server::H1WireParseStatus.BadRequest, wire_out);
     }
     return false;
 }

@@ -123,7 +123,7 @@ fn append_reloaded_config_json(out: u8[>..]&) {
     out.clear();
     out.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
     out.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
-    out.append("\"control\":{\"bearer_token\":\"fedcba9876543210\"},");
+    out.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
     out.append("\"pools\":[{\"name\":\"v2pool\",\"policy\":\"p2c\",");
     out.append("\"targets\":[{\"id\":\"b1\",\"host\":\"127.0.0.1\",\"port\":19099,\"weight\":5}]}],");
     out.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"v2pool\"}]}");
@@ -705,6 +705,23 @@ fn test_control_mutations_and_metrics() {
     var sighup_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(state::apply_control_cmd(st, sighup_reload, 0, 1021, reply));
     assert(reply.status_code == 200 && st.config_version == 16);
+
+    // Boot-pinned listener bind_port, control bearer_token, and acme enablement changes -> 409 Conflict
+    let h1, t1, ok_sp1 = base_cfg_disk[..].split_once("\"bind_port\":8080");
+    assert(ok_sp1);
+    let bad_port_json = str(h1, "\"bind_port\":8081", t1);
+    var bad_port_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(bad_port_cmd.config_json.try_set(bad_port_json[..]));
+    assert(!state::apply_control_cmd(st, bad_port_cmd, 0, 1022, reply));
+    assert(reply.status_code == 409 && st.config_version == 16);
+
+    let h2, t2, ok_sp2 = base_cfg_disk[..].split_once("0123456789abcdef");
+    assert(ok_sp2);
+    let bad_tok_json = str(h2, "fedcba9876543210", t2);
+    var bad_tok_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(bad_tok_cmd.config_json.try_set(bad_tok_json[..]));
+    assert(!state::apply_control_cmd(st, bad_tok_cmd, 0, 1023, reply));
+    assert(reply.status_code == 409 && st.config_version == 16);
 }
 
 fn test_active_health_stepping() {

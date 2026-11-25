@@ -203,6 +203,49 @@ inline fn read_ctrl_json_int(r: json::Reader&, min_v: i64, max_v: i64, had_err: 
     return v;
 }
 
+struct AddTargetSeen {
+    id:   bool = false,
+    host: bool = false,
+    port: bool = false,
+}
+
+// Parses one JSON object member `key` into `cmd` and marks required fields in `seen`.
+//
+// Example:
+//   key = "port", r = `8081`
+//   returns: cmd.port = 8081, seen.port = true
+fn parse_add_target_member(
+    key:     const u8[:],
+    r:       json::Reader&,
+    cmd:     state::ControlCmd&,
+    seen:    AddTargetSeen&,
+    had_err: bool&,
+) {
+    if key == "id" {
+        read_ctrl_json_str(r, cmd.target_id, had_err);
+        if !is_valid_control_segment(cmd.target_id[..]) { had_err = true; }
+        seen.id = true;
+    } else if key == "host" {
+        read_ctrl_json_str(r, cmd.host, had_err);
+        if cmd.host.len == 0 { had_err = true; }
+        seen.host = true;
+    } else if key == "port" {
+        cmd.port = read_ctrl_json_int(r, 1, 65535, had_err) as! u16;
+        seen.port = true;
+    } else if key == "weight" {
+        cmd.weight = read_ctrl_json_int(
+            r, state::MIN_TARGET_WEIGHT, state::MAX_TARGET_WEIGHT, had_err,
+        ) as! i32;
+    } else if key == "use_tls" {
+        cmd.use_tls = read_ctrl_json_bool(r, had_err);
+    } else if key == "sni_host" {
+        read_ctrl_json_str(r, cmd.sni_host, had_err);
+    } else {
+        had_err = true;
+        json::skip(r);
+    }
+}
+
 // Parses JSON payload `{id, host, port, weight?, use_tls?, sni_host?}` for `AddTarget`.
 //
 // Example:
@@ -215,40 +258,21 @@ fn parse_add_target_body(body: const u8[:], cmd: state::ControlCmd&) -> bool {
     guard json::peek(r) == '{' else { return false; }
 
     var had_err = false;
-    var has_id = false;
-    var has_host = false;
-    var has_port = false;
+    var seen = AddTargetSeen { .. };
     cmd.weight = 1;
     cmd.use_tls = false;
 
     json::each_member(r) { key =>
-        if key == "id" {
-            read_ctrl_json_str(r, cmd.target_id, had_err);
-            if !is_valid_control_segment(cmd.target_id[..]) { had_err = true; }
-            has_id = true;
-        } else if key == "host" {
-            read_ctrl_json_str(r, cmd.host, had_err);
-            if cmd.host.len == 0 { had_err = true; }
-            has_host = true;
-        } else if key == "port" {
-            cmd.port = read_ctrl_json_int(r, 1, 65535, had_err) as! u16;
-            has_port = true;
-        } else if key == "weight" {
-            cmd.weight = read_ctrl_json_int(
-                r, state::MIN_TARGET_WEIGHT, state::MAX_TARGET_WEIGHT, had_err,
-            ) as! i32;
-        } else if key == "use_tls" {
-            cmd.use_tls = read_ctrl_json_bool(r, had_err);
-        } else if key == "sni_host" {
-            read_ctrl_json_str(r, cmd.sni_host, had_err);
-        } else {
-            had_err = true;
-            json::skip(r);
-        }
+        parse_add_target_member(key, r, cmd, seen, had_err);
     };
-    return json::finish(r) && r.error.len == 0 && !had_err && has_id && has_host && has_port;
+    return json::finish(r) && r.error.len == 0 && !had_err && seen.id && seen.host && seen.port;
 }
 
+// Parses a boolean flag string ("1", "true", "0", "false") into `out_force`.
+//
+// Example:
+//   val = "true"
+//   returns: true, out_force = true
 inline fn parse_force_bool_str(val: const u8[:], out_force: bool&) -> bool {
     if val == "1" || val.eq_ascii_fold("true") {
         out_force = true;

@@ -21,6 +21,8 @@ const MAX_HEADER_BYTES_LIMIT:     i64 = 8192;
 const MAX_RETRY_CONNECT_FAIL:     u8  = 2;
 const MIN_ACME_RENEW_DAYS:        u32 = 1;
 const MAX_ACME_RENEW_DAYS:        u32 = 89;
+const MAX_ACME_CONTACT_LEN:       i64 = 128;
+const MAX_DOMAIN_NAME_LEN:        i64 = 253;
 
 enum ListenerProtocol {
     Http,
@@ -90,22 +92,22 @@ struct PoolTimeouts {
 }
 
 struct HealthCheckConfig {
-    enabled:             bool      = true,
-    path:                u8[..128] = "/healthz",
-    interval_ms:         u64       = 5000,
-    timeout_ms:          u64       = 2000,
-    healthy_threshold:   u32       = 2,
-    unhealthy_threshold: u32       = 3,
-    expected_status:     u16       = 200,
+    enabled:             bool     = true,
+    path:                u8[..64] = "/healthz",
+    interval_ms:         u64      = 5000,
+    timeout_ms:          u64      = 2000,
+    healthy_threshold:   u32      = 2,
+    unhealthy_threshold: u32      = 3,
+    expected_status:     u16      = 200,
 }
 
 struct TargetConfig {
     id:       u8[..64]  = [],
-    host:     u8[..255] = [],
+    host:     u8[..128] = [],
     port:     u16       = 0,
     weight:   u16       = 1,
     use_tls:  bool      = false,
-    sni_host: u8[..255] = [],
+    sni_host: u8[..128] = [],
 }
 
 struct PoolConfig {

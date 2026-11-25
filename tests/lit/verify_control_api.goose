@@ -136,6 +136,33 @@ fn test_healthz_endpoint() {
     assert(ex.calls == 0);
 }
 
+fn assert_auth_endpoint_matrix(
+    m:          const u8[:],
+    u:          const u8[:],
+    b:          const u8[:],
+    valid_auth: const u8[:],
+    bad_toks:   const u8[..512][5]&,
+    res:        http::Response&,
+    ex:         RecordingExec&,
+) {
+    let before = ex.calls;
+    dispatch_req(m, u, "", b, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 401 && ex.calls == before);
+
+    dispatch_req(m, u, "Basic YWRtaW46MTIz", b, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 401 && ex.calls == before);
+    dispatch_req(m, u, "Bearer ", b, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 401 && ex.calls == before);
+
+    for k in 5 {
+        dispatch_req(m, u, bad_toks[k][..], b, res, TEST_TOKEN, false, ex);
+        assert(res.status_code == 401 && ex.calls == before);
+    }
+
+    dispatch_req(m, u, valid_auth, b, res, TEST_TOKEN, false, ex);
+    assert(res.status_code == 200 && ex.calls == before + 1);
+}
+
 fn test_bearer_auth_matrix() {
     var ex = RecordingExec { .. };
     defer reset_recording_exec(ex);
@@ -144,26 +171,25 @@ fn test_bearer_auth_matrix() {
     let valid_auth = make_bearer_val(TEST_TOKEN);
     let lower_auth = make_bearer_val(TEST_TOKEN, "bearer ");
 
-    // 1-byte mutated variants (first, middle, last byte) + truncated + extended
     var tok_first: u8[..64] = [];
     assert(tok_first.try_set(TEST_TOKEN));
     tok_first[0] = tok_first[0] ^ 1;
-    let bad_first = make_bearer_val(tok_first[..]);
-
     var tok_mid: u8[..64] = [];
     assert(tok_mid.try_set(TEST_TOKEN));
     tok_mid[15] = tok_mid[15] ^ 1;
-    let bad_mid = make_bearer_val(tok_mid[..]);
-
     var tok_last: u8[..64] = [];
     assert(tok_last.try_set(TEST_TOKEN));
     tok_last[tok_last.len - 1] = tok_last[tok_last.len - 1] ^ 1;
-    let bad_last = make_bearer_val(tok_last[..]);
-
-    let bad_short = make_bearer_val(TEST_TOKEN[..TEST_TOKEN.len - 1]);
     var tok_long: u8[..64] = [];
     assert(tok_long.try_set(TEST_TOKEN) && tok_long.try_push('x'));
-    let bad_long = make_bearer_val(tok_long[..]);
+
+    let bad_toks: u8[..512][5] = [
+        make_bearer_val(tok_first[..]),
+        make_bearer_val(tok_mid[..]),
+        make_bearer_val(tok_last[..]),
+        make_bearer_val(TEST_TOKEN[..TEST_TOKEN.len - 1]),
+        make_bearer_val(tok_long[..]),
+    ];
 
     let endpoints_m: (const u8[:])[7] = [
         "GET", "GET", "POST", "DELETE", "POST", "POST", "POST",
@@ -188,39 +214,12 @@ fn test_bearer_auth_matrix() {
     ];
 
     for i in 7 {
-        let m = endpoints_m[i];
-        let u = endpoints_u[i];
-        let b = endpoints_b[i];
-        let before = ex.calls;
-
-        // Missing header -> 401
-        dispatch_req(m, u, "", b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-
-        // Wrong scheme / empty bearer -> 401
-        dispatch_req(m, u, "Basic YWRtaW46MTIz", b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-        dispatch_req(m, u, "Bearer ", b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-
-        // 1-byte off & length off -> 401
-        dispatch_req(m, u, bad_first[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-        dispatch_req(m, u, bad_mid[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-        dispatch_req(m, u, bad_last[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-        dispatch_req(m, u, bad_short[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-        dispatch_req(m, u, bad_long[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 401 && ex.calls == before);
-
-        // Exact token -> 200
-        dispatch_req(m, u, valid_auth[..], b, res, TEST_TOKEN, false, ex);
-        assert(res.status_code == 200 && ex.calls == before + 1);
+        assert_auth_endpoint_matrix(
+            endpoints_m[i], endpoints_u[i], endpoints_b[i],
+            valid_auth[..], bad_toks, res, ex,
+        );
     }
 
-    // Case-insensitive "bearer " scheme succeeds; empty configured token fails closed
     dispatch_req("GET", "/_lb/status", lower_auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200);
 
@@ -236,7 +235,10 @@ fn test_command_mapping_and_validation_edge_cases() {
     let auth = make_bearer_val(TEST_TOKEN);
 
     // 1. AddTarget parses all fields cleanly
-    let add_json = "{\"id\":\"t9\",\"host\":\"10.0.0.9\",\"port\":8443,\"weight\":42,\"use_tls\":true,\"sni_host\":\"svc.internal\"}";
+    var add_json_buf: u8[>..] = [];
+    add_json_buf.append("{\"id\":\"t9\",\"host\":\"10.0.0.9\",\"port\":8443,");
+    add_json_buf.append("\"weight\":42,\"use_tls\":true,\"sni_host\":\"svc.internal\"}");
+    let add_json = add_json_buf[..];
     dispatch_req("POST", "/_lb/pools/api/targets", auth[..], add_json, res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200 && ex.calls == 1);
     assert(ex.last_cmd.op == state::ControlOp.AddTarget);
@@ -381,7 +383,7 @@ fn test_command_mapping_and_validation_edge_cases() {
     dispatch_req("POST", "/_lb/reload", auth[..], "{}", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 400 && ex.calls == 12);
 
-    // 6. Unknown paths (404), trailing slash consistency (404), wrong methods (405), invalid path segments (400), executor unavailable (503)
+    // 6. Unknown paths (404), trailing slash (404), wrong methods (405), bad segments (400), 503.
     dispatch_req("GET", "/_lb/nonexistent", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 404 && ex.calls == 12);
 
@@ -406,11 +408,58 @@ fn test_command_mapping_and_validation_edge_cases() {
     ex.fail_transport = false;
 }
 
+fn targets_node_has_id(tgts_node: json::Node?, tgt_id: const u8[:]) -> bool {
+    guard tgts_node else { return false; }
+    var tnode = tgts_node.first;
+    while tnode {
+        let tid, ok_t = json::as_string(json::member(tnode, "id"));
+        if ok_t && tid == tgt_id { return true; }
+        tnode .= tnode.next;
+    }
+    return false;
+}
+
+fn ctrl_status_has_target(body: const u8[:], pool_name: const u8[:], tgt_id: const u8[:]) -> bool {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(body, doc, dec);
+    guard err.len == 0 else { return false; }
+    let pools_node = json::member(root, "pools");
+    guard pools_node else { return false; }
+    var pnode = pools_node.first;
+    while pnode {
+        let pname, ok_p = json::as_string(json::member(pnode, "name"));
+        if ok_p && pname == pool_name && targets_node_has_id(json::member(pnode, "targets"), tgt_id) {
+            return true;
+        }
+        pnode .= pnode.next;
+    }
+    return false;
+}
+
+fn has_exact_metric_line(body: const u8[:], expected: const u8[:]) -> bool {
+    var tok = core::make_byte_tokenizer(body, '\n');
+    while true {
+        let raw_line, ok_l = core::token_next(tok);
+        if !ok_l { break; }
+        if raw_line.trim_end_byte('\r') == expected {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn test_coordinator_integration() {
-    let base_cfg = "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"control-secret-token-0123456789\"},\"pools\":[{\"name\":\"api\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19101,\"weight\":10}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"api\"}]}";
+    var cfg_buf: u8[>..] = [];
+    cfg_buf.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    cfg_buf.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    cfg_buf.append("\"control\":{\"bearer_token\":\"control-secret-token-0123456789\"},");
+    cfg_buf.append("\"pools\":[{\"name\":\"api\",\"policy\":\"round_robin\",");
+    cfg_buf.append("\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19101,\"weight\":10}]}],");
+    cfg_buf.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"api\"}]}");
     var cfg = config::EdgeConfig { .. };
     defer config::reset_edge_config(cfg);
-    assert(config::parse_config_json(base_cfg, cfg));
+    assert(config::parse_config_json(cfg_buf[..], cfg));
     assert(config::validate_config(cfg));
 
     var ex = CoordExec { .. };
@@ -430,11 +479,11 @@ fn test_coordinator_integration() {
 
     dispatch_req("GET", "/_lb/status", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200);
-    assert(core::contains(res.body[..], "\"n2\""));
+    assert(ctrl_status_has_target(res.body[..], "api", "n2"));
 
     dispatch_req("GET", "/metrics", auth[..], "", res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200);
-    assert(core::contains(res.body[..], "edge_target_health{pool=\"api\",target=\"n2\"} 1"));
+    assert(has_exact_metric_line(res.body[..], "edge_target_health{pool=\"api\",target=\"n2\"} 1"));
 
     // Active connection conflict -> 409; ?force=1 -> 200
     ex.live_conns = 2;
@@ -514,8 +563,29 @@ fn roundtrip_loopback_ctrl(
     net::tcp_close(cfd);
 }
 
-fn test_listener_security_and_live_tcp_tls() {
-    // 1. Non-loopback bind without TLS MUST fail closed
+fn assert_ctrl_json_str(raw_resp: const u8[:], key: const u8[:], expected: const u8[:]) {
+    let hdr, body, ok_s = raw_resp.split_once("\r\n\r\n");
+    assert(ok_s && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(body, doc, dec);
+    assert(err.len == 0);
+    let val, ok_v = json::as_string(json::member(root, key));
+    assert(ok_v && val == expected);
+}
+
+fn assert_ctrl_json_bool(raw_resp: const u8[:], key: const u8[:], expected: bool) {
+    let hdr, body, ok_s = raw_resp.split_once("\r\n\r\n");
+    assert(ok_s && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(body, doc, dec);
+    assert(err.len == 0);
+    let val, ok_v = json::as_bool(json::member(root, key));
+    assert(ok_v && val == expected);
+}
+
+fn test_control_socket_security() {
     var bad_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(bad_cfg.bind_host.try_set("0.0.0.0"));
     assert(bad_cfg.bearer_token.try_set(TEST_TOKEN));
@@ -524,20 +594,19 @@ fn test_listener_security_and_live_tcp_tls() {
     var bad_ex = LiveLoopExec { .. };
     assert(!control::run_control_listener(bad_cfg, bad_ex, stop_after_one_conn));
 
-    // 2. Short bearer token MUST fail closed
     var short_tok_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(short_tok_cfg.bearer_token.try_set("too-short"));
     assert(control::listen_control_socket(short_tok_cfg) < 0);
 
-    // 3. Asymmetric or missing TLS files MUST fail closed
     var half_tls_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(half_tls_cfg.bearer_token.try_set(TEST_TOKEN));
     assert(half_tls_cfg.tls.cert_file.try_set("build/nonexistent.crt"));
     assert(control::listen_control_socket(half_tls_cfg) < 0);
     assert(half_tls_cfg.tls.key_file.try_set("build/nonexistent.key"));
     assert(control::listen_control_socket(half_tls_cfg) < 0);
+}
 
-    // 4. Live plain HTTP/1.1 on loopback (pre-queued TCP requests in JIT mode)
+fn test_live_plain_control_tcp() {
     var plain_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(plain_cfg.bind_host.try_set("127.0.0.1"));
     assert(plain_cfg.bearer_token.try_set(TEST_TOKEN));
@@ -554,7 +623,7 @@ fn test_listener_security_and_live_tcp_tls() {
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         rx,
     );
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"ok\""));
+    assert_ctrl_json_str(rx[..], "status", "ok");
     assert(ex.calls == 0);
 
     roundtrip_loopback_ctrl(
@@ -570,10 +639,9 @@ fn test_listener_security_and_live_tcp_tls() {
     assert(auth_req.try_append(TEST_TOKEN));
     assert(auth_req.try_append("\r\nConnection: close\r\n\r\n"));
     roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, auth_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"live\":true"));
+    assert_ctrl_json_bool(rx[..], "live", true);
     assert(ex.calls == 1);
 
-    // Oversize header (> 8192) returns 431 cleanly
     var big_hdr_req: u8[>..] = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
     for _ in 8500 { big_hdr_req.push('a'); }
     big_hdr_req.append("\r\n\r\n");
@@ -581,17 +649,16 @@ fn test_listener_security_and_live_tcp_tls() {
     assert(core::starts_with(rx[..], "HTTP/1.1 431 "));
     assert(ex.calls == 1);
 
-    // Oversize Content-Length (> 65536) returns 413 Content Too Large cleanly
     var big_cl_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
     big_cl_req.append(TEST_TOKEN);
     big_cl_req.append("\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n");
     roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_cl_req[..], rx);
     assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
     assert(ex.calls == 1);
-
     net::tcp_close(lfd);
+}
 
-    // 5. Valid TLS cert+key files pass security validation and bind TLS control socket
+fn test_live_tls_socket_bind() {
     let _ = make_dir("build");
     let cert_path = "build/test_ctrl_tls.crt";
     let key_path = "build/test_ctrl_tls.key";
@@ -627,6 +694,12 @@ fn test_listener_security_and_live_tcp_tls() {
     let tls_lfd = control::listen_control_socket(tls_cfg);
     assert(tls_lfd > 0);
     net::tcp_close(tls_lfd);
+}
+
+fn test_listener_security_and_live_tcp_tls() {
+    test_control_socket_security();
+    test_live_plain_control_tcp();
+    test_live_tls_socket_bind();
 }
 
 fn main() {

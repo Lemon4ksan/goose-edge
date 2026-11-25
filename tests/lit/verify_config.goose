@@ -20,7 +20,7 @@ fn append_minimal_valid_json(out: u8[>..]&) {
 }
 
 fn make_full_valid_json() -> const u8[:] {
-    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"::\",\"bind_port\":80,\"protocol\":\"http\",\"redirect_to_https\":true},{\"name\":\"https-in\",\"bind_host\":\"::\",\"bind_port\":443,\"protocol\":\"https\",\"tls\":{\"cert_file\":\"/etc/edge/cert.pem\",\"key_file\":\"/etc/edge/key.pem\"},\"sni_certs\":[{\"domain\":\"api.example.com\",\"cert_file\":\"/etc/edge/api.crt\",\"key_file\":\"/etc/edge/api.key\"}],\"acme_enabled\":false,\"alpn_protocols\":[\"http/1.1\"]}],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,\"bearer_token\":\"super-secret-control-token-12345\"},\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme-v02.api.letsencrypt.org/directory\",\"contact_email\":\"ops@example.com\",\"storage_dir\":\"/var/lib/goose-edge/acme\",\"domains\":[\"example.com\",\"*.example.com\"],\"renew_before_days\":30,\"accept_tos\":true},\"pools\":[{\"name\":\"rr_pool\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"a1\",\"host\":\"10.0.0.1\",\"port\":8081,\"weight\":1}]},{\"name\":\"lc_pool\",\"policy\":\"least_conn\",\"targets\":[{\"id\":\"b1\",\"host\":\"10.0.0.2\",\"port\":8082,\"weight\":2}]},{\"name\":\"p2c_pool\",\"policy\":\"p2c\",\"targets\":[{\"id\":\"c1\",\"host\":\"10.0.0.3\",\"port\":8083}]},{\"name\":\"wrr_pool\",\"policy\":\"weighted_rr\",\"targets\":[{\"id\":\"d1\",\"host\":\"10.0.0.4\",\"port\":8084,\"weight\":3}]},{\"name\":\"ch_pool\",\"policy\":\"consistent_hash\",\"hash_key_source\":\"header:X-Tenant-Id\",\"max_fails\":5,\"max_conns_per_target\":128,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":10000,\"write_ms\":10000,\"idle_ms\":30000},\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",\"interval_ms\":3000,\"timeout_ms\":1000,\"healthy_threshold\":2,\"unhealthy_threshold\":3,\"expected_status\":200},\"targets\":[{\"id\":\"e1\",\"host\":\"10.0.0.5\",\"port\":8085,\"weight\":1,\"use_tls\":true,\"sni_host\":\"backend.internal\"}]}],\"routes\":[{\"name\":\"api\",\"host\":\"*.example.com\",\"path_prefix\":\"/api\",\"strip_prefix\":\"/api\",\"pool\":\"ch_pool\",\"preserve_host\":true,\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":4194304,\"rate_limit\":{\"rps\":200,\"burst\":40},\"retry_idempotent_on_connect_fail\":2},{\"name\":\"web\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"rr_pool\"}],\"runtime\":{\"workers\":4,\"max_conns_per_worker\":512,\"drain_timeout_sec\":30,\"max_header_bytes\":8192,\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\",\"log_level\":\"info\",\"log_path\":\"/var/log/goose-edge.log\"}}";
+    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"::\",\"bind_port\":80,\"protocol\":\"http\",\"redirect_to_https\":true},{\"name\":\"https-in\",\"bind_host\":\"::\",\"bind_port\":443,\"protocol\":\"https\",\"tls\":{\"cert_file\":\"/etc/edge/cert.pem\",\"key_file\":\"/etc/edge/key.pem\"},\"sni_certs\":[{\"domain\":\"api.example.com\",\"cert_file\":\"/etc/edge/api.crt\",\"key_file\":\"/etc/edge/api.key\"}],\"acme_enabled\":false,\"alpn_protocols\":[\"http/1.1\"]}],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,\"bearer_token\":\"super-secret-control-token-12345\"},\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme-v02.api.letsencrypt.org/directory\",\"contact_email\":\"ops@example.com\",\"storage_dir\":\"/var/lib/goose-edge/acme\",\"domains\":[\"example.com\",\"api.example.com\"],\"renew_before_days\":30,\"accept_tos\":true},\"pools\":[{\"name\":\"rr_pool\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"a1\",\"host\":\"10.0.0.1\",\"port\":8081,\"weight\":1}]},{\"name\":\"lc_pool\",\"policy\":\"least_conn\",\"targets\":[{\"id\":\"b1\",\"host\":\"10.0.0.2\",\"port\":8082,\"weight\":2}]},{\"name\":\"p2c_pool\",\"policy\":\"p2c\",\"targets\":[{\"id\":\"c1\",\"host\":\"10.0.0.3\",\"port\":8083}]},{\"name\":\"wrr_pool\",\"policy\":\"weighted_rr\",\"targets\":[{\"id\":\"d1\",\"host\":\"10.0.0.4\",\"port\":8084,\"weight\":3}]},{\"name\":\"ch_pool\",\"policy\":\"consistent_hash\",\"hash_key_source\":\"header:X-Tenant-Id\",\"max_fails\":5,\"max_conns_per_target\":128,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":10000,\"write_ms\":10000,\"idle_ms\":30000},\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",\"interval_ms\":3000,\"timeout_ms\":1000,\"healthy_threshold\":2,\"unhealthy_threshold\":3,\"expected_status\":200},\"targets\":[{\"id\":\"e1\",\"host\":\"10.0.0.5\",\"port\":8085,\"weight\":1,\"use_tls\":true,\"sni_host\":\"backend.internal\"}]}],\"routes\":[{\"name\":\"api\",\"host\":\"*.example.com\",\"path_prefix\":\"/api\",\"strip_prefix\":\"/api\",\"pool\":\"ch_pool\",\"preserve_host\":true,\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":4194304,\"rate_limit\":{\"rps\":200,\"burst\":40},\"retry_idempotent_on_connect_fail\":2},{\"name\":\"web\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"rr_pool\"}],\"runtime\":{\"workers\":4,\"max_conns_per_worker\":512,\"drain_timeout_sec\":30,\"max_header_bytes\":8192,\"trust_xff\":false,\"via_pseudonym\":\"goose-edge\",\"log_level\":\"info\",\"log_path\":\"/var/log/goose-edge.log\"}}";
 }
 
 fn test_valid_configs(cfg: config::EdgeConfig&) {
@@ -137,11 +137,51 @@ fn test_rejections(cfg: config::EdgeConfig&) {
     cfg.listeners[0].redirect_to_https = true;
     assert(!config::validate_config(cfg));
 
-    // 9. Duplicate (bind_host, bind_port) rejected across listeners
+    // 9. Duplicate (bind_host, bind_port) rejected case-insensitively across listeners
     assert(config::parse_config_json(min_json[..], cfg));
+    assert(cfg.listeners[0].bind_host.try_set("localhost"));
     var dup_l = cfg.listeners[0];
     let _ = dup_l.name.try_set("http-in-dup");
+    assert(dup_l.bind_host.try_set("LOCALHOST"));
     cfg.listeners.push(dup_l);
+    assert(!config::validate_config(cfg));
+}
+
+fn test_acme_and_via_rejections(cfg: config::EdgeConfig&) {
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
+
+    // 10. ACME contact_email (>128 / invalid @), wildcard/invalid domains, and via_pseudonym tchar
+    assert(config::parse_config_json(min_json[..], cfg));
+    cfg.listeners[0].protocol = config::ListenerProtocol.Https;
+    cfg.listeners[0].acme_enabled = true;
+    cfg.acme.enabled = true;
+    assert(cfg.acme.directory_url.try_set("https://acme-v02.api.letsencrypt.org/directory"));
+    assert(cfg.acme.contact_email.try_set("ops@example.com"));
+    assert(cfg.acme.storage_dir.try_set("/var/lib/goose-edge/acme"));
+    let acme_ok_dom: u8[..255] = "example.com";
+    assert(cfg.acme.domains.try_push(acme_ok_dom));
+    cfg.acme.accept_tos = true;
+    assert(config::validate_config(cfg));
+
+    assert(cfg.acme.contact_email.try_set("@example.com"));
+    assert(!config::validate_config(cfg));
+    cfg.acme.contact_email.clear();
+    for _ in 120 { assert(cfg.acme.contact_email.try_push('a')); }
+    assert(cfg.acme.contact_email.try_append("@example.com"));
+    assert(!config::validate_config(cfg));
+    assert(cfg.acme.contact_email.try_set("ops@example.com"));
+
+    let bad_acme_doms: const u8[:][4] = ["*.example.com", "account", "localhost", "../evil.test"];
+    for bd in bad_acme_doms {
+        cfg.acme.domains.clear();
+        var dom_item: u8[..255] = [];
+        assert(dom_item.try_set(bd) && cfg.acme.domains.try_push(dom_item));
+        assert(!config::validate_config(cfg));
+    }
+
+    assert(config::parse_config_json(min_json[..], cfg));
+    assert(cfg.runtime.via_pseudonym.try_set("bad space"));
     assert(!config::validate_config(cfg));
 }
 
@@ -181,6 +221,28 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     mid_fail.append("\"listeners\":[{\"name\":\"bad\",\"bind_port\":\"oops\"}]}");
     assert(!config::parse_config_json(mid_fail[..], cfg));
     assert(cfg.control.bearer_token.len == 0);
+
+    // Oversize aligned capacities: health_check.path > 64, target.host > 128, target.sni_host > 128
+    var long65: u8[..80] = [];
+    assert(long65.try_push('/'));
+    for _ in 64 { assert(long65.try_push('p')); }
+    var bad_hc_path: u8[>..] = "{\"pools\":[{\"name\":\"p\",\"health_check\":{\"path\":\"";
+    bad_hc_path.append(long65[..]);
+    bad_hc_path.append("\"}}]}");
+    assert(!config::parse_config_json(bad_hc_path[..], cfg));
+
+    var long129: u8[..140] = [];
+    for _ in 129 { assert(long129.try_push('h')); }
+    var bad_tgt_host: u8[>..] = "{\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"";
+    bad_tgt_host.append(long129[..]);
+    bad_tgt_host.append("\",\"port\":8080}]}]}");
+    assert(!config::parse_config_json(bad_tgt_host[..], cfg));
+
+    var bad_tgt_sni: u8[>..] = "{\"pools\":[{\"name\":\"p\",\"targets\":[";
+    bad_tgt_sni.append("{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080,\"sni_host\":\"");
+    bad_tgt_sni.append(long129[..]);
+    bad_tgt_sni.append("\"}]}]}");
+    assert(!config::parse_config_json(bad_tgt_sni[..], cfg));
 }
 
 fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
@@ -210,6 +272,7 @@ fn main() {
     test_valid_configs(cfg);
     test_hash_key_sources();
     test_rejections(cfg);
+    test_acme_and_via_rejections(cfg);
     test_negative_json_parsing(cfg);
     test_zeroize_and_file_load(cfg);
     print("EDGE_CONFIG_OK\n");

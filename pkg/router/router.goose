@@ -17,6 +17,11 @@ fn copy_hash_key(val: const u8[:], out_key: u8[..256]&) -> bool {
     return true;
 }
 
+// Extracts query parameter `param` from `uri` into `out_key`. Clears `out_key` on miss.
+//
+// Example:
+//   param = "shard", uri = "/items?shard=s3"
+//   returns: true, out_key = "s3"
 fn extract_query_hash_key(param: const u8[:], uri: const u8[:], out_key: u8[..256]&) -> bool {
     guard param.len > 0 else { return false; }
     let _, raw_query, has_query = uri.split_once_byte('?');
@@ -29,6 +34,11 @@ fn extract_query_hash_key(param: const u8[:], uri: const u8[:], out_key: u8[..25
     return true;
 }
 
+// Extracts the normalized path (before `?` or `#`) from `uri` into `out_key`.
+//
+// Example:
+//   uri = "/v1/users?page=2"
+//   returns: true, out_key = "/v1/users"
 fn extract_path_hash_key(uri: const u8[:], out_key: u8[..256]&) -> bool {
     let path_only, _, _ = uri.split_once_byte('?');
     let clean_path, _, _ = path_only.split_once_byte('#');

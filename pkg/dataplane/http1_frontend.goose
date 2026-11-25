@@ -218,6 +218,11 @@ fn is_h1_websocket_upgrade(
     return key_cnt == 1 && ver_cnt == 1 && key_ok && ver_ok;
 }
 
+// Parses the request line and headers of a raw HTTP/1.x header block into `tmp` and `tracker`.
+//
+// Example:
+//   head_block = "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", start_off = 0
+//   returns: ok = true, tmp.method = "GET", tmp.url = "/ok"
 fn parse_h1_tmp_block(
     head_block: const u8[:],
     start_off:  i64,
@@ -324,6 +329,7 @@ fn parse_http1_request_head(
     }
     let exp = validate_h1_expect_headers(tmp.headers, tracker.mask, tmp.is_http10);
     guard exp.ok else {
+        reset_proxy_request_head(out_head);
         out_head.error_status = rfc::STATUS_EXPECTATION_FAILED;
         return H1_PARSE_ERROR;
     }

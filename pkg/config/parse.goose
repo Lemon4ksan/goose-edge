@@ -122,6 +122,11 @@ inline fn read_json_i64_bounded(r: json::Reader&, min_v: i64, max_v: i64, had_er
     return v;
 }
 
+// Parses a TLS `{cert_file, key_file}` object into `tls`, setting `had_err` on error.
+//
+// Example:
+//   r = `{"cert_file":"a.crt","key_file":"a.key"}`
+//   returns: had_err = false, tls.cert_file = "a.crt"
 inline fn parse_tls_obj(r: json::Reader&, tls: ListenerTlsConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -139,6 +144,11 @@ inline fn parse_tls_obj(r: json::Reader&, tls: ListenerTlsConfig&, had_err: bool
     };
 }
 
+// Parses one `{domain, cert_file, key_file}` entry and appends it to `l.sni_certs`.
+//
+// Example:
+//   r = `{"domain":"a.test","cert_file":"a.crt","key_file":"a.key"}`
+//   returns: had_err = false, l.sni_certs.len = 1
 inline fn parse_sni_cert_item(r: json::Reader&, l: ListenerConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -160,6 +170,11 @@ inline fn parse_sni_cert_item(r: json::Reader&, l: ListenerConfig&, had_err: boo
     if !l.sni_certs.try_push(item) { had_err = true; }
 }
 
+// Parses an `sni_certs` JSON array into `l.sni_certs`, setting `had_err` on error.
+//
+// Example:
+//   r = `[{"domain":"a.test","cert_file":"a.crt","key_file":"a.key"}]`
+//   returns: had_err = false, l.sni_certs.len = 1
 inline fn parse_sni_certs_arr(r: json::Reader&, l: ListenerConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -172,6 +187,11 @@ inline fn parse_sni_certs_arr(r: json::Reader&, l: ListenerConfig&, had_err: boo
     };
 }
 
+// Parses an `alpn_protocols` JSON array of strings into `l.alpn_protocols`.
+//
+// Example:
+//   r = `["h2","http/1.1"]`
+//   returns: had_err = false, l.alpn_protocols.len = 2
 inline fn parse_alpn_arr(r: json::Reader&, l: ListenerConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -186,6 +206,11 @@ inline fn parse_alpn_arr(r: json::Reader&, l: ListenerConfig&, had_err: bool&) {
     };
 }
 
+// Parses a single listener JSON object member `key` into `l`.
+//
+// Example:
+//   key = "bind_port", r = `8080`
+//   returns: had_err = false, l.bind_port = 8080
 inline fn parse_listener_member(
     key:     const u8[:],
     r:       json::Reader&,
@@ -222,6 +247,11 @@ inline fn parse_listener_member(
     }
 }
 
+// Parses one listener JSON object and appends it to `out.listeners`.
+//
+// Example:
+//   r = `{"name":"http","bind_port":8080,"protocol":"http"}`
+//   returns: had_err = false, out.listeners.len = 1
 inline fn parse_listener_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -244,6 +274,11 @@ inline fn parse_listener_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&
     }
 }
 
+// Parses the top-level `listeners` JSON array into `out.listeners`.
+//
+// Example:
+//   r = `[{"name":"http","bind_port":8080,"protocol":"http"}]`
+//   returns: had_err = false, out.listeners.len = 1
 inline fn parse_listeners_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -256,6 +291,11 @@ inline fn parse_listeners_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&
     };
 }
 
+// Parses the `control` JSON configuration object into `ctrl`.
+//
+// Example:
+//   r = `{"bind_port":9090,"bearer_token":"0123456789abcdef"}`
+//   returns: had_err = false, ctrl.bind_port = 9090
 inline fn parse_control_obj(r: json::Reader&, ctrl: ControlConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -281,6 +321,11 @@ inline fn parse_control_obj(r: json::Reader&, ctrl: ControlConfig&, had_err: boo
     };
 }
 
+// Parses `acme.domains` string array items into `acme.domains`.
+//
+// Example:
+//   r = `["example.com","api.example.com"]`
+//   returns: had_err = false, acme.domains.len = 2
 inline fn parse_acme_domains_arr(r: json::Reader&, acme: AcmeConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -295,6 +340,11 @@ inline fn parse_acme_domains_arr(r: json::Reader&, acme: AcmeConfig&, had_err: b
     };
 }
 
+// Parses the `acme` JSON configuration object into `acme`.
+//
+// Example:
+//   r = `{"enabled":true,"accept_tos":true,"domains":["example.com"]}`
+//   returns: had_err = false, acme.enabled = true
 inline fn parse_acme_obj(r: json::Reader&, acme: AcmeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -322,6 +372,11 @@ inline fn parse_acme_obj(r: json::Reader&, acme: AcmeConfig&, had_err: bool&) {
     };
 }
 
+// Parses pool `timeouts` JSON object fields into `to`.
+//
+// Example:
+//   r = `{"connect_ms":1000,"read_ms":5000}`
+//   returns: had_err = false, to.connect_ms = 1000
 inline fn parse_pool_timeouts(r: json::Reader&, to: PoolTimeouts&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -343,6 +398,11 @@ inline fn parse_pool_timeouts(r: json::Reader&, to: PoolTimeouts&, had_err: bool
     };
 }
 
+// Parses `health_check` JSON configuration fields into `hc`.
+//
+// Example:
+//   r = `{"enabled":true,"path":"/healthz","interval_ms":3000}`
+//   returns: had_err = false, hc.path = "/healthz"
 inline fn parse_health_check(r: json::Reader&, hc: HealthCheckConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -370,6 +430,11 @@ inline fn parse_health_check(r: json::Reader&, hc: HealthCheckConfig&, had_err: 
     };
 }
 
+// Parses one upstream target JSON object and appends it to `pool.targets`.
+//
+// Example:
+//   r = `{"id":"n1","host":"127.0.0.1","port":8081}`
+//   returns: had_err = false, pool.targets.len = 1
 inline fn parse_target_item(r: json::Reader&, pool: PoolConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -397,6 +462,11 @@ inline fn parse_target_item(r: json::Reader&, pool: PoolConfig&, had_err: bool&)
     if !pool.targets.try_push(t) { had_err = true; }
 }
 
+// Parses a `targets` JSON array into `pool.targets`.
+//
+// Example:
+//   r = `[{"id":"n1","host":"127.0.0.1","port":8081}]`
+//   returns: had_err = false, pool.targets.len = 1
 inline fn parse_targets_arr(r: json::Reader&, pool: PoolConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -409,6 +479,11 @@ inline fn parse_targets_arr(r: json::Reader&, pool: PoolConfig&, had_err: bool&)
     };
 }
 
+// Parses a single upstream pool JSON object member `key` into `pool`.
+//
+// Example:
+//   key = "policy", r = `"round_robin"`
+//   returns: had_err = false, pool.policy = RoundRobin
 inline fn parse_pool_member(
     key:     const u8[:],
     r:       json::Reader&,
@@ -442,6 +517,11 @@ inline fn parse_pool_member(
     }
 }
 
+// Parses one pool JSON object and appends it to `out.pools`.
+//
+// Example:
+//   r = `{"name":"app","policy":"round_robin","targets":[]}`
+//   returns: had_err = false, out.pools.len = 1
 inline fn parse_pool_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -460,6 +540,11 @@ inline fn parse_pool_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     };
 }
 
+// Parses the top-level `pools` JSON array into `out.pools`.
+//
+// Example:
+//   r = `[{"name":"app","targets":[{"id":"a1","host":"127.0.0.1","port":8081}]}]`
+//   returns: had_err = false, out.pools.len = 1
 inline fn parse_pools_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -472,6 +557,11 @@ inline fn parse_pools_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     };
 }
 
+// Parses a route `rate_limit` JSON object (`enabled`, `rps`, `burst`) into `rl`.
+//
+// Example:
+//   r = `{"rps":100,"burst":20}`
+//   returns: had_err = false, rl.enabled = true, rl.rps = 100
 inline fn parse_rate_limit(r: json::Reader&, rl: RateLimitConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -496,6 +586,11 @@ inline fn parse_rate_limit(r: json::Reader&, rl: RateLimitConfig&, had_err: bool
     }
 }
 
+// Parses a single route JSON object member `key` into `rt`.
+//
+// Example:
+//   key = "pool", r = `"app"`
+//   returns: had_err = false, rt.pool = "app"
 inline fn parse_route_member(
     key:     const u8[:],
     r:       json::Reader&,
@@ -529,6 +624,11 @@ inline fn parse_route_member(
     }
 }
 
+// Parses one route JSON object and appends it to `out.routes`.
+//
+// Example:
+//   r = `{"name":"web","host":"*","path_prefix":"/","pool":"app"}`
+//   returns: had_err = false, out.routes.len = 1
 inline fn parse_route_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -547,6 +647,11 @@ inline fn parse_route_item(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     };
 }
 
+// Parses the top-level `routes` JSON array into `out.routes`.
+//
+// Example:
+//   r = `[{"name":"web","host":"*","path_prefix":"/","pool":"app"}]`
+//   returns: had_err = false, out.routes.len = 1
 inline fn parse_routes_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
@@ -559,6 +664,11 @@ inline fn parse_routes_arr(r: json::Reader&, out: EdgeConfig&, had_err: bool&) {
     };
 }
 
+// Parses the `runtime` JSON configuration object into `rt`.
+//
+// Example:
+//   r = `{"workers":2,"via_pseudonym":"goose-edge"}`
+//   returns: had_err = false, rt.workers = 2
 inline fn parse_runtime_obj(r: json::Reader&, rt: RuntimeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
@@ -588,6 +698,11 @@ inline fn parse_runtime_obj(r: json::Reader&, rt: RuntimeConfig&, had_err: bool&
     };
 }
 
+// Parses a single top-level configuration JSON member `key` into `out`.
+//
+// Example:
+//   key = "runtime", r = `{"workers":2}`
+//   returns: had_err = false, out.runtime.workers = 2
 inline fn parse_root_member(
     key:     const u8[:],
     r:       json::Reader&,

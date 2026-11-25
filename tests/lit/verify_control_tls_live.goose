@@ -120,23 +120,22 @@ fn send_plain_control_req(port: u16, raw_req: const u8[:], out_rx: u8[..4096]&) 
     }
 }
 
-fn main() {
-    net::reset_shutdown_signals();
-    defer net::reset_shutdown_signals();
+fn assert_ctrl_tls_json_ok(raw_resp: const u8[:]) {
+    let hdr, body, ok_split = raw_resp.split_once("\r\n\r\n");
+    assert(ok_split && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(body, doc, dec);
+    assert(err.len == 0);
+    let tls_live, ok_tl = json::as_bool(json::member(root, "tls_live"));
+    assert(ok_tl && tls_live);
+}
 
-    let _ = make_dir("build");
-    let cert_path = "build/test_ctrl_tls_live.crt";
-    let key_path = "build/test_ctrl_tls_live.key";
-    defer {
-        let _ = delete_file(cert_path);
-        let _ = delete_file(key_path);
-    };
-
+fn write_tls_live_cert_files(cert_path: const u8[:], key_path: const u8[:], out_der: u8[..2048]&) {
     let seed: u8[32] = [0x6B; 32];
-    var cert_der: u8[..2048] = [];
-    assert(tls::build_test_ed25519_cert_der(seed, "localhost", "localhost", "127.0.0.1", cert_der));
+    assert(tls::build_test_ed25519_cert_der(seed, "localhost", "localhost", "127.0.0.1", out_der));
     var cert_pem: u8[>..] = [];
-    append_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    append_pem_block("CERTIFICATE", out_der[..], cert_pem);
     var key_der: u8[>..] = [
         0x30, 0x2E, 0x02, 0x01, 0x00,
         0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
@@ -149,6 +148,11 @@ fn main() {
     assert(write_file(cert_path, cert_pem[..]));
     assert(write_file(key_path, key_pem[..]));
     core::secure_zeroize_slice(key_pem[..]);
+}
+
+fn run_tls_control_live_phase(cert_path: const u8[:], key_path: const u8[:]) {
+    var cert_der: u8[..2048] = [];
+    write_tls_live_cert_files(cert_path, key_path, cert_der);
 
     var tls_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(tls_cfg.bind_host.try_set("127.0.0.1"));
@@ -162,7 +166,6 @@ fn main() {
     assert(port > 0);
 
     let tid = thread_spawn(control_tls_server_worker, TlsWorkerArgs { listener_fd: lfd, cfg: tls_cfg });
-
     var trust = tls::TrustAnchorStore { .. };
     assert(tls::add_trust_anchor_cert_der(trust, cert_der[..]));
 
@@ -182,13 +185,14 @@ fn main() {
     assert(auth_req.try_append(TEST_TLS_TOKEN));
     assert(auth_req.try_append("\r\nConnection: close\r\n\r\n"));
     send_https_control_req(port, trust, auth_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"tls_live\":true"));
+    assert_ctrl_tls_json_ok(rx[..]);
 
     net::request_shutdown();
     assert(thread_wait(tid));
     net::tcp_close(lfd);
+}
 
-    // 3. Large >64 KiB plain wire roundtrips on concurrent listener (avoids Winsock pre-accept deadlock)
+fn run_plain_large_payload_phase() {
     net::reset_shutdown_signals();
     var plain_cfg = config::ControlConfig { bind_port: 0, .. };
     assert(plain_cfg.bind_host.try_set("127.0.0.1"));
@@ -198,9 +202,12 @@ fn main() {
     let plain_port = net::tcp_getsockname_port(plain_lfd);
     assert(plain_port > 0);
 
-    let plain_tid = thread_spawn(control_tls_server_worker, TlsWorkerArgs { listener_fd: plain_lfd, cfg: plain_cfg });
+    let plain_tid = thread_spawn(
+        control_tls_server_worker, TlsWorkerArgs { listener_fd: plain_lfd, cfg: plain_cfg },
+    );
 
-    var big_chunk_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    var rx:            u8[..4096] = [];
+    var big_chunk_req: u8[>..]    = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
     big_chunk_req.append(TEST_TLS_TOKEN);
     big_chunk_req.append("\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n101d0\r\n");
     for _ in 66000 { big_chunk_req.push(' '); }
@@ -226,10 +233,26 @@ fn main() {
     max_req.append(max_hdr[..]);
     max_req.append(max_body[..]);
     send_plain_control_req(plain_port, max_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"tls_live\":true"));
+    assert_ctrl_tls_json_ok(rx[..]);
 
     net::request_shutdown();
     assert(thread_wait(plain_tid));
     net::tcp_close(plain_lfd);
+}
+
+fn main() {
+    net::reset_shutdown_signals();
+    defer net::reset_shutdown_signals();
+
+    let _ = make_dir("build");
+    let cert_path = "build/test_ctrl_tls_live.crt";
+    let key_path = "build/test_ctrl_tls_live.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+
+    run_tls_control_live_phase(cert_path, key_path);
+    run_plain_large_payload_phase();
     print("EDGE_CONTROL_TLS_LIVE_OK\n");
 }

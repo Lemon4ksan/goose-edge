@@ -757,6 +757,17 @@ fn verify_reload_and_graceful_drain(
     ));
     assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 400 Bad Request"));
 
+    // Boot-pinned listener port mutation must fail cleanly with 409 Conflict without dropping traffic.
+    var bad_port_json: u8[>..] = [];
+    build_reloaded_e2e_config(
+        core::add_sat_u64(fe_v4_port, 1) as! u16, has_v6, fe_v6_port, ctrl_port, n2_port, n3_port,
+        bad_port_json,
+    );
+    assert(send_ctrl_request(
+        ctrl_port, "POST", "/_lb/reload", true, bad_port_json[..], ctrl_rx,
+    ));
+    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
+
     // Existing traffic remains uninterrupted after failed reloads.
     var body_buf: u8[..64] = [];
     assert(send_keyed_who(fe_v4_port, "steady-check", body_buf));

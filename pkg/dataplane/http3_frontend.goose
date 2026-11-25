@@ -932,87 +932,6 @@ fn fail_h3_stream_upstream(
 
 // ---- Upstream Dial, TLS, Send Head, Retry & Body Relay ------------------
 
-fn unpack_and_parse_h3_up_head(
-    w:          const WorkerRuntime&,
-    stream:     const H3StreamSlot&,
-    raw:        u8[>..]&,
-    out_method: u8[..16]&,
-    out_uri:    u8[>..]&,
-    out_hdrs:   http::HeaderMap&,
-    out_arena:  http::OverflowArena&,
-) -> bool {
-    out_uri.clear();
-    unpack_h2_slab_chain(w, stream.up_head_head_slab, raw);
-    let crlf = core::find_crlf(raw[..]);
-    guard crlf > 0 else { return false; }
-    let method, after_m, ok_m = raw[..crlf].split_once_byte(' ');
-    let uri, _, ok_u = after_m.split_once_byte(' ');
-    guard ok_m && ok_u && method.len > 0 && uri.len > 0 && out_method.try_set(method) else {
-        return false;
-    }
-    out_uri.append(uri);
-    return http::parse_request_headers_with_overflow(raw[..], out_hdrs, out_arena, false) ==
-        http::HeaderParseError.None;
-}
-
-fn build_h3_retry_hash_key(
-    pool_cfg: const state::SnapshotPool&,
-    peer_ip:  const u8[:],
-    uri:      const u8[:],
-    hdrs:     const http::HeaderMap&,
-    arena:    const http::OverflowArena&,
-    out_key:  u8[..256]&,
-) {
-    out_key.clear();
-    guard pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
-    let _ = router::extract_hash_key(pool_cfg.hash_key, peer_ip, uri, hdrs, out_key);
-    let has_spill = arena.spill_raw.len > 0 || arena.spill_entries.len > 0;
-    if out_key.len == 0 && has_spill && pool_cfg.hash_key.kind == config::HashKeyKind.Header {
-        let hv = http::get_header_spill(hdrs, arena, pool_cfg.hash_key.param[..]);
-        let _ = out_key.try_set(hv);
-    }
-}
-
-fn commit_h3_retry_up_head(
-    w:             WorkerRuntime&,
-    new_tgt:       const proxy::UpstreamTarget&,
-    preserve_host: bool,
-    method:        const u8[:],
-    uri:           const u8[:],
-    hdrs:          http::HeaderMap&,
-    arena:         http::OverflowArena&,
-    stream:        H3StreamSlot&,
-) -> bool {
-    stream.up_head_sent_off = 0;
-    guard !preserve_host else { return true; }
-    var host_buf: u8[..160] = [];
-    guard proxy_internal::format_upstream_authority(new_tgt.host[..], new_tgt.port, false, host_buf) else {
-        return false;
-    }
-    guard http::set_or_replace_spill(hdrs, arena, "Host", host_buf[..]) else { return false; }
-
-    var new_wire: u8[>..] = [];
-    defer {
-        core::secure_zeroize_slice(new_wire[..]);
-        new_wire.clear();
-    };
-    guard proxy::serialize_upstream_request_spill(method, uri, hdrs, arena, "", new_wire) else {
-        return false;
-    }
-
-    var n_head:  i32 = -1;
-    var n_tail:  i32 = -1;
-    var n_bytes: i64 = 0;
-    guard h2_slab_append(w, n_head, n_tail, n_bytes, new_wire[..]) else { return false; }
-    free_h2_slab_chain(
-        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
-    );
-    stream.up_head_head_slab = n_head;
-    stream.up_head_tail_slab = n_tail;
-    stream.up_head_bytes = n_bytes;
-    return true;
-}
-
 fn select_h3_retry_target(
     w:      WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -1026,15 +945,12 @@ fn select_h3_retry_target(
     let pool_cfg .= snap.pools[stream.pool_idx];
     let route_cfg .= snap.routes[stream.route_idx];
     let worker_cap = calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
-    var sel_cluster = pool_cfg.cluster;
-    for i in sel_cluster.targets.len {
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
-        if (stream.tried_target_mask & bit) != 0 {
-            sel_cluster.targets[i].is_healthy = false;
-        }
+    var sel_cluster = proxy::UpstreamCluster { .. };
+    guard init_masked_retry_cluster(
+        pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
+    ) else {
+        return false;
     }
-    mask_saturated_targets(sel_cluster, worker_cap);
-    guard has_selectable_target(sel_cluster, worker_cap) else { return false; }
 
     var raw:     u8[>..]  = [];
     var m_buf:   u8[..16] = [];
@@ -1047,7 +963,9 @@ fn select_h3_retry_target(
         uri_buf.clear();
         http::reset_overflow_arena(arena);
     };
-    guard unpack_and_parse_h3_up_head(w, stream, raw, m_buf, uri_buf, hdrs, arena) else {
+    guard unpack_and_parse_slab_up_head(
+        w, stream.up_head_head_slab, raw, m_buf, uri_buf, hdrs, arena,
+    ) else {
         return false;
     }
     var peer_ip: u8[..64] = [];
@@ -1056,15 +974,17 @@ fn select_h3_retry_target(
         let _ = peer_ip.try_set(w.h3_conns[stream.h3_conn_slot].peer_ip[..]);
     }
     var hash_key: u8[..256] = [];
-    build_h3_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
+    build_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
 
     let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
     guard ok_sel && new_idx >= 0 && new_idx < pool_cfg.cluster.targets.len else {
         return false;
     }
-    guard commit_h3_retry_up_head(
+    stream.up_head_sent_off = 0;
+    guard commit_slab_retry_up_head(
         w, pool_cfg.cluster.targets[new_idx], route_cfg.preserve_host,
-        m_buf[..], uri_buf[..], hdrs, arena, stream,
+        m_buf[..], uri_buf[..], hdrs, arena,
+        stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
     ) else {
         proxy::release_upstream_connection(sel_cluster, new_idx);
         return false;

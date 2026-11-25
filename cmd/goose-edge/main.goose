@@ -472,6 +472,7 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
            slot.h2_tx_bytes == 0 &&
            slot.client_rx.len == 0 &&
            slot.client_tls_rx.len == 0 &&
+           !slot.client_tls_more_in &&
            slot.client_tls_tx.len == 0 &&
            tls::tls_endpoint_pending_wire(slot.client_tls) == 0 {
             continue;
@@ -850,7 +851,9 @@ fn preflight_reload_snapshot_fits(
     guard cmd.op == state::ControlOp.ReloadConfig else { return true; }
     var cfg = config::EdgeConfig { .. };
     defer config::reset_edge_config(cfg);
-    guard state::load_reload_target_config(st, cmd, cfg) && config::validate_config(cfg) else {
+    guard state::load_reload_target_config(st, cmd, cfg) &&
+        config::validate_config(cfg) &&
+        state::is_reload_topology_compatible(st, cfg) else {
         return true;
     }
 
