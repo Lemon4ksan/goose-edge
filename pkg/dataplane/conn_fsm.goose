@@ -22,6 +22,8 @@ const NS_TO_MS_MULHI_RECIP:        u64 = 0x10C6F7A0B5EE;
 const POLL_TAG_CLIENT:             u64 = 0;
 const POLL_TAG_H1_UPSTREAM:        u64 = 1;
 const POLL_TAG_H2_STREAM_UPSTREAM: u64 = 2;
+const H2_EDGE_MAX_STREAMS_CAP:     u32 = 128;
+const H2_EDGE_INIT_WINDOW_BYTES:   u32 = 65535;
 
 // High-level lifecycle stage for one multiplexed edge client/upstream pair.
 enum ConnStage {
@@ -233,6 +235,7 @@ struct H2StreamSlot {
     resp_head_parsed:       bool                           = false,
     resp_head_sent:         bool                           = false,
     resp_fin_sent:          bool                           = false,
+    h2_send_window_stalled: bool                           = false,
     pending_err_status:     i32                            = 0,
     disable_buffering:      bool                           = false,
     req_body_mode:          proxy::StreamBodyMode          = proxy::StreamBodyMode.FixedLength,
@@ -1216,8 +1219,13 @@ fn maybe_enter_h2_multiplex(
     guard snap.listeners[slot.listener_idx].enable_h2 else { return false; }
     let alpn = tls::tls_endpoint_selected_alpn(slot.client_tls);
     guard alpn[..] == "h2" else { return false; }
+    let sess = http2::h2_edge_open(H2_EDGE_MAX_STREAMS_CAP, H2_EDGE_INIT_WINDOW_BYTES);
+    guard sess.slot_idx >= 0 else {
+        enter_closing_stage(slot, now_ns);
+        return true;
+    }
     slot.stage = ConnStage.H2Multiplex;
-    slot.h2_sess = http2::h2_edge_open(128, 65535);
+    slot.h2_sess = sess;
     slot.h2_needs_step = true;
     slot.deadline_ns = calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
     return true;

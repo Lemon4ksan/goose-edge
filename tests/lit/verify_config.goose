@@ -8,8 +8,15 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import config from "../../pkg/config";
 
-fn make_minimal_valid_json() -> const u8[:] {
-    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"0.0.0.0\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}";
+fn append_minimal_valid_json(out: u8[>..]&) {
+    out.clear();
+    out.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"0.0.0.0\",");
+    out.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    out.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    out.append("\"pools\":[{\"name\":\"app\",\"targets\":[");
+    out.append("{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],");
+    out.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    out.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
 }
 
 fn make_full_valid_json() -> const u8[:] {
@@ -17,7 +24,9 @@ fn make_full_valid_json() -> const u8[:] {
 }
 
 fn test_valid_configs(cfg: config::EdgeConfig&) {
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
+    assert(config::parse_config_json(min_json[..], cfg));
     assert(config::validate_config(cfg));
     assert(cfg.listeners.len == 1);
     assert(cfg.listeners[0].protocol == config::ListenerProtocol.Http);
@@ -68,13 +77,15 @@ fn test_hash_key_sources() {
 }
 
 fn test_rejections(cfg: config::EdgeConfig&) {
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
     // 1. Short bearer token (< 16 chars)
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     let _ = cfg.control.bearer_token.try_set("short-token");
     assert(!config::validate_config(cfg));
 
     // 2. Non-loopback control bind_host without TLS cert/key
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     let _ = cfg.control.bind_host.try_set("0.0.0.0");
     assert(!config::validate_config(cfg));
     let _ = cfg.control.tls.cert_file.try_set("/etc/edge/ctrl.crt");
@@ -82,30 +93,30 @@ fn test_rejections(cfg: config::EdgeConfig&) {
     assert(config::validate_config(cfg));
 
     // 3. runtime.max_header_bytes > 8192
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     cfg.runtime.max_header_bytes = 8193;
     assert(!config::validate_config(cfg));
 
     // 4. runtime.workers outside 1..32
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     cfg.runtime.workers = 0;
     assert(!config::validate_config(cfg));
     cfg.runtime.workers = 33;
     assert(!config::validate_config(cfg));
 
     // 5. route.pool referencing non-existent pool
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     let _ = cfg.routes[0].pool.try_set("missing-pool");
     assert(!config::validate_config(cfg));
 
     // 6. retry_idempotent_on_connect_fail > 2
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     cfg.routes[0].retry_idempotent_on_connect_fail = 3;
     assert(!config::validate_config(cfg));
 
     // 7. HTTPS listener without default cert/key when acme_enabled == false,
     //    and HTTPS listener with acme_enabled == true when acme.enabled == false vs true
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     cfg.listeners[0].protocol = config::ListenerProtocol.Https;
     cfg.listeners[0].acme_enabled = false;
     assert(!config::validate_config(cfg));
@@ -127,7 +138,7 @@ fn test_rejections(cfg: config::EdgeConfig&) {
     assert(!config::validate_config(cfg));
 
     // 9. Duplicate (bind_host, bind_port) rejected across listeners
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    assert(config::parse_config_json(min_json[..], cfg));
     var dup_l = cfg.listeners[0];
     let _ = dup_l.name.try_set("http-in-dup");
     cfg.listeners.push(dup_l);
@@ -144,7 +155,15 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80.5}]}", cfg));
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"enable_h2\":\"yes\"}]}", cfg));
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"enable_h3\":1}]}", cfg));
-    assert(config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80,\"enable_h2\":false,\"enable_h3\":false}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}", cfg));
+    var h_off_json: u8[>..] = [];
+    h_off_json.append("{\"listeners\":[{\"name\":\"h\",\"bind_port\":80,");
+    h_off_json.append("\"enable_h2\":false,\"enable_h3\":false}],");
+    h_off_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    h_off_json.append("\"pools\":[{\"name\":\"app\",\"targets\":[");
+    h_off_json.append("{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000}]}],");
+    h_off_json.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    h_off_json.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+    assert(config::parse_config_json(h_off_json[..], cfg));
     assert(!cfg.listeners[0].enable_h2 && !cfg.listeners[0].enable_h3);
     // Out-of-range / negative integer port
     assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":-1}]}", cfg));
@@ -152,21 +171,29 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     // Over-capacity string (> 32 bytes for via_pseudonym)
     assert(!config::parse_config_json("{\"runtime\":{\"via_pseudonym\":\"012345678901234567890123456789012\"}}", cfg));
     // Over-capacity array (> 4 ALPN protocols)
-    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"alpn_protocols\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}]}", cfg));
+    var bad_alpn: u8[>..] = [];
+    bad_alpn.append("{\"listeners\":[{\"name\":\"h\",");
+    bad_alpn.append("\"alpn_protocols\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}]}");
+    assert(!config::parse_config_json(bad_alpn[..], cfg));
     // Mid-parse failure must wipe/clear bearer_token parsed earlier
-    assert(!config::parse_config_json("{\"control\":{\"bearer_token\":\"secret-token-before-fail-1234\"},\"listeners\":[{\"name\":\"bad\",\"bind_port\":\"oops\"}]}", cfg));
+    var mid_fail: u8[>..] = [];
+    mid_fail.append("{\"control\":{\"bearer_token\":\"secret-token-before-fail-1234\"},");
+    mid_fail.append("\"listeners\":[{\"name\":\"bad\",\"bind_port\":\"oops\"}]}");
+    assert(!config::parse_config_json(mid_fail[..], cfg));
     assert(cfg.control.bearer_token.len == 0);
 }
 
 fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
-    assert(config::parse_config_json(make_minimal_valid_json(), cfg));
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
+    assert(config::parse_config_json(min_json[..], cfg));
     assert(cfg.control.bearer_token.len == 16);
     config::zeroize_config_secrets(cfg);
     assert(cfg.control.bearer_token.len == 0);
 
     let tmp_path = "build/test_verify_config_tmp.json";
     let _ = make_dir("build");
-    assert(write_file(tmp_path, make_minimal_valid_json()));
+    assert(write_file(tmp_path, min_json[..]));
     defer delete_file(tmp_path);
 
     assert(config::load_config_file(tmp_path, cfg));

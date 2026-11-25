@@ -52,12 +52,81 @@ fn build_test_ed25519_pem_pair(
     core::secure_zeroize_slice(key_pem[..]);
 }
 
-fn base_config_json() -> const u8[:] {
-    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"app\",\"policy\":\"consistent_hash\",\"hash_key_source\":\"header:X-Key\",\"max_fails\":2,\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",\"interval_ms\":1000,\"timeout_ms\":500,\"healthy_threshold\":2,\"unhealthy_threshold\":2,\"expected_status\":200},\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19001,\"weight\":10}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}";
+enum PromMatchMode {
+    Exact,
+    Prefix,
 }
 
-fn reloaded_config_json() -> const u8[:] {
-    return "{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"fedcba9876543210\"},\"pools\":[{\"name\":\"v2pool\",\"policy\":\"p2c\",\"targets\":[{\"id\":\"b1\",\"host\":\"127.0.0.1\",\"port\":19099,\"weight\":5}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"v2pool\"}]}";
+fn pool_node_has_target(tgts_node: json::Node?, target_id: const u8[:]) -> bool {
+    guard tgts_node else { return false; }
+    var t_node = tgts_node.first;
+    while t_node {
+        let tid, ok_tid = json::as_string(json::member(t_node, "id"));
+        if ok_tid && tid == target_id { return true; }
+        t_node .= t_node.next;
+    }
+    return false;
+}
+
+fn status_json_has_pool_target(
+    jroot:     json::Node?,
+    pool_name: const u8[:],
+    target_id: const u8[:],
+) -> bool {
+    let pools_node = json::member(jroot, "pools");
+    guard pools_node else { return false; }
+    var p_node = pools_node.first;
+    while p_node {
+        let pname, ok_pn = json::as_string(json::member(p_node, "name"));
+        if ok_pn && pname == pool_name &&
+           pool_node_has_target(json::member(p_node, "targets"), target_id) {
+            return true;
+        }
+        p_node .= p_node.next;
+    }
+    return false;
+}
+
+fn prom_has_line(prom: const u8[:], needle: const u8[:], mode: PromMatchMode) -> bool {
+    var tok = core::make_byte_tokenizer(prom, '\n');
+    while true {
+        let line_raw, ok = core::token_next(tok);
+        guard ok else { return false; }
+        let line = line_raw.trim_end_byte('\r');
+        match mode {
+            Exact => {
+                if line == needle { return true; }
+            },
+            Prefix => {
+                if core::starts_with(line, needle) { return true; }
+            },
+        }
+    }
+    return false;
+}
+
+fn append_base_config_json(out: u8[>..]&) {
+    out.clear();
+    out.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    out.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    out.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    out.append("\"pools\":[{\"name\":\"app\",\"policy\":\"consistent_hash\",");
+    out.append("\"hash_key_source\":\"header:X-Key\",\"max_fails\":2,");
+    out.append("\"health_check\":{\"enabled\":true,\"path\":\"/healthz\",");
+    out.append("\"interval_ms\":1000,\"timeout_ms\":500,\"healthy_threshold\":2,");
+    out.append("\"unhealthy_threshold\":2,\"expected_status\":200},");
+    out.append("\"targets\":[{\"id\":\"n1\",\"host\":\"127.0.0.1\",\"port\":19001,\"weight\":10}]}],");
+    out.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+}
+
+fn append_reloaded_config_json(out: u8[>..]&) {
+    out.clear();
+    out.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    out.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    out.append("\"control\":{\"bearer_token\":\"fedcba9876543210\"},");
+    out.append("\"pools\":[{\"name\":\"v2pool\",\"policy\":\"p2c\",");
+    out.append("\"targets\":[{\"id\":\"b1\",\"host\":\"127.0.0.1\",\"port\":19099,\"weight\":5}]}],");
+    out.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"v2pool\"}]}");
 }
 
 fn pick_unused_loopback_port() -> u16 {
@@ -69,13 +138,7 @@ fn pick_unused_loopback_port() -> u16 {
     return port;
 }
 
-fn test_spsc_framed_messaging() {
-    var ring, ok_init = core::spsc_init(8);
-    assert(ok_init);
-    defer core::spsc_close(ring);
-
-    var rx_tag: u32     = 99;
-    var rx_buf: u8[>..] = [];
+fn test_spsc_basic_and_overflow(ring: const core::SpscRing&, rx_tag: u32&, rx_buf: u8[>..]&) {
     assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
 
     // Empty 0-byte payload round-trip
@@ -119,9 +182,9 @@ fn test_spsc_framed_messaging() {
     assert(rx_buf.try_set("stale-before-bad"));
     assert(!state::spsc_try_recv_framed_msg(ring, rx_tag, rx_buf));
     assert(rx_tag == 0 && rx_buf.len == 0);
+}
 
-    // Deterministic split-frame reassembly across two interleaved rings:
-    // hdr_word only -> half payload -> concurrent ring2 partial -> complete -> normal frame.
+fn test_spsc_split_frame_interleave(ring: const core::SpscRing&, rx_tag: u32&, rx_buf: u8[>..]&) {
     var ring2, ok_r2 = core::spsc_init(8);
     assert(ok_r2);
     defer core::spsc_close(ring2);
@@ -178,6 +241,17 @@ fn test_spsc_framed_messaging() {
     assert(rx_tag == 0xF00D && rx_buf[..] == "ring2-ok");
 }
 
+fn test_spsc_framed_messaging() {
+    var ring, ok_init = core::spsc_init(8);
+    assert(ok_init);
+    defer core::spsc_close(ring);
+
+    var rx_tag: u32     = 99;
+    var rx_buf: u8[>..] = [];
+    test_spsc_basic_and_overflow(ring, rx_tag, rx_buf);
+    test_spsc_split_frame_interleave(ring, rx_tag, rx_buf);
+}
+
 fn push_msg_words_range(
     ring:        const core::SpscRing&,
     tag:         u32,
@@ -206,11 +280,7 @@ fn push_msg_words_range(
     }
 }
 
-fn test_spsc_slab_pool_discard_and_capacity() {
-    var rx_tag: u32     = 0;
-    var rx_buf: u8[>..] = [];
-
-    // 1. Discard mid-frame partial state before spsc_close to prevent handle-reuse ABA leaks
+fn test_spsc_discard_before_close(rx_tag: u32&, rx_buf: u8[>..]&) {
     for _ in 4 {
         var r_tmp, ok_tmp = core::spsc_init(16);
         assert(ok_tmp);
@@ -230,8 +300,9 @@ fn test_spsc_slab_pool_discard_and_capacity() {
     assert(state::spsc_send_framed_msg(r_fresh, 0x1111, "clean-after-discard"));
     assert(state::spsc_try_recv_framed_msg(r_fresh, rx_tag, rx_buf));
     assert(rx_tag == 0x1111 && rx_buf[..] == "clean-after-discard");
+}
 
-    // 2. Stalled ring_a holding 2 slabs while ring_b repeatedly grows/releases up to 32 KiB
+fn test_spsc_partial_slab_reuse(rx_tag: u32&, rx_buf: u8[>..]&) {
     var ring_a, ok_a = core::spsc_init(2048);
     var ring_b, ok_b = core::spsc_init(4096);
     assert(ok_a && ok_b);
@@ -249,10 +320,11 @@ fn test_spsc_slab_pool_discard_and_capacity() {
     assert(!state::spsc_try_recv_framed_msg(ring_a, rx_tag, rx_buf));
 
     let sizes: i64[6] = [4500, 9000, 17000, 25000, 32000, 32000];
-    var peak_slabs: i64 = 0;
+    var peak_slabs: i64     = 0;
+    var msg_b:      u8[>..] = [];
     for cyc in 24 {
         let sz = if cyc < 5 { sizes[cyc] } else { 32000 };
-        var msg_b: u8[>..] = [];
+        msg_b.clear();
         for i in sz { msg_b.push(('0' + ((i + cyc) % 10)) as! u8); }
         let words_b = (msg_b.len + 7) >> 3;
         let half_b = words_b / 2;
@@ -272,13 +344,13 @@ fn test_spsc_slab_pool_discard_and_capacity() {
     push_msg_words_range(ring_a, 0xAAAA, msg_a[..], false, 625, words_a);
     assert(state::spsc_try_recv_framed_msg(ring_a, rx_tag, rx_buf));
     assert(rx_tag == 0xAAAA && rx_buf[..] == msg_a[..]);
-
     for &slab in state::g_spsc_partial_slabs {
         assert(!slab.active);
         for b in slab.data { assert(b == 0); }
     }
+}
 
-    // 3. Saturate all 128 partial slots; 129th ring must not pop hdr_word until one slot frees
+fn test_spsc_partial_slot_saturation(rx_tag: u32&, rx_buf: u8[>..]&) {
     var sat_rings: core::SpscRing[>..] = [];
     defer {
         for &r in sat_rings {
@@ -307,15 +379,24 @@ fn test_spsc_slab_pool_discard_and_capacity() {
     assert(rx_tag == 0 && rx_buf.len == 0);
     assert(core::spsc_count(ring_129) == cnt_129_before);
 
-    // Discard one active partial slot -> 129th ring now succeeds with intact alignment
     state::spsc_discard_framed_rx(sat_rings[0]);
     assert(state::spsc_try_recv_framed_msg(ring_129, rx_tag, rx_buf));
     assert(rx_tag == 0x9999 && rx_buf[..] == "129th-frame-intact");
 }
 
+fn test_spsc_slab_pool_discard_and_capacity() {
+    var rx_tag: u32     = 0;
+    var rx_buf: u8[>..] = [];
+    test_spsc_discard_before_close(rx_tag, rx_buf);
+    test_spsc_partial_slab_reuse(rx_tag, rx_buf);
+    test_spsc_partial_slot_saturation(rx_tag, rx_buf);
+}
+
 fn test_control_mutations_and_metrics() {
+    var base_cfg: u8[>..] = [];
+    append_base_config_json(base_cfg);
     var cfg = config::EdgeConfig { .. };
-    assert(config::parse_config_json(base_config_json(), cfg));
+    assert(config::parse_config_json(base_cfg[..], cfg));
     assert(config::validate_config(cfg));
 
     var st = state::CoordinatorState { .. };
@@ -398,7 +479,6 @@ fn test_control_mutations_and_metrics() {
     var status_cmd = state::ControlCmd { req_id: 101, op: state::ControlOp.GetStatus, .. };
     assert(!state::apply_control_cmd(st, status_cmd, 0, 1010, reply));
     assert(reply.status_code == 200 && reply.content_type[..] == "application/json");
-    assert(core::contains(reply.body[..], "\"n2\""));
 
     var status_json: u8[>..] = [];
     state::render_status_json(st, 1010, status_json);
@@ -409,6 +489,7 @@ fn test_control_mutations_and_metrics() {
     assert(jerr.len == 0);
     let ver_i64, ok_ver = json::as_i64(json::member(jroot, "config_version"));
     assert(ok_ver && ver_i64 == 4);
+    assert(status_json_has_pool_target(jroot, "app", "n2"));
 
     var metrics_cmd = state::ControlCmd { req_id: 102, op: state::ControlOp.GetMetrics, .. };
     assert(!state::apply_control_cmd(st, metrics_cmd, 0, 1010, reply));
@@ -418,11 +499,15 @@ fn test_control_mutations_and_metrics() {
     var prom: u8[>..] = [];
     state::render_prometheus_metrics(st, 1010, prom);
     assert(prom[..] == reply.body[..]);
-    assert(core::contains(prom[..], "edge_pool_requests_total{pool=\"app\"} 15"));
-    assert(core::contains(prom[..], "edge_target_health{pool=\"app\",target=\"n2\"} 1"));
-    assert(core::contains(prom[..], "edge_target_active_conns{pool=\"app\",target=\"n2\"} 7"));
-    assert(core::contains(prom[..], "edge_target_rtt_us{pool=\"app\",target=\"n2\"} 310"));
-    assert(core::contains(prom[..], "edge_cert_expiry_timestamp_seconds{domain=\"api.example.test\"}"));
+    assert(prom_has_line(prom[..], "edge_pool_requests_total{pool=\"app\"} 15", PromMatchMode.Exact));
+    assert(prom_has_line(prom[..], "edge_target_health{pool=\"app\",target=\"n2\"} 1", PromMatchMode.Exact));
+    assert(prom_has_line(
+        prom[..], "edge_target_active_conns{pool=\"app\",target=\"n2\"} 7", PromMatchMode.Exact,
+    ));
+    assert(prom_has_line(prom[..], "edge_target_rtt_us{pool=\"app\",target=\"n2\"} 310", PromMatchMode.Exact));
+    assert(prom_has_line(
+        prom[..], "edge_cert_expiry_timestamp_seconds{domain=\"api.example.test\"}", PromMatchMode.Prefix,
+    ));
 
     // 4. Snapshot encode/decode + SPSC transfer round-trip
     var snap_tx = state::RuntimeSnapshot { .. };
@@ -579,15 +664,25 @@ fn test_control_mutations_and_metrics() {
     assert(st.pools[0].name[..] == "app" && st.pools[0].target_ids[0][..] == "n2");
 
     // ReloadConfig with missing TLS cert/key files on disk must fail closed (400)
-    let missing_cert_cfg = "{\"listeners\":[{\"name\":\"https-in\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,\"protocol\":\"https\",\"tls\":{\"cert_file\":\"build/does_not_exist_999.crt\",\"key_file\":\"build/does_not_exist_999.key\"}}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"newp\",\"targets\":[{\"id\":\"x1\",\"host\":\"127.0.0.1\",\"port\":19005}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"newp\"}]}";
-    assert(bad_reload.config_json.try_set(missing_cert_cfg));
+    var missing_cert_cfg: u8[>..] = [];
+    missing_cert_cfg.append("{\"listeners\":[{\"name\":\"https-in\",\"bind_host\":\"127.0.0.1\",");
+    missing_cert_cfg.append("\"bind_port\":8443,\"protocol\":\"https\",");
+    missing_cert_cfg.append("\"tls\":{\"cert_file\":\"build/does_not_exist_999.crt\",");
+    missing_cert_cfg.append("\"key_file\":\"build/does_not_exist_999.key\"}}],");
+    missing_cert_cfg.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    missing_cert_cfg.append("\"pools\":[{\"name\":\"newp\",\"targets\":[");
+    missing_cert_cfg.append("{\"id\":\"x1\",\"host\":\"127.0.0.1\",\"port\":19005}]}],");
+    missing_cert_cfg.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"newp\"}]}");
+    assert(bad_reload.config_json.try_set(missing_cert_cfg[..]));
     assert(!state::apply_control_cmd(st, bad_reload, 0, 1018, reply));
     assert(reply.status_code == 400 && st.config_version == 13);
     assert(st.pools[0].name[..] == "app" && st.pools[0].target_ids[0][..] == "n2");
 
     // Valid ReloadConfig replaces pools, preserves ACME SNI cert, and bumps config_version
+    var reload_cfg_json: u8[>..] = [];
+    append_reloaded_config_json(reload_cfg_json);
     var good_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
-    assert(good_reload.config_json.try_set(reloaded_config_json()));
+    assert(good_reload.config_json.try_set(reload_cfg_json[..]));
     assert(state::apply_control_cmd(st, good_reload, 0, 1019, reply));
     assert(reply.status_code == 200 && st.config_version == 14);
     assert(st.pools[0].name[..] == "v2pool" && st.pools[0].target_ids[0][..] == "b1");
@@ -597,7 +692,9 @@ fn test_control_mutations_and_metrics() {
     // ReloadConfig from config_path file on disk, then empty-cmd reload from stored st.config_path
     let _ = make_dir("build");
     let reload_path = "build/test_state_reload.json";
-    assert(write_file(reload_path, base_config_json()));
+    var base_cfg_disk: u8[>..] = [];
+    append_base_config_json(base_cfg_disk);
+    assert(write_file(reload_path, base_cfg_disk[..]));
     defer { let _ = delete_file(reload_path); };
     var path_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(path_reload.config_path.try_set(reload_path));
@@ -657,7 +754,7 @@ fn test_active_health_stepping() {
 
     var prom: u8[>..] = [];
     state::render_prometheus_metrics(st, 2005, prom);
-    assert(core::contains(prom[..], "edge_target_health{pool=\"probe-pool\",target=\"h1\"} 0"));
+    assert(prom_has_line(prom[..], "edge_target_health{pool=\"probe-pool\",target=\"h1\"} 0", PromMatchMode.Exact));
 
     // Passive failure via TelemetryBatch trips a healthy target Down and bumps config_version.
     let _ = proxy::on_probe_success(st.pools[0].health_checker, st.pools[0].cluster, 0, 120);
@@ -751,6 +848,72 @@ fn test_disk_certs_and_snapshot_default_cert() {
     assert(!state::init_coordinator_state(missing_cfg, 3000, bad_st));
 }
 
+fn fill_remaining_sni_slots_to_cap(
+    st:       state::CoordinatorState&,
+    cert_pem: const u8[:],
+    key_pem:  const u8[:],
+) {
+    var dom: u8[>..] = [];
+    for idx in 62 {
+        var ev_i = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+        dom.clear();
+        dom.append("host");
+        idx.format_i64_dec(dom);
+        dom.append(".example.test");
+        assert(ev_i.domain.try_set(dom[..]));
+        assert(ev_i.cert_pem.try_set(cert_pem));
+        assert(ev_i.key_pem.try_set(key_pem));
+        assert(state::apply_acme_event(st, ev_i));
+    }
+}
+
+fn verify_sni_trailing_dot_and_overflow(st: state::CoordinatorState&, def_key: const u8[:]) {
+    var bad_ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(bad_ev.domain.try_set("bad.example.test"));
+    assert(bad_ev.cert_pem.try_set("NOT-A-VALID-CERT-PEM"));
+    assert(bad_ev.key_pem.try_set(def_key));
+    assert(!state::apply_acme_event(st, bad_ev));
+    assert(st.sni_certs.len == 1 && server::sni_registry_count(st.sni) == 0);
+
+    var ev_dot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_dot.domain.try_set("dup.example.test."));
+    let seed_a: u8[32] = [0x41; 32];
+    build_test_ed25519_pem_pair(seed_a, "dup.example.test", ev_dot.cert_pem, ev_dot.key_pem);
+    assert(state::apply_acme_event(st, ev_dot));
+    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
+    assert(st.sni_certs[1].domain[..] == "dup.example.test");
+
+    var ev_nodot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_nodot.domain.try_set("dup.example.test"));
+    let seed_b: u8[32] = [0x42; 32];
+    build_test_ed25519_pem_pair(seed_b, "dup.example.test", ev_nodot.cert_pem, ev_nodot.key_pem);
+    assert(state::apply_acme_event(st, ev_nodot));
+    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
+    let resolved_dup, ok_dup = server::resolve_sni_registry(st.sni, "dup.example.test");
+    assert(ok_dup && resolved_dup.cert_pem == ev_nodot.cert_pem[..]);
+
+    fill_remaining_sni_slots_to_cap(st, ev_nodot.cert_pem[..], ev_nodot.key_pem[..]);
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+
+    let ver_before = st.config_version;
+    var ev_over = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
+    assert(ev_over.domain.try_set("overflow.example.test"));
+    assert(ev_over.cert_pem.try_set(ev_nodot.cert_pem[..]));
+    assert(ev_over.key_pem.try_set(ev_nodot.key_pem[..]));
+    assert(!state::apply_acme_event(st, ev_over));
+    assert(st.config_version == ver_before);
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    let _, ok_over = server::resolve_sni_registry(st.sni, "overflow.example.test");
+    assert(!ok_over);
+
+    assert(state::apply_acme_event(st, ev_dot));
+    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    state::zeroize_acme_event(bad_ev);
+    state::zeroize_acme_event(ev_dot);
+    state::zeroize_acme_event(ev_nodot);
+    state::zeroize_acme_event(ev_over);
+}
+
 fn test_sni_trailing_dot_and_capacity_rollback() {
     let _ = make_dir("build");
     let cert_path = "build/test_cap_def.crt";
@@ -782,66 +945,7 @@ fn test_sni_trailing_dot_and_capacity_rollback() {
     defer state::zeroize_coordinator_state(st);
     assert(state::init_coordinator_state(cfg, 4000, st));
     assert(st.sni_certs.len == 1 && server::sni_registry_count(st.sni) == 0);
-
-    // Non-X.509 garbage cert PEM must be rejected cleanly on InstallSniCert
-    var bad_ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
-    assert(bad_ev.domain.try_set("bad.example.test"));
-    assert(bad_ev.cert_pem.try_set("NOT-A-VALID-CERT-PEM"));
-    assert(bad_ev.key_pem.try_set(def_key[..]));
-    assert(!state::apply_acme_event(st, bad_ev));
-    assert(st.sni_certs.len == 1 && server::sni_registry_count(st.sni) == 0);
-
-    // Trailing-dot deduplication: "dup.example.test." then "dup.example.test" updates in place
-    var ev_dot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
-    assert(ev_dot.domain.try_set("dup.example.test."));
-    let seed_a: u8[32] = [0x41; 32];
-    build_test_ed25519_pem_pair(seed_a, "dup.example.test", ev_dot.cert_pem, ev_dot.key_pem);
-    assert(state::apply_acme_event(st, ev_dot));
-    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
-    assert(st.sni_certs[1].domain[..] == "dup.example.test");
-
-    var ev_nodot = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
-    assert(ev_nodot.domain.try_set("dup.example.test"));
-    let seed_b: u8[32] = [0x42; 32];
-    build_test_ed25519_pem_pair(seed_b, "dup.example.test", ev_nodot.cert_pem, ev_nodot.key_pem);
-    assert(state::apply_acme_event(st, ev_nodot));
-    assert(st.sni_certs.len == 2 && server::sni_registry_count(st.sni) == 1);
-    let resolved_dup, ok_dup = server::resolve_sni_registry(st.sni, "dup.example.test");
-    assert(ok_dup && resolved_dup.cert_pem == ev_nodot.cert_pem[..]);
-
-    // Fill remaining 62 SNI slots (1 default + 63 SNI = 64 total MAX_SNI_CERT_ENTRIES)
-    for idx in 62 {
-        var ev_i = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
-        var dom: u8[>..] = [];
-        dom.append("host");
-        idx.format_i64_dec(dom);
-        dom.append(".example.test");
-        assert(ev_i.domain.try_set(dom[..]));
-        assert(ev_i.cert_pem.try_set(ev_nodot.cert_pem[..]));
-        assert(ev_i.key_pem.try_set(ev_nodot.key_pem[..]));
-        assert(state::apply_acme_event(st, ev_i));
-    }
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
-
-    // 65th entry MUST fail before mutating st.sni, keeping st.sni_certs and st.sni in sync
-    let ver_before = st.config_version;
-    var ev_over = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
-    assert(ev_over.domain.try_set("overflow.example.test"));
-    assert(ev_over.cert_pem.try_set(ev_nodot.cert_pem[..]));
-    assert(ev_over.key_pem.try_set(ev_nodot.key_pem[..]));
-    assert(!state::apply_acme_event(st, ev_over));
-    assert(st.config_version == ver_before);
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
-    let _, ok_over = server::resolve_sni_registry(st.sni, "overflow.example.test");
-    assert(!ok_over);
-
-    // Updating an existing entry at capacity still succeeds
-    assert(state::apply_acme_event(st, ev_dot));
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
-    state::zeroize_acme_event(bad_ev);
-    state::zeroize_acme_event(ev_dot);
-    state::zeroize_acme_event(ev_nodot);
-    state::zeroize_acme_event(ev_over);
+    verify_sni_trailing_dot_and_overflow(st, def_key[..]);
 }
 
 fn main() {

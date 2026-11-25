@@ -11,15 +11,18 @@ import router from "../../pkg/router";
 import state from "../../pkg/state";
 import dataplane from "../../pkg/dataplane";
 
-const H2_CLIENT_PREFACE:  const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const H2_LARGE_BODY_LEN:  i64         = 65536;
-const H2_BIG_HDR_LEN:     i64         = 9000;
-const H2_WIN_REPLENISH:   i64         = 16384;
-const H2_RAPID_RST_COUNT: u32         = 1100;
-const HTTP_TAG_SSE_OPEN:  u32         = 1;
-const HTTP_TAG_SSE_FREE:  u32         = 2;
-const HTTP_TAG_STOP:      u32         = 99;
-const WAIT_TIMEOUT_NS:    u64         = 5000000000;
+const H2_CLIENT_PREFACE:   const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_LARGE_BODY_LEN:   i64         = 65536;
+const H2_BIG_HDR_LEN:      i64         = 9000;
+const H2_BIG_RESP_HDR_LEN: i64         = 9500;
+const H2_WIN_REPLENISH:    i64         = 16384;
+const H2_RAPID_RST_COUNT:  u32         = 1100;
+const HTTP_TAG_SSE_OPEN:   u32         = 1;
+const HTTP_TAG_SSE_FREE:   u32         = 2;
+const HTTP_TAG_LIVE_QUERY: u32         = 3;
+const HTTP_TAG_LIVE_FINAL: u32         = 4;
+const HTTP_TAG_STOP:       u32         = 99;
+const WAIT_TIMEOUT_NS:     u64         = 5000000000;
 
 fn wait_deadline_ns() -> u64 {
     return core::add_sat_u64(core::as_nanos(core::monotonic_now()), WAIT_TIMEOUT_NS);
@@ -230,6 +233,19 @@ fn queue_mock_64k_echo_reply(c: MockUpstreamConn&) {
     c.mode = MockConnMode.WriteReply;
 }
 
+fn queue_mock_big_resp_headers(c: MockUpstreamConn&) {
+    c.tx.clear();
+    c.tx_off = 0;
+    assert(c.tx.try_append("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
+    assert(c.tx.try_append("Connection: x-secret-hop, keep-alive\r\n"));
+    assert(c.tx.try_append("X-Secret-Hop: scrub-me\r\nX-Big-Resp: "));
+    for _ in H2_BIG_RESP_HDR_LEN {
+        assert(c.tx.try_push('q'));
+    }
+    assert(c.tx.try_append("\r\nContent-Length: 7\r\n\r\nbighead"));
+    c.mode = MockConnMode.WriteReply;
+}
+
 fn queue_mock_simple_reply(c: MockUpstreamConn&, path: const u8[:]) {
     c.tx.clear();
     c.tx_off = 0;
@@ -268,6 +284,22 @@ fn step_mock_read_head(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
         c.tx_off = 0;
         c.rx.clear();
         c.mode = MockConnMode.WsTunnel;
+        return;
+    }
+    if path == "/eof-early" {
+        c.mode = MockConnMode.Closing;
+        return;
+    }
+    if path == "/trunc-cl" {
+        assert(c.tx.try_set(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial-50",
+        ));
+        c.tx_off = 0;
+        c.mode = MockConnMode.WriteReply;
+        return;
+    }
+    if path == "/big-resp-hdrs" {
+        queue_mock_big_resp_headers(c);
         return;
     }
     if path == "/sse" {
@@ -471,8 +503,14 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
 
     var dec_buf: u8[>..] = [];
     while true {
-        if state::spsc_try_recv_framed_msg(args.stop_rx, tag, dec_buf) && tag == HTTP_TAG_STOP {
-            break;
+        if state::spsc_try_recv_framed_msg(args.stop_rx, tag, dec_buf) {
+            if tag == HTTP_TAG_STOP { break; }
+            if tag == HTTP_TAG_LIVE_QUERY {
+                var qmsg: u8[..32] = [];
+                let live_cnt = dataplane::worker_live_target_conns(w, 0, 0) as i64;
+                live_cnt.format_i64_dec(qmsg);
+                let _ = state::spsc_send_framed_msg(args.live_tx, HTTP_TAG_LIVE_QUERY, qmsg[..]);
+            }
         }
         if state::spsc_try_recv_framed_msg(args.snap_rx, tag, wire) && tag == state::SPSC_MSG_SNAPSHOT {
             if state::decode_runtime_snapshot(wire[..], snap) {
@@ -493,7 +531,7 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
     var live_msg: u8[..32] = [];
     let total_live = (dataplane::worker_live_target_conns(w, 0, 0) as i64) + w.active_conn_count;
     total_live.format_i64_dec(live_msg);
-    let _ = state::spsc_send_framed_msg(args.live_tx, 1, live_msg[..]);
+    let _ = state::spsc_send_framed_msg(args.live_tx, HTTP_TAG_LIVE_FINAL, live_msg[..]);
 }
 
 // ---- TLS 1.3 + HTTP/2 + HTTP/1.1 Test Clients ---------------------------
@@ -614,17 +652,23 @@ fn tls_send_app_all(
 }
 
 struct H2ClientStream {
-    id:        u32       = 0,
-    status:    i32       = 0,
-    alt_svc:   u8[..128] = [],
-    x_big_len: u8[..32]  = [],
-    body_len:  i64       = 0,
-    body_bad:  bool      = false,
-    body_head: u8[..256] = [],
-    got_head:  bool      = false,
-    got_end:   bool      = false,
-    unacked:   i64       = 0,
-    send_win:  i64       = 65535,
+    id:             u32       = 0,
+    status:         i32       = 0,
+    alt_svc:        u8[..128] = [],
+    x_big_len:      u8[..32]  = [],
+    big_resp_len:   i64       = 0,
+    has_secret_hop: bool      = false,
+    has_conn_hdr:   bool      = false,
+    body_len:       i64       = 0,
+    body_bad:       bool      = false,
+    body_head:      u8[..256] = [],
+    body_head_full: bool      = false,
+    got_head:       bool      = false,
+    got_end:        bool      = false,
+    got_rst:        bool      = false,
+    rst_err:        u32       = 0,
+    unacked:        i64       = 0,
+    send_win:       i64       = 65535,
 }
 
 root struct H2TestClient {
@@ -632,7 +676,7 @@ root struct H2TestClient {
     ep:            tls::TlsEndpoint     = tls::TlsEndpoint { .. },
     tls_rx:        u8[..16384]          = [],
     hpack_enc:     wire::WireHpackState = wire::WireHpackState {},
-    hpack_dec:     wire::WireHpackState = wire::WireHpackState {},
+    hpack_dec:     http2::DynamicTable  = http2::new_dynamic_table(4096),
     app_rx:        u8[>..]              = [],
     hdr_acc:       u8[..65536]          = [],
     hdr_acc_sid:   u32                  = 0,
@@ -661,17 +705,25 @@ fn record_h2_response_headers(
     is_fin:    bool,
 ) {
     let idx = find_or_add_h2_stream(cli, sid);
-    var pseudo = wire::WireH2PseudoHeaders {};
+    var pseudo = http2::PseudoHeaders { .. };
     var hmap = http::HeaderMap { .. };
-    let derr = wire::hpack_decode_block(cli.hpack_dec, hdr_block, pseudo, hmap, true);
+    var arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(arena);
+    let derr = http2::decode_hpack_to_map_spill(
+        cli.hpack_dec, hdr_block, pseudo, hmap, arena, 65535, true,
+    );
     assert(derr == 0);
     let st .= cli.streams[idx];
     st.got_head = true;
     st.status = pseudo.status;
-    let asvc = http::get_header(hmap, "alt-svc");
+    let asvc = http::get_header_spill(hmap, arena, "alt-svc");
     if asvc.len > 0 { assert(st.alt_svc.try_set(asvc)); }
-    let xbig = http::get_header(hmap, "x-big-len");
+    let xbig = http::get_header_spill(hmap, arena, "x-big-len");
     if xbig.len > 0 { assert(st.x_big_len.try_set(xbig)); }
+    let xbr = http::get_header_spill(hmap, arena, "x-big-resp");
+    if xbr.len > 0 { st.big_resp_len = xbr.len; }
+    if http::has_header_spill(hmap, arena, "x-secret-hop") { st.has_secret_hop = true; }
+    if http::has_header_spill(hmap, arena, "connection") { st.has_conn_hdr = true; }
     if is_fin { st.got_end = true; }
 }
 
@@ -691,6 +743,30 @@ fn send_h2_window_updates_if_needed(cli: H2TestClient&, sid: u32) {
     if wu.len > 0 {
         assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, wu[..]));
     }
+}
+
+fn process_h2_data_frame(
+    cli:     H2TestClient&,
+    sid:     u32,
+    flags:   u8,
+    payload: const u8[:],
+) {
+    let idx = find_or_add_h2_stream(cli, sid);
+    let st .= cli.streams[idx];
+    let check_pattern = sid == 5 || sid == 11;
+    for b, i in payload {
+        if check_pattern && b != pattern_byte_at(st.body_len + i) {
+            st.body_bad = true;
+        }
+        if !st.body_head_full && !st.body_head.try_push(b) {
+            st.body_head_full = true;
+        }
+    }
+    st.body_len += payload.len;
+    st.unacked += payload.len;
+    cli.conn_unack += payload.len;
+    if (flags & rfc::H2_FLAG_END_STREAM) != 0 { st.got_end = true; }
+    send_h2_window_updates_if_needed(cli, sid);
 }
 
 fn process_h2_frame(cli: H2TestClient&, fh: const wire::WireFrameHeader&, payload: const u8[:]) {
@@ -726,6 +802,14 @@ fn process_h2_frame(cli: H2TestClient&, fh: const wire::WireFrameHeader&, payloa
         cli.goaway_err = core::read_be_u32(payload, 4);
         return;
     }
+    if fh.frame_type == rfc::H2_FRAME_RST_STREAM && payload.len == 4 && fh.stream_id > 0 {
+        let idx = find_or_add_h2_stream(cli, fh.stream_id);
+        let st .= cli.streams[idx];
+        st.got_rst = true;
+        st.rst_err = core::read_be_u32(payload, 0);
+        st.got_end = true;
+        return;
+    }
     if fh.frame_type == rfc::H2_FRAME_WINDOW_UPDATE && payload.len == 4 {
         let inc = (core::read_be_u32(payload, 0) & 0x7FFFFFFF) as i64;
         if fh.stream_id == 0 {
@@ -759,21 +843,7 @@ fn process_h2_frame(cli: H2TestClient&, fh: const wire::WireFrameHeader&, payloa
         return;
     }
     if fh.frame_type == rfc::H2_FRAME_DATA && fh.stream_id > 0 {
-        let idx = find_or_add_h2_stream(cli, fh.stream_id);
-        let st .= cli.streams[idx];
-        for b, i in payload {
-            if fh.stream_id == 5 {
-                if b != pattern_byte_at(st.body_len + i) { st.body_bad = true; }
-            }
-            if st.body_head.len < st.body_head.cap {
-                let _ = st.body_head.try_push(b);
-            }
-        }
-        st.body_len += payload.len;
-        st.unacked += payload.len;
-        cli.conn_unack += payload.len;
-        if (fh.flags & rfc::H2_FLAG_END_STREAM) != 0 { st.got_end = true; }
-        send_h2_window_updates_if_needed(cli, fh.stream_id);
+        process_h2_data_frame(cli, fh.stream_id, fh.flags, payload);
     }
 }
 
@@ -851,15 +921,15 @@ fn h2_init_client(port: u16, ca_der: const u8[:], cli: H2TestClient&) {
     cli.fd = fd;
     cli.ep = ep;
     let enc, ok_e = wire::init_hpack_state(4096, 65535);
-    let dec, ok_d = wire::init_hpack_state(4096, 65535);
-    assert(ok_e && ok_d);
+    assert(ok_e);
     cli.hpack_enc = enc;
-    cli.hpack_dec = dec;
+    cli.hpack_dec = http2::new_dynamic_table(4096);
 
     var init_wire: u8[>..] = [];
     init_wire.append(H2_CLIENT_PREFACE);
-    var settings: wire::WireSetting[1] = [
+    var settings: wire::WireSetting[2] = [
         wire::h2_setting(rfc::H2_SETTING_INITIAL_WINDOW_SIZE, 65535),
+        wire::h2_setting(rfc::H2_SETTING_MAX_HEADER_LIST_SIZE, 65535),
     ];
     assert(wire::encode_settings_frame(settings[..], init_wire));
     assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, init_wire[..]));
@@ -956,20 +1026,22 @@ fn run_concurrent_h1_and_ws_over_tls(fe_port: u16, ca_der: const u8[:], expected
     assert(core::contains(ws_rx[..], "ping-ws-echo"));
 }
 
-fn build_test_config_json(
-    fe_port:   u16,
-    up_port:   u16,
-    enable_h2: bool,
-    enable_h3: bool,
-    out_cfg:   config::EdgeConfig&,
-) {
+struct H2TestConfigOpts {
+    fe_port:    u16         = 0,
+    up_port:    u16         = 0,
+    enable_h2:  bool        = true,
+    enable_h3:  bool        = true,
+    route_name: const u8[:] = "root",
+}
+
+fn build_test_config_json(opts: H2TestConfigOpts, out_cfg: config::EdgeConfig&) {
     var j: u8[>..] = [];
     j.append("{\"listeners\":[{\"name\":\"https\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, j);
+    core::format_u64_dec(opts.fe_port, j);
     j.append(",\"protocol\":\"https\",\"acme_enabled\":true,\"enable_h2\":");
-    j.append(if enable_h2 { "true" } else { "false" });
+    j.append(if opts.enable_h2 { "true" } else { "false" });
     j.append(",\"enable_h3\":");
-    j.append(if enable_h3 { "true" } else { "false" });
+    j.append(if opts.enable_h3 { "true" } else { "false" });
     j.append("}],\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",");
     j.append("\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",");
     j.append("\"domains\":[\"edge.local\"],\"accept_tos\":true},");
@@ -977,15 +1049,34 @@ fn build_test_config_json(
     j.append("\"pools\":[{\"name\":\"up\",\"max_fails\":5,\"max_conns_per_target\":64,");
     j.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":10000},");
     j.append("\"targets\":[{\"id\":\"t0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, j);
-    j.append("}]}],\"routes\":[{\"name\":\"root\",\"host\":\"edge.local\",\"path_prefix\":\"/\",");
+    core::format_u64_dec(opts.up_port, j);
+    j.append("}]}],\"routes\":[{\"name\":\"");
+    j.append(opts.route_name);
+    j.append("\",\"host\":\"edge.local\",\"path_prefix\":\"/\",");
     j.append("\"pool\":\"up\",\"allow_websocket\":true,\"disable_response_buffering\":true,");
     j.append("\"max_body_bytes\":262144}],\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,");
     j.append("\"max_header_bytes\":8192}}");
     assert(config::parse_config_json(j[..], out_cfg));
     assert(config::validate_config(out_cfg));
-    assert(out_cfg.listeners[0].enable_h2 == enable_h2);
-    assert(out_cfg.listeners[0].enable_h3 == enable_h3);
+    assert(out_cfg.listeners[0].enable_h2 == opts.enable_h2);
+    assert(out_cfg.listeners[0].enable_h3 == opts.enable_h3);
+}
+
+fn push_test_snapshot_with_coord(
+    cfg:       const config::EdgeConfig&,
+    cert_pem:  const u8[:],
+    key_pem:   const u8[:],
+    snap_ring: const core::SpscRing&,
+    out_coord: state::CoordinatorState&,
+) {
+    assert(state::init_coordinator_state(cfg, 1700000000, out_coord));
+    assert(state::upsert_sni_cert_storage(out_coord, "edge.local", cert_pem, key_pem, 0, true, false));
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(out_coord, snap));
+    var wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap, wire));
+    assert(state::spsc_send_framed_msg(snap_ring, state::SPSC_MSG_SNAPSHOT, wire[..]));
 }
 
 fn push_test_snapshot(
@@ -995,19 +1086,49 @@ fn push_test_snapshot(
     snap_ring: const core::SpscRing&,
 ) {
     var coord = state::CoordinatorState { .. };
-    assert(state::init_coordinator_state(cfg, 1700000000, coord));
-    assert(state::upsert_sni_cert_storage(coord, "edge.local", cert_pem, key_pem, 0, true, false));
-    var snap = state::RuntimeSnapshot { .. };
-    defer state::zeroize_runtime_snapshot(snap);
-    assert(state::build_runtime_snapshot(coord, snap));
-    var wire: u8[>..] = [];
-    assert(state::encode_runtime_snapshot(snap, wire));
-    assert(state::spsc_send_framed_msg(snap_ring, state::SPSC_MSG_SNAPSHOT, wire[..]));
+    defer state::zeroize_coordinator_state(coord);
+    push_test_snapshot_with_coord(cfg, cert_pem, key_pem, snap_ring, coord);
+}
+
+fn query_worker_live_target_conns(
+    w_cmd_ring: const core::SpscRing&,
+    live_ring:  const core::SpscRing&,
+) -> i32 {
+    assert(state::spsc_send_framed_msg(w_cmd_ring, HTTP_TAG_LIVE_QUERY, "q"));
+    var qtag: u32     = 0;
+    var qmsg: u8[>..] = [];
+    let dl = wait_deadline_ns();
+    while core::as_nanos(core::monotonic_now()) < dl {
+        if state::spsc_try_recv_framed_msg(live_ring, qtag, qmsg) && qtag == HTTP_TAG_LIVE_QUERY {
+            let v, ok = qmsg[..].parse_i64_dec();
+            assert(ok);
+            return v as i32;
+        }
+        core::sleep(core::millis(1));
+    }
+    assert(false);
+    return -1;
+}
+
+fn wait_worker_live_target_conns(
+    w_cmd_ring: const core::SpscRing&,
+    live_ring:  const core::SpscRing&,
+    expected:   i32,
+) -> i32 {
+    let dl = wait_deadline_ns();
+    while core::as_nanos(core::monotonic_now()) < dl {
+        let cnt = query_worker_live_target_conns(w_cmd_ring, live_ring);
+        if cnt == expected { return cnt; }
+        core::sleep(core::millis(2));
+    }
+    assert(false);
+    return -1;
 }
 
 fn send_post_64k_chunks(cli: H2TestClient&, sid: u32, start: i64, end: i64) {
     var off = start;
     var chunk: u8[..16384] = [];
+    var frame: u8[>..]     = [];
     let dl = wait_deadline_ns();
     while off < end && core::as_nanos(core::monotonic_now()) < dl {
         assert(h2_client_pump_once(cli));
@@ -1018,9 +1139,9 @@ fn send_post_64k_chunks(cli: H2TestClient&, sid: u32, start: i64, end: i64) {
             continue;
         }
         chunk.clear();
+        frame.clear();
         let take = min(min(8192, end - off), avail);
         for i in take { assert(chunk.try_push(pattern_byte_at(off + i))); }
-        var frame: u8[>..] = [];
         let is_fin = (off + take) == H2_LARGE_BODY_LEN;
         assert(wire::encode_data_frame(sid, chunk[..], is_fin, frame));
         assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, frame[..]));
@@ -1054,6 +1175,223 @@ fn pump_h2_until_body_substr(cli: H2TestClient&, sid: u32, sub: const u8[:]) {
     assert(false);
 }
 
+fn run_h2_multiplex_and_h1_phase(
+    cli:             H2TestClient&,
+    fe_port:         u16,
+    cert_der:        const u8[:],
+    expected_altsvc: const u8[:],
+) {
+    var big_val: u8[>..] = [];
+    for _ in H2_BIG_HDR_LEN { big_val.push('z'); }
+
+    h2_send_request_headers(cli, 1, "GET", "/get-a", "", "", "", true);
+    h2_send_request_headers(cli, 3, "GET", "/sse", "", "", "", true);
+    h2_send_request_headers(cli, 5, "POST", "/post-64k", "65536", "", "", false);
+    h2_send_request_headers(cli, 7, "GET", "/get-b", "", "x-big-hdr", big_val[..], true);
+    send_post_64k_chunks(cli, 5, 0, 32768);
+
+    // Wait for SSE tick-1 while stream 5 is still open and uploading!
+    pump_h2_until_body_substr(cli, 3, "data: tick-1");
+    pump_h2_until_stream_end(cli, 1);
+    pump_h2_until_stream_end(cli, 7);
+
+    // Concurrent "http/1.1" + WebSocket 101 client on the same TLS listener.
+    var expected_h1_hdr: u8[..96] = [];
+    assert(expected_h1_hdr.try_append("Alt-Svc: "));
+    assert(expected_h1_hdr.try_append(expected_altsvc));
+    run_concurrent_h1_and_ws_over_tls(fe_port, cert_der, expected_h1_hdr[..]);
+
+    send_post_64k_chunks(cli, 5, 32768, H2_LARGE_BODY_LEN);
+    pump_h2_until_stream_end(cli, 5);
+
+    let s1 .= cli.streams[find_or_add_h2_stream(cli, 1)];
+    let s5 .= cli.streams[find_or_add_h2_stream(cli, 5)];
+    let s7 .= cli.streams[find_or_add_h2_stream(cli, 7)];
+    assert(s1.status == rfc::STATUS_OK && s1.body_head[..] == "alpha");
+    assert(s1.alt_svc[..] == expected_altsvc);
+    assert(s5.status == rfc::STATUS_OK && s5.body_len == H2_LARGE_BODY_LEN);
+    assert(!s5.body_bad && s5.alt_svc[..] == expected_altsvc);
+    assert(s7.status == rfc::STATUS_OK && s7.body_head[..] == "bravo");
+    assert(s7.x_big_len[..] == "9000" && s7.alt_svc[..] == expected_altsvc);
+}
+
+fn run_h2_chunked_eof_and_spill_cases(cli: H2TestClient&, expected_altsvc: const u8[:]) {
+    let p_miss, ok_pm = wire::make_h2_request_pseudo("GET", "https", "missing.local", "/get-a");
+    assert(ok_pm);
+    var miss_h:    http::HeaderMap = http::HeaderMap { .. };
+    var miss_wire: u8[>..]         = [];
+    assert(wire::encode_h2_headers_frame_from_map(cli.hpack_enc, 9, p_miss, miss_h, true, miss_wire));
+    assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, miss_wire[..]));
+    pump_h2_until_stream_end(cli, 9);
+    let s9 .= cli.streams[find_or_add_h2_stream(cli, 9)];
+    assert(s9.status == rfc::STATUS_NOT_FOUND && s9.alt_svc[..] == expected_altsvc);
+
+    // Chunked H2 POST (no Content-Length) verifying 0\r\n\r\n delivery & 64 KiB echo
+    h2_send_request_headers(cli, 11, "POST", "/post-64k", "", "", "", false);
+    send_post_64k_chunks(cli, 11, 0, H2_LARGE_BODY_LEN);
+    pump_h2_until_stream_end(cli, 11);
+    let s11 .= cli.streams[find_or_add_h2_stream(cli, 11)];
+    assert(s11.status == rfc::STATUS_OK && s11.body_len == H2_LARGE_BODY_LEN);
+    assert(!s11.body_bad && s11.alt_svc[..] == expected_altsvc);
+
+    // Premature upstream EOF before response head -> 502 Bad Gateway
+    h2_send_request_headers(cli, 13, "GET", "/eof-early", "", "", "", true);
+    pump_h2_until_stream_end(cli, 13);
+    let s13 .= cli.streams[find_or_add_h2_stream(cli, 13)];
+    assert(s13.status == rfc::STATUS_BAD_GATEWAY && s13.alt_svc[..] == expected_altsvc);
+
+    // Truncated Content-Length body -> sends partial bytes then RST_STREAM
+    h2_send_request_headers(cli, 15, "GET", "/trunc-cl", "", "", "", true);
+    pump_h2_until_stream_end(cli, 15);
+    let s15 .= cli.streams[find_or_add_h2_stream(cli, 15)];
+    assert(s15.status == rfc::STATUS_OK && s15.body_head[..] == "partial-50" && s15.got_rst);
+
+    // >8 KiB upstream response headers with Connection-nominated hop header stripped
+    h2_send_request_headers(cli, 17, "GET", "/big-resp-hdrs", "", "", "", true);
+    pump_h2_until_stream_end(cli, 17);
+    let s17 .= cli.streams[find_or_add_h2_stream(cli, 17)];
+    assert(s17.status == rfc::STATUS_OK && s17.body_head[..] == "bighead");
+    assert(s17.big_resp_len == H2_BIG_RESP_HDR_LEN);
+    assert(!s17.has_secret_hop && !s17.has_conn_hdr);
+    assert(s17.alt_svc[..] == expected_altsvc);
+}
+
+fn run_h2_reload_and_delete_target_conflict(
+    fe_port:         u16,
+    up_port:         u16,
+    cert_pem:        const u8[:],
+    key_pem:         const u8[:],
+    snap_ring:       const core::SpscRing&,
+    w_stop_ring:     const core::SpscRing&,
+    live_ring:       const core::SpscRing&,
+    sse_free_ring:   const core::SpscRing&,
+    cli:             H2TestClient&,
+    expected_altsvc: const u8[:],
+) {
+    // Only SSE stream 3 remains active: reload renamed route, keep target active -> 409 Conflict
+    let live_before = wait_worker_live_target_conns(w_stop_ring, live_ring, 1);
+    assert(live_before == 1);
+
+    var cfg_ren = config::EdgeConfig { .. };
+    build_test_config_json(
+        H2TestConfigOpts { fe_port: fe_port, up_port: up_port, route_name: "root-renamed", .. },
+        cfg_ren,
+    );
+    var coord_live = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_live);
+    push_test_snapshot_with_coord(cfg_ren, cert_pem, key_pem, snap_ring, coord_live);
+    core::sleep(core::millis(20));
+    assert(query_worker_live_target_conns(w_stop_ring, live_ring) == 1);
+
+    var del_cmd = state::ControlCmd { req_id: 700, op: state::ControlOp.DeleteTarget, .. };
+    assert(del_cmd.pool_name.try_set("up") && del_cmd.target_id.try_set("t0"));
+    var del_reply = state::ControlReply { .. };
+    assert(!state::apply_control_cmd(coord_live, del_cmd, 1, 1700000010, del_reply));
+    assert(del_reply.status_code == rfc::STATUS_CONFLICT);
+
+    // Release SSE stream 3 -> completes cleanly after reload -> live count drops to 0 -> 200 OK
+    assert(state::spsc_send_framed_msg(sse_free_ring, HTTP_TAG_SSE_FREE, "go"));
+    pump_h2_until_stream_end(cli, 3);
+    let s3 .= cli.streams[find_or_add_h2_stream(cli, 3)];
+    assert(s3.status == rfc::STATUS_OK && core::contains(s3.body_head[..], "tick-2"));
+    assert(s3.alt_svc[..] == expected_altsvc);
+
+    assert(wait_worker_live_target_conns(w_stop_ring, live_ring, 0) == 0);
+    assert(state::apply_control_cmd(coord_live, del_cmd, 0, 1700000011, del_reply));
+    assert(del_reply.status_code == rfc::STATUS_OK);
+}
+
+fn run_rapid_reset_burst(atk: H2TestClient&) {
+    var sid_atk: u32 = 1;
+    var hm = http::HeaderMap { .. };
+    var burst: u8[>..] = [];
+    for _ in H2_RAPID_RST_COUNT {
+        let pa, ok_pa = wire::make_h2_request_pseudo("GET", "https", "edge.local", "/get-a");
+        assert(ok_pa);
+        assert(wire::encode_h2_headers_frame_from_map(atk.hpack_enc, sid_atk, pa, hm, false, burst));
+        assert(wire::encode_rst_stream_frame(sid_atk, rfc::H2_ERR_CANCEL, burst));
+        sid_atk += 2;
+        if burst.len >= 8192 {
+            if !tls_send_app_all(atk.fd, atk.ep, atk.tls_rx, burst[..]) { break; }
+            burst.clear();
+            if !h2_client_pump_once(atk) || atk.got_goaway { break; }
+        }
+    }
+    if burst.len > 0 && !atk.got_goaway {
+        let _ = tls_send_app_all(atk.fd, atk.ep, atk.tls_rx, burst[..]);
+    }
+}
+
+fn run_rapid_reset_check(fe_port: u16, cert_der: const u8[:]) {
+    var atk = H2TestClient { .. };
+    h2_init_client(fe_port, cert_der, atk);
+    defer {
+        tls::tls_endpoint_close(atk.ep);
+        net::tcp_close(atk.fd);
+    };
+    run_rapid_reset_burst(atk);
+    let dl_atk = wait_deadline_ns();
+    while core::as_nanos(core::monotonic_now()) < dl_atk {
+        let _ = h2_client_pump_once(atk);
+        if atk.got_goaway { break; }
+        core::sleep(core::millis(1));
+    }
+    assert(atk.got_goaway && atk.goaway_err == rfc::H2_ERR_ENHANCE_YOUR_CALM);
+
+    var post_atk_h1: u8[..16384] = [];
+    assert(tls_h1_roundtrip(
+        fe_port,
+        cert_der,
+        "GET /get-a HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n",
+        "alpha",
+        post_atk_h1,
+    ));
+}
+
+fn run_h2_downgrade_check(
+    fe_port:   u16,
+    up_port:   u16,
+    cert_pem:  const u8[:],
+    key_pem:   const u8[:],
+    cert_der:  const u8[:],
+    snap_ring: const core::SpscRing&,
+) {
+    var cfg_off = config::EdgeConfig { .. };
+    build_test_config_json(
+        H2TestConfigOpts { fe_port: fe_port, up_port: up_port, enable_h2: false, enable_h3: false, .. },
+        cfg_off,
+    );
+    push_test_snapshot(cfg_off, cert_pem, key_pem, snap_ring);
+    core::sleep(core::millis(20));
+
+    var dow_fd: i64 = -1;
+    var dow_ep = tls::TlsEndpoint { .. };
+    assert(tls_connect_alpn(fe_port, "\x02h2\x08http/1.1", cert_der, dow_fd, dow_ep));
+    defer {
+        tls::tls_endpoint_close(dow_ep);
+        net::tcp_close(dow_fd);
+    };
+    assert(tls::tls_endpoint_selected_alpn(dow_ep)[..] == "http/1.1");
+    var dow_rx: u8[..16384] = [];
+    assert(tls_send_app_all(
+        dow_fd, dow_ep, dow_rx, "GET /get-a HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n",
+    ));
+    var dow_resp: u8[..16384] = [];
+    var atmp:     u8[16384]   = [0; 16384];
+    let dl_dow = wait_deadline_ns();
+    while core::as_nanos(core::monotonic_now()) < dl_dow {
+        let _ = tls_pump_step(dow_fd, dow_ep, dow_rx);
+        let rn, _ = tls::tls_endpoint_read_app(dow_ep, atmp[..]);
+        if rn > 0 {
+            let _ = dow_resp.try_append(atmp[..rn]);
+            if core::contains(dow_resp[..], "alpha") { break; }
+        }
+        core::sleep(core::millis(1));
+    }
+    assert(core::contains(dow_resp[..], "HTTP/1.1 200 OK"));
+    assert(!dow_resp[..].contains_fold("alt-svc:"));
+}
+
 fn test_multiplex_alt_svc_and_rapid_reset() {
     let up_fd, up_port = bind_loopback_listener();
     let fe_fd, fe_port = bind_loopback_listener();
@@ -1085,7 +1423,6 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
         sse_free_rx: sse_free_ring,
         stop_rx:     up_stop_ring,
     });
-
     let w_tid = thread_spawn(run_single_worker_loop, WorkerRunnerArgs {
         listen_fd: fe_fd,
         snap_rx:   snap_ring,
@@ -1101,7 +1438,7 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
     assert(tls::build_test_ed25519_cert_der(seed, "edge.local", "edge.local", "127.0.0.1", cert_der));
 
     var cfg = config::EdgeConfig { .. };
-    build_test_config_json(fe_port, up_port, true, true, cfg);
+    build_test_config_json(H2TestConfigOpts { fe_port: fe_port, up_port: up_port, .. }, cfg);
     push_test_snapshot(cfg, cert_pem[..], key_pem[..], snap_ring);
 
     var expected_altsvc: u8[..64] = [];
@@ -1109,126 +1446,21 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
     fe_port.format_u64_dec(expected_altsvc);
     assert(expected_altsvc.try_append("\"; ma=86400"));
 
-    // 1. Open single TLS 1.3 ALPN "h2" connection with 4 concurrent streams + >8 KiB header + 64 KiB POST.
     var cli = H2TestClient { .. };
     h2_init_client(fe_port, cert_der[..], cli);
-    var big_val: u8[>..] = [];
-    for _ in H2_BIG_HDR_LEN { big_val.push('z'); }
-
-    h2_send_request_headers(cli, 1, "GET", "/get-a", "", "", "", true);
-    h2_send_request_headers(cli, 3, "GET", "/sse", "", "", "", true);
-    h2_send_request_headers(cli, 5, "POST", "/post-64k", "65536", "", "", false);
-    h2_send_request_headers(cli, 7, "GET", "/get-b", "", "x-big-hdr", big_val[..], true);
-    send_post_64k_chunks(cli, 5, 0, 32768);
-
-    // Wait for SSE tick-1 while stream 5 is still open and uploading!
-    pump_h2_until_body_substr(cli, 3, "data: tick-1");
-    pump_h2_until_stream_end(cli, 1);
-    pump_h2_until_stream_end(cli, 7);
-
-    // 2. Concurrent "http/1.1" + WebSocket 101 client on the same TLS listener.
-    var expected_h1_hdr: u8[..96] = [];
-    assert(expected_h1_hdr.try_append("Alt-Svc: "));
-    assert(expected_h1_hdr.try_append(expected_altsvc[..]));
-    run_concurrent_h1_and_ws_over_tls(fe_port, cert_der[..], expected_h1_hdr[..]);
-
-    // 3. Finish 64 KiB POST stream 5 + release SSE stream 3.
-    send_post_64k_chunks(cli, 5, 32768, H2_LARGE_BODY_LEN);
-    pump_h2_until_stream_end(cli, 5);
-    assert(state::spsc_send_framed_msg(sse_free_ring, HTTP_TAG_SSE_FREE, "go"));
-    pump_h2_until_stream_end(cli, 3);
-
-    // Verify all 4 multiplexed H2 streams + Alt-Svc + local 404 short-circuit.
-    let s1 .= cli.streams[find_or_add_h2_stream(cli, 1)];
-    let s3 .= cli.streams[find_or_add_h2_stream(cli, 3)];
-    let s5 .= cli.streams[find_or_add_h2_stream(cli, 5)];
-    let s7 .= cli.streams[find_or_add_h2_stream(cli, 7)];
-    assert(s1.status == rfc::STATUS_OK && s1.body_head[..] == "alpha" && s1.alt_svc[..] == expected_altsvc[..]);
-    assert(s3.status == rfc::STATUS_OK && core::contains(s3.body_head[..], "tick-2") && s3.alt_svc[..] == expected_altsvc[..]);
-    assert(s5.status == rfc::STATUS_OK && s5.body_len == H2_LARGE_BODY_LEN && !s5.body_bad && s5.alt_svc[..] == expected_altsvc[..]);
-    assert(s7.status == rfc::STATUS_OK && s7.body_head[..] == "bravo" && s7.x_big_len[..] == "9000" && s7.alt_svc[..] == expected_altsvc[..]);
-
-    let p_miss, ok_pm = wire::make_h2_request_pseudo("GET", "https", "missing.local", "/get-a");
-    assert(ok_pm);
-    var miss_h:    http::HeaderMap = http::HeaderMap { .. };
-    var miss_wire: u8[>..]         = [];
-    assert(wire::encode_h2_headers_frame_from_map(cli.hpack_enc, 9, p_miss, miss_h, true, miss_wire));
-    assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, miss_wire[..]));
-    pump_h2_until_stream_end(cli, 9);
-    let s9 .= cli.streams[find_or_add_h2_stream(cli, 9)];
-    assert(s9.status == rfc::STATUS_NOT_FOUND && s9.alt_svc[..] == expected_altsvc[..]);
-
+    run_h2_multiplex_and_h1_phase(cli, fe_port, cert_der[..], expected_altsvc[..]);
+    run_h2_chunked_eof_and_spill_cases(cli, expected_altsvc[..]);
+    run_h2_reload_and_delete_target_conflict(
+        fe_port, up_port, cert_pem[..], key_pem[..],
+        snap_ring, w_stop_ring, live_ring, sse_free_ring, cli, expected_altsvc[..],
+    );
     tls::tls_endpoint_close(cli.ep);
     net::tcp_close(cli.fd);
 
-    // 4. Rapid Reset attacker flood must emit GOAWAY(ENHANCE_YOUR_CALM) without affecting H1 client.
-    var atk = H2TestClient { .. };
-    h2_init_client(fe_port, cert_der[..], atk);
-    var sid_atk: u32     = 1;
-    var burst:   u8[>..] = [];
-    for _ in H2_RAPID_RST_COUNT {
-        let pa, ok_pa = wire::make_h2_request_pseudo("GET", "https", "edge.local", "/get-a");
-        assert(ok_pa);
-        var hm = http::HeaderMap { .. };
-        assert(wire::encode_h2_headers_frame_from_map(atk.hpack_enc, sid_atk, pa, hm, false, burst));
-        assert(wire::encode_rst_stream_frame(sid_atk, rfc::H2_ERR_CANCEL, burst));
-        sid_atk += 2;
-        if burst.len >= 8192 {
-            if !tls_send_app_all(atk.fd, atk.ep, atk.tls_rx, burst[..]) { break; }
-            burst.clear();
-            if !h2_client_pump_once(atk) || atk.got_goaway { break; }
-        }
-    }
-    if burst.len > 0 && !atk.got_goaway {
-        let _ = tls_send_app_all(atk.fd, atk.ep, atk.tls_rx, burst[..]);
-    }
-    let dl_atk = wait_deadline_ns();
-    while core::as_nanos(core::monotonic_now()) < dl_atk {
-        let _ = h2_client_pump_once(atk);
-        if atk.got_goaway { break; }
-        core::sleep(core::millis(1));
-    }
-    assert(atk.got_goaway && atk.goaway_err == rfc::H2_ERR_ENHANCE_YOUR_CALM);
-    tls::tls_endpoint_close(atk.ep);
-    net::tcp_close(atk.fd);
-
-    var post_atk_h1: u8[..16384] = [];
-    assert(tls_h1_roundtrip(
-        fe_port,
-        cert_der[..],
-        "GET /get-a HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n",
-        "alpha",
-        post_atk_h1,
-    ));
-
-    // 5. Reload with enable_h2 = false, enable_h3 = false -> negotiates http/1.1 & omits Alt-Svc.
-    var cfg_off = config::EdgeConfig { .. };
-    build_test_config_json(fe_port, up_port, false, false, cfg_off);
-    push_test_snapshot(cfg_off, cert_pem[..], key_pem[..], snap_ring);
-    core::sleep(core::millis(20));
-
-    var dow_fd: i64 = -1;
-    var dow_ep = tls::TlsEndpoint { .. };
-    assert(tls_connect_alpn(fe_port, "\x02h2\x08http/1.1", cert_der[..], dow_fd, dow_ep));
-    assert(tls::tls_endpoint_selected_alpn(dow_ep)[..] == "http/1.1");
-    var dow_rx: u8[..16384] = [];
-    assert(tls_send_app_all(dow_fd, dow_ep, dow_rx, "GET /get-a HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n"));
-    var dow_resp: u8[..16384] = [];
-    var atmp:     u8[16384]   = [0; 16384];
-    let dl_dow = wait_deadline_ns();
-    while core::as_nanos(core::monotonic_now()) < dl_dow {
-        let _ = tls_pump_step(dow_fd, dow_ep, dow_rx);
-        let rn, _ = tls::tls_endpoint_read_app(dow_ep, atmp[..]);
-        if rn > 0 {
-            let _ = dow_resp.try_append(atmp[..rn]);
-            if core::contains(dow_resp[..], "alpha") { break; }
-        }
-        core::sleep(core::millis(1));
-    }
-    assert(core::contains(dow_resp[..], "HTTP/1.1 200 OK"));
-    assert(!dow_resp[..].contains_fold("alt-svc:"));
-    tls::tls_endpoint_close(dow_ep);
-    net::tcp_close(dow_fd);
+    run_rapid_reset_check(fe_port, cert_der[..]);
+    run_h2_downgrade_check(
+        fe_port, up_port, cert_pem[..], key_pem[..], cert_der[..], snap_ring,
+    );
 
     core::sleep(core::millis(20));
     assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_STOP, "stop"));
@@ -1238,7 +1470,8 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
 
     var ltag: u32     = 0;
     var lmsg: u8[>..] = [];
-    assert(state::spsc_try_recv_framed_msg(live_ring, ltag, lmsg) && lmsg[..] == "0");
+    assert(state::spsc_try_recv_framed_msg(live_ring, ltag, lmsg));
+    assert(ltag == HTTP_TAG_LIVE_FINAL && lmsg[..] == "0");
 }
 
 fn main() {

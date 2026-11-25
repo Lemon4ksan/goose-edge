@@ -456,6 +456,8 @@ fn dispatch_matched_route(
     guard check_route_rate_limit_allowed(
         limiters, route_idx, rt.rate_limit, head, eff_now, via_name, altsvc_val, out_dec,
     ) else {
+        out_dec.route_idx = route_idx;
+        out_dec.pool_idx = pool_idx;
         return true;
     }
     if rt.max_body_bytes > 0 && head.content_length > rt.max_body_bytes {
@@ -571,4 +573,235 @@ fn evaluate_request_core(
     return evaluate_request_core_spill(
         snap, limiters, listener_cfg, head, empty_arena, now_ns, out_dec,
     );
+}
+
+struct UpstreamSpillHeadMeta {
+    status_code: i32                         = 0,
+    consumed:    i64                         = 0,
+    is_chunked:  bool                        = false,
+    content_len: i64                         = -1,
+    keep_alive:  bool                        = false,
+    is_sse:      bool                        = false,
+    accel:       proxy::UpstreamAccelControl = proxy::UpstreamAccelControl { .. },
+}
+
+inline fn compute_upstream_keep_alive_spill(
+    raw_hdrs:  const http::HeaderMap&,
+    raw_arena: const http::OverflowArena&,
+    sc:        i32,
+) -> bool {
+    guard sc != rfc::STATUS_SWITCHING_PROTOCOLS else { return false; }
+    guard !http::is_token_in_connection_header_spill(raw_hdrs, raw_arena, "close") else {
+        return false;
+    }
+    if raw_hdrs.http_major == 1 && raw_hdrs.http_minor == 0 {
+        return http::is_token_in_connection_header_spill(raw_hdrs, raw_arena, "keep-alive");
+    }
+    return true;
+}
+
+fn has_rogue_empty_status_framing_spill(
+    method:    const u8[:],
+    sc:        i32,
+    raw_hdrs:  const http::HeaderMap&,
+    raw_arena: const http::OverflowArena&,
+) -> bool {
+    let empty_pair = sc == rfc::STATUS_NO_CONTENT || sc == rfc::STATUS_NOT_MODIFIED;
+    guard !method.eq_ascii_fold("HEAD") && empty_pair else { return false; }
+    if http::has_header_spill(raw_hdrs, raw_arena, "transfer-encoding") {
+        return true;
+    }
+    let cl = http::get_header_spill(raw_hdrs, raw_arena, "content-length").trim_lws();
+    guard cl.len > 0 else { return false; }
+    let cl_val, ok_cl = http::validate_content_length_value(cl);
+    return !ok_cl || cl_val > 0;
+}
+
+fn resolve_upstream_head_cl_spill(
+    raw_hdrs:  const http::HeaderMap&,
+    raw_arena: const http::OverflowArena&,
+    sc:        i32,
+    out_meta:  UpstreamSpillHeadMeta&,
+) -> bool {
+    let cl_raw = http::get_header_spill(raw_hdrs, raw_arena, "content-length");
+    let cl_val, ok_cl = http::validate_content_length_value(cl_raw);
+    guard ok_cl && cl_val >= 0 else { return false; }
+    out_meta.content_len = cl_val;
+    out_meta.is_chunked = false;
+    out_meta.keep_alive = compute_upstream_keep_alive_spill(raw_hdrs, raw_arena, sc);
+    return true;
+}
+
+fn resolve_upstream_head_framing_spill(
+    raw_hdrs:  const http::HeaderMap&,
+    raw_arena: const http::OverflowArena&,
+    sc:        i32,
+    method:    const u8[:],
+    out_meta:  UpstreamSpillHeadMeta&,
+) -> bool {
+    let has_te = http::has_header_spill(raw_hdrs, raw_arena, "transfer-encoding");
+    let has_cl = http::has_header_spill(raw_hdrs, raw_arena, "content-length");
+    // RFC 9112 Section 6.3: Message Body Length - reject co-present Transfer-Encoding and Content-Length.
+    guard !(has_te && has_cl) else { return false; }
+    let is_h10 = raw_hdrs.http_major == 1 && raw_hdrs.http_minor == 0;
+    // RFC 9112 Section 6.1: Transfer-Encoding - reject Transfer-Encoding on HTTP/1.0 responses.
+    guard !(is_h10 && has_te) else { return false; }
+    let is_1xx = sc >= rfc::STATUS_CONTINUE && sc < rfc::STATUS_OK;
+    // RFC 9112 Section 6.1: Transfer-Encoding - 1xx responses MUST NOT carry TE or CL.
+    guard !(is_1xx && (has_te || has_cl)) else { return false; }
+
+    if method.eq_ascii_fold("HEAD") || rfc::is_empty_body_status(sc) {
+        out_meta.content_len = 0;
+        out_meta.is_chunked = false;
+        let rogue = has_rogue_empty_status_framing_spill(method, sc, raw_hdrs, raw_arena);
+        out_meta.keep_alive = !rogue && compute_upstream_keep_alive_spill(raw_hdrs, raw_arena, sc);
+        return true;
+    }
+    if has_te {
+        out_meta.is_chunked = true;
+        out_meta.content_len = -1;
+        out_meta.keep_alive = compute_upstream_keep_alive_spill(raw_hdrs, raw_arena, sc);
+        return true;
+    }
+    if has_cl {
+        return resolve_upstream_head_cl_spill(raw_hdrs, raw_arena, sc, out_meta);
+    }
+    out_meta.content_len = -1;
+    out_meta.is_chunked = false;
+    out_meta.keep_alive = false;
+    return true;
+}
+
+fn append_filtered_location_spill(
+    raw_hdrs:     const http::HeaderMap&,
+    raw_arena:    const http::OverflowArena&,
+    entry_idx:    i64,
+    name:         const u8[:],
+    val:          const u8[:],
+    out_hdrs:     http::HeaderMap&,
+    out_arena:    http::OverflowArena&,
+    first_loc_at: i64&,
+) -> bool {
+    let clean_loc = val.trim_lws();
+    if first_loc_at >= 0 {
+        let prev_ent, ok_p = http::header_entry_at_spill(raw_hdrs, raw_arena, first_loc_at);
+        guard ok_p else { return false; }
+        let prev_loc = http::entry_value_spill(raw_hdrs, raw_arena, prev_ent).trim_lws();
+        return clean_loc == prev_loc;
+    }
+    first_loc_at = entry_idx;
+    var loc_buf: u8[..2048] = [];
+    let rewritten, ok_loc = proxy::try_rewrite_upstream_url(clean_loc, "", "", loc_buf);
+    guard ok_loc else { return false; }
+    return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
+}
+
+fn append_filtered_special_resp_header_spill(
+    raw_hdrs:     const http::HeaderMap&,
+    raw_arena:    const http::OverflowArena&,
+    entry_idx:    i64,
+    name:         const u8[:],
+    val:          const u8[:],
+    out_hdrs:     http::HeaderMap&,
+    out_arena:    http::OverflowArena&,
+    first_loc_at: i64&,
+) -> bool {
+    if name.eq_ascii_fold("content-length") {
+        if http::has_header_spill(out_hdrs, out_arena, "content-length") { return true; }
+        return proxy_internal::append_canonical_content_length_spill(
+            out_hdrs, out_arena, name, val,
+        );
+    }
+    if name.eq_ascii_fold("location") {
+        return append_filtered_location_spill(
+            raw_hdrs, raw_arena, entry_idx, name, val, out_hdrs, out_arena, first_loc_at,
+        );
+    }
+    if name.eq_ascii_fold("content-location") {
+        var cloc_buf: u8[..2048] = [];
+        let rewritten, ok_cl = proxy::try_rewrite_upstream_url(val.trim_lws(), "", "", cloc_buf);
+        guard ok_cl else { return false; }
+        return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
+    }
+    return http::append_header_spill(out_hdrs, out_arena, name, val);
+}
+
+fn filter_single_upstream_resp_entry_spill(
+    raw_hdrs:     const http::HeaderMap&,
+    raw_arena:    const http::OverflowArena&,
+    entry_idx:    i64,
+    out_hdrs:     http::HeaderMap&,
+    out_arena:    http::OverflowArena&,
+    accel:        proxy::UpstreamAccelControl&,
+    first_loc_at: i64&,
+) -> bool {
+    let entry, ok_e = http::header_entry_at_spill(raw_hdrs, raw_arena, entry_idx);
+    guard ok_e else { return false; }
+    let name = http::entry_name_spill(raw_hdrs, raw_arena, entry);
+    let val = http::entry_value_spill(raw_hdrs, raw_arena, entry);
+    if name == ":status" { return true; }
+    guard http::is_valid_header_name(name) && http::is_valid_header_value(val) else {
+        return false;
+    }
+    if name.starts_with_fold("x-accel-") {
+        return proxy::parse_x_accel_control_header(name, val, accel);
+    }
+    if name.eq_ascii_fold(rfc::HEADER_INCREMENTAL) {
+        let is_inc, ok_inc = http::parse_incremental_header(val);
+        if ok_inc && is_inc {
+            accel.incremental_preferred = true;
+            accel.disable_buffering = true;
+        }
+    }
+    if http::is_hop_by_hop_header_name(name) ||
+        http::is_token_in_connection_header_spill(raw_hdrs, raw_arena, name) {
+        return true;
+    }
+    return append_filtered_special_resp_header_spill(
+        raw_hdrs, raw_arena, entry_idx, name, val, out_hdrs, out_arena, first_loc_at,
+    );
+}
+
+fn finalize_upstream_head_spill(
+    raw_hdrs:    const http::HeaderMap&,
+    raw_arena:   const http::OverflowArena&,
+    sc:          i32,
+    method:      const u8[:],
+    body_offset: i64,
+    out_hdrs:    http::HeaderMap&,
+    out_arena:   http::OverflowArena&,
+    out_meta:    UpstreamSpillHeadMeta&,
+) -> bool {
+    http::reset_for_keep_alive(out_hdrs);
+    http::reset_overflow_arena(out_arena);
+    out_meta = UpstreamSpillHeadMeta { .. };
+    var committed = false;
+    defer if !committed {
+        http::reset_for_keep_alive(out_hdrs);
+        http::reset_overflow_arena(out_arena);
+        out_meta = UpstreamSpillHeadMeta { .. };
+    };
+
+    guard proxy_internal::has_consistent_framing_headers_slices(
+        raw_hdrs, raw_arena.spill_entries[..], raw_arena.spill_raw[..],
+    ) else { return false; }
+    guard resolve_upstream_head_framing_spill(raw_hdrs, raw_arena, sc, method, out_meta) else {
+        return false;
+    }
+
+    var first_loc_at: i64 = -1;
+    let total = http::header_count_spill(raw_hdrs, raw_arena);
+    for idx in total {
+        guard filter_single_upstream_resp_entry_spill(
+            raw_hdrs, raw_arena, idx, out_hdrs, out_arena, out_meta.accel, first_loc_at,
+        ) else { return false; }
+    }
+    if proxy::is_sse_content_type(http::get_header_spill(out_hdrs, out_arena, "content-type")) {
+        out_meta.is_sse = true;
+        out_meta.accel.disable_buffering = true;
+    }
+    out_meta.status_code = sc;
+    out_meta.consumed = body_offset;
+    committed = true;
+    return true;
 }

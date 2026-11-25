@@ -140,28 +140,39 @@ fn remap_one_h2_stream(
     } else {
         hs.listener_idx = -1;
     }
+    guard hs.pool_name.len > 0 else { return; }
+
     let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
-    let r_idx = find_snapshot_route_idx(snap, hs.route_name[..]);
     let t_idx = if p_idx >= 0 {
         find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
     } else {
         -1
     };
-    let valid = p_idx >= 0 && t_idx >= 0 && r_idx >= 0 &&
-        p_idx < TARGET_INDEX_CAP && t_idx < TARGET_INDEX_CAP;
-    if !valid {
+    let r_idx = if hs.route_name.len > 0 {
+        find_snapshot_route_idx(snap, hs.route_name[..])
+    } else {
+        -1
+    };
+    if p_idx < 0 || t_idx < 0 {
         hs.pool_idx = -1;
         hs.target_idx = -1;
         hs.route_idx = -1;
         hs.indices_orphaned = true;
         hs.counted_target_active = false;
+        hs.upstream_keep_alive = false;
+        hs.allow_retry_connect = false;
         return;
     }
+
+    hs.indices_orphaned = false;
     hs.pool_idx = p_idx;
     hs.target_idx = t_idx;
     hs.route_idx = r_idx;
-    hs.indices_orphaned = false;
-    if hs.counted_target_active {
+    if r_idx < 0 {
+        hs.allow_retry_connect = false;
+    }
+    hs.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
+    if hs.counted_target_active && p_idx < TARGET_INDEX_CAP && t_idx < TARGET_INDEX_CAP {
         w.target_active_conns[p_idx][t_idx] =
             core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
     }

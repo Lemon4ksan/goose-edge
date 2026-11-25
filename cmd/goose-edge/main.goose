@@ -464,7 +464,9 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
            !dataplane::h2_conn_has_active_streams(w, i as i32) &&
            slot.h2_tx_bytes == 0 &&
            slot.client_rx.len == 0 &&
-           slot.client_tls_tx.len == 0 {
+           slot.client_tls_rx.len == 0 &&
+           slot.client_tls_tx.len == 0 &&
+           tls::tls_endpoint_pending_wire(slot.client_tls) == 0 {
             continue;
         }
         total = core::add_sat_i64(total, 1) as i32;

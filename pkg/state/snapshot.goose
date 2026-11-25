@@ -735,12 +735,67 @@ inline fn put_u64_be(b: core::ByteBuilder&, v: u64) {
     b.put_u32((v & 0xFFFFFFFF) as! u32);
 }
 
-inline fn read_u64_be(c: core::ByteCursor&) -> u64, bool {
-    let hi, ok_hi = c.read_u32();
-    guard ok_hi else { return 0, false; }
-    let lo, ok_lo = c.read_u32();
-    guard ok_lo else { return 0, false; }
-    return ((hi as u64) << 32) | lo, true;
+// Reads a single byte from `raw` at `idx`, advancing `idx` by 1.
+// Leaves `idx` unchanged on bounds error.
+//
+// Example:
+//   raw = [0x2A, 0x00], idx = 0 -> returns 0x2A, true (idx = 1)
+inline fn read_wire_u8(raw: const u8[:], idx: i64&) -> u8, bool {
+    guard idx >= 0 && core::sub_sat_i64(raw.len, idx) >= 1 else { return 0, false; }
+    let v = raw[idx];
+    idx = core::add_sat_i64(idx, 1);
+    return v, true;
+}
+
+// Reads a 16-bit big-endian integer from `raw` at `idx`, advancing `idx` by 2.
+// Leaves `idx` unchanged on bounds error.
+//
+// Example:
+//   raw = [0x01, 0x02], idx = 0 -> returns 258, true (idx = 2)
+inline fn read_wire_u16(raw: const u8[:], idx: i64&) -> u16, bool {
+    guard idx >= 0 && core::sub_sat_i64(raw.len, idx) >= 2 else { return 0, false; }
+    let v = core::read_be_u16(raw, idx);
+    idx = core::add_sat_i64(idx, 2);
+    return v, true;
+}
+
+// Reads a 32-bit big-endian integer from `raw` at `idx`, advancing `idx` by 4.
+// Leaves `idx` unchanged on bounds error.
+//
+// Example:
+//   raw = [0x00, 0x00, 0x00, 0x05], idx = 0 -> returns 5, true (idx = 4)
+inline fn read_wire_u32(raw: const u8[:], idx: i64&) -> u32, bool {
+    guard idx >= 0 && core::sub_sat_i64(raw.len, idx) >= 4 else { return 0, false; }
+    let v = core::read_be_u32(raw, idx);
+    idx = core::add_sat_i64(idx, 4);
+    return v, true;
+}
+
+// Reads a 64-bit big-endian integer from `raw` at `idx`, advancing `idx` by 8.
+// Leaves `idx` unchanged on error.
+//
+// Example:
+//   raw = [0, 0, 0, 0, 0, 0, 0, 9], idx = 0 -> returns 9, true (idx = 8)
+inline fn read_wire_u64_be(raw: const u8[:], idx: i64&) -> u64, bool {
+    guard idx >= 0 && core::sub_sat_i64(raw.len, idx) >= 8 else { return 0, false; }
+    let v = core::read_be_u64(raw, idx);
+    idx = core::add_sat_i64(idx, 8);
+    return v, true;
+}
+
+// Reads `len` bytes from `raw` at `idx`, advancing `idx` by `len`.
+// Leaves `idx` unchanged on bounds error.
+//
+// Example:
+//   raw = "hello", idx = 0, len = 2 -> returns "he", true (idx = 2)
+inline fn read_wire_slice(raw: const u8[:], idx: i64&, len: i64) -> const u8[:], bool {
+    guard idx >= 0 && len >= 0 && core::sub_sat_i64(raw.len, idx) >= len else {
+        return raw[..0], false;
+    }
+    let end = core::add_sat_i64(idx, len);
+    let sub = raw[idx..end];
+    idx = end;
+    return sub, true;
 }
 
 inline fn put_str_u8(b: core::ByteBuilder&, s: const u8[:]) -> bool {
@@ -764,16 +819,56 @@ inline fn put_str_u24(b: core::ByteBuilder&, s: const u8[:]) -> bool {
     return true;
 }
 
-inline fn read_str_u8_into<B>(c: core::ByteCursor&, dst: B&) -> bool {
-    let raw, ok = c.read_u8_prefixed();
-    guard ok else { return false; }
-    return dst.try_set(raw);
+// Reads a 1-byte length-prefixed string into fixed buffer `dst`, advancing `idx`.
+// Rolls back `idx` if truncated or exceeding `dst.cap`.
+//
+// Example:
+//   raw = [2, 'o', 'k'], idx = 0 -> dst = "ok", returns true (idx = 3)
+inline fn read_str_u8_into<B>(raw: const u8[:], idx: i64&, dst: B&) -> bool {
+    let saved = idx;
+    let n_u8, ok_n = read_wire_u8(raw, idx);
+    guard ok_n else { return false; }
+    let slice, ok_s = read_wire_slice(raw, idx, n_u8 as i64);
+    guard ok_s && dst.try_set(slice) else {
+        idx = saved;
+        return false;
+    }
+    return true;
 }
 
-inline fn read_str_u16_into<B>(c: core::ByteCursor&, dst: B&) -> bool {
-    let raw, ok = c.read_u16_prefixed();
-    guard ok else { return false; }
-    return dst.try_set(raw);
+// Reads a 2-byte big-endian length-prefixed string into `dst`, advancing `idx`.
+// Rolls back `idx` if truncated or exceeding `dst.cap`.
+//
+// Example:
+//   raw = [0, 2, 'o', 'k'], idx = 0 -> dst = "ok", returns true (idx = 4)
+inline fn read_str_u16_into<B>(raw: const u8[:], idx: i64&, dst: B&) -> bool {
+    let saved = idx;
+    let n_u16, ok_n = read_wire_u16(raw, idx);
+    guard ok_n else { return false; }
+    let slice, ok_s = read_wire_slice(raw, idx, n_u16 as i64);
+    guard ok_s && dst.try_set(slice) else {
+        idx = saved;
+        return false;
+    }
+    return true;
+}
+
+// Reads a 3-byte big-endian length-prefixed slice from `raw` at `idx`.
+// Rolls back `idx` on truncation.
+//
+// Example:
+//   raw = [0, 0, 2, 'h', 'i'], idx = 0 -> returns "hi", true (idx = 5)
+inline fn read_wire_u24_prefixed(raw: const u8[:], idx: i64&) -> const u8[:], bool {
+    let saved = idx;
+    guard idx >= 0 && core::sub_sat_i64(raw.len, idx) >= 3 else { return raw[..0], false; }
+    let len_u24 = core::read_be_u24(raw, idx) as i64;
+    idx = core::add_sat_i64(idx, 3);
+    let slice, ok_s = read_wire_slice(raw, idx, len_u24);
+    guard ok_s else {
+        idx = saved;
+        return raw[..0], false;
+    }
+    return slice, true;
 }
 
 inline fn encode_listener_sni_certs(
@@ -1039,22 +1134,23 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
     return true;
 }
 
-// Decodes listener SNI certificate records from `c` into `l`.
-// Advances `c` past the encoded SNI list or leaves `l` partial on `false`.
+// Decodes listener SNI certificate records from `raw` starting at `idx`.
+// Advances `idx` past the encoded SNI list or returns `false` on error.
 //
 // Example:
-//   c = [u16 count=0] -> returns true, l.sni_certs = []
+//   raw = [0x00, 0x00], idx = 0 -> returns true, l.sni_certs = [], idx = 2
 inline fn decode_listener_sni_certs(
-    c: core::ByteCursor&,
-    l: config::ListenerConfig&,
+    raw: const u8[:],
+    idx: i64&,
+    l:   config::ListenerConfig&,
 ) -> bool {
-    let sni_cnt, ok_sc = c.read_u16();
+    let sni_cnt, ok_sc = read_wire_u16(raw, idx);
     guard ok_sc && sni_cnt <= config::MAX_SNI_CERTS else { return false; }
     for _ in (sni_cnt as i64) {
         var sc = config::SniCertConfig { .. };
-        guard read_str_u16_into(c, sc.domain) &&
-            read_str_u16_into(c, sc.cert_file) &&
-            read_str_u16_into(c, sc.key_file) &&
+        guard read_str_u16_into(raw, idx, sc.domain) &&
+            read_str_u16_into(raw, idx, sc.cert_file) &&
+            read_str_u16_into(raw, idx, sc.key_file) &&
             l.sni_certs.try_push(sc) else {
             return false;
         }
@@ -1062,19 +1158,20 @@ inline fn decode_listener_sni_certs(
     return true;
 }
 
-// Decodes ACME/HTTP capability flags and ALPN protocol list from `c` into `l`.
-// Advances `c` past the capability flags and ALPN list or returns `false`.
+// Decodes ACME/HTTP capability flags and ALPN protocol list from `raw` at `idx`.
+// Advances `idx` past the capability flags and ALPN list or returns `false`.
 //
 // Example:
-//   c = [acme=0, h2=1, h3=1, alpn_cnt=1, ...] -> returns true, l.enable_h2 = true
+//   raw = [0, 1, 1, 0], idx = 0 -> returns true, l.enable_h2 = true, idx = 4
 inline fn decode_listener_caps_and_alpn(
-    c: core::ByteCursor&,
-    l: config::ListenerConfig&,
+    raw: const u8[:],
+    idx: i64&,
+    l:   config::ListenerConfig&,
 ) -> bool {
-    let acme_b, ok_ac = c.read_u8();
-    let h2_b, ok_h2 = c.read_u8();
-    let h3_b, ok_h3 = c.read_u8();
-    let alpn_cnt, ok_al = c.read_u8();
+    let acme_b, ok_ac = read_wire_u8(raw, idx);
+    let h2_b, ok_h2 = read_wire_u8(raw, idx);
+    let h3_b, ok_h3 = read_wire_u8(raw, idx);
+    let alpn_cnt, ok_al = read_wire_u8(raw, idx);
     guard ok_ac && ok_h2 && ok_h3 && ok_al && alpn_cnt <= config::MAX_ALPN_PROTOCOLS else {
         return false;
     }
@@ -1083,55 +1180,72 @@ inline fn decode_listener_caps_and_alpn(
     l.enable_h3 = h3_b != 0;
     for _ in (alpn_cnt as i64) {
         var alpn: u8[..16] = [];
-        guard read_str_u8_into(c, alpn) && l.alpn_protocols.try_push(alpn) else { return false; }
+        guard read_str_u8_into(raw, idx, alpn) && l.alpn_protocols.try_push(alpn) else {
+            return false;
+        }
     }
     return true;
 }
 
-inline fn decode_listener_cfg(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+// Decodes one `ListenerConfig` entry from `raw` at `idx` into `out.listeners`.
+// Advances `idx` past the encoded listener record or returns `false`.
+//
+// Example:
+//   decode_listener_cfg(wire, idx, snap) -> true (snap.listeners.len incremented)
+inline fn decode_listener_cfg(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
     guard out.listeners.len < config::MAX_LISTENERS else { return false; }
     out.listeners.push(config::ListenerConfig { .. });
     let l .= out.listeners[core::sub_sat_i64(out.listeners.len, 1)];
 
-    guard read_str_u8_into(c, l.name) && read_str_u8_into(c, l.bind_host) else { return false; }
-    let port, ok_p = c.read_u16();
-    let proto_b, ok_pr = c.read_u8();
-    let redir_b, ok_rd = c.read_u8();
+    guard read_str_u8_into(raw, idx, l.name) && read_str_u8_into(raw, idx, l.bind_host) else {
+        return false;
+    }
+    let port, ok_p = read_wire_u16(raw, idx);
+    let proto_b, ok_pr = read_wire_u8(raw, idx);
+    let redir_b, ok_rd = read_wire_u8(raw, idx);
     guard ok_p && ok_pr && ok_rd && proto_b <= 1 else { return false; }
     l.bind_port = port;
     l.protocol = if proto_b == 1 { config::ListenerProtocol.Https } else { config::ListenerProtocol.Http };
     l.redirect_to_https = redir_b != 0;
 
-    guard read_str_u16_into(c, l.tls.cert_file) && read_str_u16_into(c, l.tls.key_file) else {
+    guard read_str_u16_into(raw, idx, l.tls.cert_file) &&
+        read_str_u16_into(raw, idx, l.tls.key_file) else {
         return false;
     }
-    guard decode_listener_sni_certs(c, l) else { return false; }
-    return decode_listener_caps_and_alpn(c, l);
+    guard decode_listener_sni_certs(raw, idx, l) else { return false; }
+    return decode_listener_caps_and_alpn(raw, idx, l);
 }
 
-inline fn decode_snapshot_target(c: core::ByteCursor&, p: SnapshotPool&) -> bool {
+// Decodes one `UpstreamTarget` record from `raw` at `idx` into `p`.
+// Advances `idx` past the encoded target record or returns `false`.
+//
+// Example:
+//   decode_snapshot_target(wire, idx, pool) -> true (pool.cluster.targets.len incremented)
+inline fn decode_snapshot_target(raw: const u8[:], idx: i64&, p: SnapshotPool&) -> bool {
     var tid: u8[..64] = [];
     var tgt = proxy::UpstreamTarget { .. };
-    guard read_str_u8_into(c, tid) && read_str_u8_into(c, tgt.host) else { return false; }
+    guard read_str_u8_into(raw, idx, tid) && read_str_u8_into(raw, idx, tgt.host) else {
+        return false;
+    }
 
-    let port, ok_p = c.read_u16();
-    let weight, ok_w = c.read_u16();
-    let healthy_b, ok_h = c.read_u8();
-    let hs_b, ok_hs = c.read_u8();
-    let drain_b, ok_dr = c.read_u8();
-    let fails_u, ok_f = c.read_u32();
-    let succ_u, ok_s = c.read_u32();
-    let ht_u, ok_ht = c.read_u32();
-    let ut_u, ok_ut = c.read_u32();
-    let exp_b, ok_exp = c.read_u8();
-    let ej_u, ok_ej = read_u64_be(c);
-    let tls_b, ok_tls = c.read_u8();
+    let port, ok_p = read_wire_u16(raw, idx);
+    let weight, ok_w = read_wire_u16(raw, idx);
+    let healthy_b, ok_h = read_wire_u8(raw, idx);
+    let hs_b, ok_hs = read_wire_u8(raw, idx);
+    let drain_b, ok_dr = read_wire_u8(raw, idx);
+    let fails_u, ok_f = read_wire_u32(raw, idx);
+    let succ_u, ok_s = read_wire_u32(raw, idx);
+    let ht_u, ok_ht = read_wire_u32(raw, idx);
+    let ut_u, ok_ut = read_wire_u32(raw, idx);
+    let exp_b, ok_exp = read_wire_u8(raw, idx);
+    let ej_u, ok_ej = read_wire_u64_be(raw, idx);
+    let tls_b, ok_tls = read_wire_u8(raw, idx);
     guard ok_p && ok_w && ok_h && ok_hs && ok_dr && ok_f && ok_s &&
         ok_ht && ok_ut && ok_exp && ok_ej && ok_tls else {
         return false;
     }
     let h_state, ok_st = wire_to_health_state(hs_b);
-    guard ok_st && read_str_u8_into(c, tgt.sni_host) else { return false; }
+    guard ok_st && read_str_u8_into(raw, idx, tgt.sni_host) else { return false; }
 
     tgt.port = port;
     tgt.weight = max(weight, 1);
@@ -1149,16 +1263,25 @@ inline fn decode_snapshot_target(c: core::ByteCursor&, p: SnapshotPool&) -> bool
     return p.target_ids.try_push(tid) && p.cluster.targets.try_push(tgt);
 }
 
-inline fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: SnapshotPool&) -> u16, bool {
-    let mf_u, ok_mf = c.read_u32();
-    let mc_u, ok_mc = c.read_u32();
-    let co_b, ok_co = c.read_u8();
-    let rr_u, ok_rr = c.read_u32();
-    let rng_u, ok_rng = read_u64_be(c);
-    let t_conn, ok_tc = read_u64_be(c);
-    let t_read, ok_tr = read_u64_be(c);
-    let t_write, ok_tw = read_u64_be(c);
-    let t_idle, ok_ti = read_u64_be(c);
+// Decodes pool cluster settings, timeouts, health checks, and target count into `p`.
+// Advances `idx` past pool metadata and returns `(target_count, ok)`.
+//
+// Example:
+//   decode_pool_timeouts_and_hc(wire, idx, pool) -> (target_count, true)
+inline fn decode_pool_timeouts_and_hc(
+    raw: const u8[:],
+    idx: i64&,
+    p:   SnapshotPool&,
+) -> u16, bool {
+    let mf_u, ok_mf = read_wire_u32(raw, idx);
+    let mc_u, ok_mc = read_wire_u32(raw, idx);
+    let co_b, ok_co = read_wire_u8(raw, idx);
+    let rr_u, ok_rr = read_wire_u32(raw, idx);
+    let rng_u, ok_rng = read_wire_u64_be(raw, idx);
+    let t_conn, ok_tc = read_wire_u64_be(raw, idx);
+    let t_read, ok_tr = read_wire_u64_be(raw, idx);
+    let t_write, ok_tw = read_wire_u64_be(raw, idx);
+    let t_idle, ok_ti = read_wire_u64_be(raw, idx);
     guard ok_mf && ok_mc && ok_co && ok_rr && ok_rng &&
         ok_tc && ok_tr && ok_tw && ok_ti else {
         return 0, false;
@@ -1175,14 +1298,14 @@ inline fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: SnapshotPool&) ->
         idle_ms:    t_idle,
     };
 
-    let hc_en, ok_he = c.read_u8();
-    guard ok_he && read_str_u8_into(c, p.health_check.path) else { return 0, false; }
-    let hc_iv, ok_hi = read_u64_be(c);
-    let hc_to, ok_ht = read_u64_be(c);
-    let hc_hs, ok_hh = c.read_u32();
-    let hc_uh, ok_hu = c.read_u32();
-    let hc_st, ok_hx = c.read_u16();
-    let t_cnt, ok_tn = c.read_u16();
+    let hc_en, ok_he = read_wire_u8(raw, idx);
+    guard ok_he && read_str_u8_into(raw, idx, p.health_check.path) else { return 0, false; }
+    let hc_iv, ok_hi = read_wire_u64_be(raw, idx);
+    let hc_to, ok_ht = read_wire_u64_be(raw, idx);
+    let hc_hs, ok_hh = read_wire_u32(raw, idx);
+    let hc_uh, ok_hu = read_wire_u32(raw, idx);
+    let hc_st, ok_hx = read_wire_u16(raw, idx);
+    let t_cnt, ok_tn = read_wire_u16(raw, idx);
     guard ok_hi && ok_ht && ok_hh && ok_hu && ok_hx && ok_tn &&
         t_cnt <= config::MAX_TARGETS_PER_POOL else {
         return 0, false;
@@ -1196,27 +1319,32 @@ inline fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: SnapshotPool&) ->
     return t_cnt, true;
 }
 
-inline fn decode_snapshot_pool(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+// Decodes one `SnapshotPool` entry and its targets from `raw` at `idx` into `out.pools`.
+// Advances `idx` past the encoded pool or returns `false` on malformed fields.
+//
+// Example:
+//   decode_snapshot_pool(wire, idx, snap) -> true (snap.pools.len incremented)
+inline fn decode_snapshot_pool(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
     guard out.pools.len < config::MAX_POOLS else { return false; }
     out.pools.push(SnapshotPool { .. });
-    let p .= out.pools[out.pools.len - 1];
+    let p .= out.pools[core::sub_sat_i64(out.pools.len, 1)];
 
-    guard read_str_u8_into(c, p.name) else { return false; }
-    let pol_b, ok_pol = c.read_u8();
-    let hk_b, ok_hk = c.read_u8();
+    guard read_str_u8_into(raw, idx, p.name) else { return false; }
+    let pol_b, ok_pol = read_wire_u8(raw, idx);
+    let hk_b, ok_hk = read_wire_u8(raw, idx);
     guard ok_pol && ok_hk else { return false; }
     let pol, ok_p2 = wire_to_policy(pol_b);
     let hk, ok_hk2 = wire_to_hash_kind(hk_b);
-    guard ok_p2 && ok_hk2 && read_str_u8_into(c, p.hash_key.param) else { return false; }
+    guard ok_p2 && ok_hk2 && read_str_u8_into(raw, idx, p.hash_key.param) else { return false; }
 
     p.cluster.policy = pol;
     p.hash_key.kind = hk;
 
-    let t_cnt, ok_meta = decode_pool_timeouts_and_hc(c, p);
+    let t_cnt, ok_meta = decode_pool_timeouts_and_hc(raw, idx, p);
     guard ok_meta else { return false; }
 
     for _ in (t_cnt as i64) {
-        guard decode_snapshot_target(c, p) else { return false; }
+        guard decode_snapshot_target(raw, idx, p) else { return false; }
     }
     if p.cluster.policy == proxy::LbPolicy.ConsistentHash {
         proxy::build_ketama_ring(p.cluster, p.cluster.ketama_ring);
@@ -1224,27 +1352,32 @@ inline fn decode_snapshot_pool(c: core::ByteCursor&, out: RuntimeSnapshot&) -> b
     return true;
 }
 
-inline fn decode_snapshot_route(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
+// Decodes one `RouteConfig` entry and resolved pool index from `raw` at `idx`.
+// Advances `idx` past the route record or returns `false` on error.
+//
+// Example:
+//   decode_snapshot_route(wire, idx, snap) -> true (snap.routes.len incremented)
+inline fn decode_snapshot_route(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
     guard out.routes.len < config::MAX_ROUTES else { return false; }
     out.routes.push(config::RouteConfig { .. });
-    let rt .= out.routes[out.routes.len - 1];
+    let rt .= out.routes[core::sub_sat_i64(out.routes.len, 1)];
 
-    guard read_str_u8_into(c, rt.name) &&
-        read_str_u16_into(c, rt.host) &&
-        read_str_u16_into(c, rt.path_prefix) &&
-        read_str_u16_into(c, rt.strip_prefix) &&
-        read_str_u8_into(c, rt.pool) else {
+    guard read_str_u8_into(raw, idx, rt.name) &&
+        read_str_u16_into(raw, idx, rt.host) &&
+        read_str_u16_into(raw, idx, rt.path_prefix) &&
+        read_str_u16_into(raw, idx, rt.strip_prefix) &&
+        read_str_u8_into(raw, idx, rt.pool) else {
         return false;
     }
-    let ph, ok_ph = c.read_u8();
-    let ws, ok_ws = c.read_u8();
-    let db, ok_db = c.read_u8();
-    let mb_u, ok_mb = read_u64_be(c);
-    let rl_en, ok_re = c.read_u8();
-    let rl_rps, ok_rr = read_u64_be(c);
-    let rl_bst, ok_rb = read_u64_be(c);
-    let ret, ok_rt = c.read_u8();
-    let pid_u, ok_pi = c.read_u32();
+    let ph, ok_ph = read_wire_u8(raw, idx);
+    let ws, ok_ws = read_wire_u8(raw, idx);
+    let db, ok_db = read_wire_u8(raw, idx);
+    let mb_u, ok_mb = read_wire_u64_be(raw, idx);
+    let rl_en, ok_re = read_wire_u8(raw, idx);
+    let rl_rps, ok_rr = read_wire_u64_be(raw, idx);
+    let rl_bst, ok_rb = read_wire_u64_be(raw, idx);
+    let ret, ok_rt = read_wire_u8(raw, idx);
+    let pid_u, ok_pi = read_wire_u32(raw, idx);
     guard ok_ph && ok_ws && ok_db && ok_mb && ok_re && ok_rr && ok_rb && ok_rt && ok_pi else {
         return false;
     }
@@ -1263,19 +1396,24 @@ inline fn decode_snapshot_route(c: core::ByteCursor&, out: RuntimeSnapshot&) -> 
     return out.route_pool_indices.try_push(pid);
 }
 
-inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let sni_cnt, ok_cnt = c.read_u16();
+// Decodes SNI certificate PEM blobs from `raw` at `idx` and builds `out.sni`.
+// Advances `idx` past the SNI table or returns `false` on error.
+//
+// Example:
+//   raw = [0x00, 0x00], idx = 0 -> returns true, out.sni_certs = [], idx = 2
+inline fn decode_snapshot_sni_certs(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
+    let sni_cnt, ok_cnt = read_wire_u16(raw, idx);
     guard ok_cnt && sni_cnt <= MAX_SNI_CERT_ENTRIES else { return false; }
     for _ in (sni_cnt as i64) {
         var meta = SniCertMeta { .. };
-        guard read_str_u16_into(c, meta.domain) else { return false; }
-        let l_idx_u, ok_li = c.read_u32();
-        let is_def_b, ok_df = c.read_u8();
-        let acme_b, ok_ac = c.read_u8();
-        let exp_u, ok_ex = read_u64_be(c);
+        guard read_str_u16_into(raw, idx, meta.domain) else { return false; }
+        let l_idx_u, ok_li = read_wire_u32(raw, idx);
+        let is_def_b, ok_df = read_wire_u8(raw, idx);
+        let acme_b, ok_ac = read_wire_u8(raw, idx);
+        let exp_u, ok_ex = read_wire_u64_be(raw, idx);
         guard ok_li && ok_df && ok_ac && ok_ex else { return false; }
-        let cert_pem, ok_cp = c.read_u24_prefixed();
-        let key_pem, ok_kp = c.read_u24_prefixed();
+        let cert_pem, ok_cp = read_wire_u24_prefixed(raw, idx);
+        let key_pem, ok_kp = read_wire_u24_prefixed(raw, idx);
         guard ok_cp && ok_kp &&
             cert_pem.len > 0 && cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
             key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
@@ -1303,11 +1441,20 @@ inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: RuntimeSnapshot&)
     return sync_snapshot_sni(out);
 }
 
-inline fn decode_snapshot_header_and_runtime(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let magic, ok_m = c.read_u32();
-    let fmt_ver, ok_fv = c.read_u16();
-    let cfg_ver, ok_cv = read_u64_be(c);
-    let drain_b, ok_dr = c.read_u8();
+// Decodes the snapshot magic, format version, config version, and `RuntimeConfig` from `raw`.
+// Advances `idx` past the runtime section or returns `false` on magic/version mismatch.
+//
+// Example:
+//   decode_snapshot_header_and_runtime(wire, idx, snap) -> true (snap.runtime populated)
+inline fn decode_snapshot_header_and_runtime(
+    raw: const u8[:],
+    idx: i64&,
+    out: RuntimeSnapshot&,
+) -> bool {
+    let magic, ok_m = read_wire_u32(raw, idx);
+    let fmt_ver, ok_fv = read_wire_u16(raw, idx);
+    let cfg_ver, ok_cv = read_wire_u64_be(raw, idx);
+    let drain_b, ok_dr = read_wire_u8(raw, idx);
     guard ok_m && ok_fv && ok_cv && ok_dr &&
         magic == SNAPSHOT_MAGIC && fmt_ver == SNAPSHOT_FORMAT_VERSION else {
         return false;
@@ -1315,29 +1462,38 @@ inline fn decode_snapshot_header_and_runtime(c: core::ByteCursor&, out: RuntimeS
     out.config_version = cfg_ver;
     out.is_draining = drain_b != 0;
 
-    let workers_u, ok_w = c.read_u32();
-    let mcw_u, ok_mcw = c.read_u32();
-    let dts_u, ok_dts = c.read_u32();
-    let mhb_u, ok_mhb = read_u64_be(c);
-    let xff_b, ok_xff = c.read_u8();
+    let workers_u, ok_w = read_wire_u32(raw, idx);
+    let mcw_u, ok_mcw = read_wire_u32(raw, idx);
+    let dts_u, ok_dts = read_wire_u32(raw, idx);
+    let mhb_u, ok_mhb = read_wire_u64_be(raw, idx);
+    let xff_b, ok_xff = read_wire_u8(raw, idx);
     guard ok_w && ok_mcw && ok_dts && ok_mhb && ok_xff else { return false; }
     out.runtime.workers = workers_u as! i32;
     out.runtime.max_conns_per_worker = mcw_u as! i32;
     out.runtime.drain_timeout_sec = dts_u as! i32;
     out.runtime.max_header_bytes = mhb_u as! i64;
     out.runtime.trust_xff = xff_b != 0;
-    return read_str_u8_into(c, out.runtime.via_pseudonym) &&
-        read_str_u8_into(c, out.runtime.log_level) &&
-        read_str_u16_into(c, out.runtime.log_path);
+    return read_str_u8_into(raw, idx, out.runtime.via_pseudonym) &&
+        read_str_u8_into(raw, idx, out.runtime.log_level) &&
+        read_str_u16_into(raw, idx, out.runtime.log_path);
 }
 
-inline fn decode_snapshot_acme_challenges(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let ch_cnt, ok_cc = c.read_u16();
+// Decodes active ACME HTTP-01 challenge entries from `raw` at `idx` into `out`.
+// Advances `idx` past the ACME array or returns `false` on overflow.
+//
+// Example:
+//   raw = [0x00, 0x00], idx = 0 -> returns true, out.acme_challenges = [], idx = 2
+inline fn decode_snapshot_acme_challenges(
+    raw: const u8[:],
+    idx: i64&,
+    out: RuntimeSnapshot&,
+) -> bool {
+    let ch_cnt, ok_cc = read_wire_u16(raw, idx);
     guard ok_cc && ch_cnt <= MAX_ACME_CHALLENGES else { return false; }
     for _ in (ch_cnt as i64) {
         var ch = auth::AcmeChallenge { .. };
-        guard read_str_u8_into(c, ch.token) &&
-            read_str_u16_into(c, ch.key_auth) &&
+        guard read_str_u8_into(raw, idx, ch.token) &&
+            read_str_u16_into(raw, idx, ch.key_auth) &&
             out.acme_challenges.try_push(ch) else {
             return false;
         }
@@ -1345,44 +1501,44 @@ inline fn decode_snapshot_acme_challenges(c: core::ByteCursor&, out: RuntimeSnap
     return true;
 }
 
-// Decodes listener configs from `c` into `out.listeners`.
-// Advances `c` past the listener array or returns `false` on truncation/overflow.
+// Decodes listener configs from `raw` at `idx` into `out.listeners`.
+// Advances `idx` past the listener array or returns `false` on truncation/overflow.
 //
 // Example:
-//   c = [u16 count=0] -> returns true, out.listeners.len = 0
-inline fn decode_snapshot_listeners(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let l_cnt, ok_lc = c.read_u16();
+//   raw = [0x00, 0x00], idx = 0 -> returns true, out.listeners.len = 0, idx = 2
+inline fn decode_snapshot_listeners(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
+    let l_cnt, ok_lc = read_wire_u16(raw, idx);
     guard ok_lc && l_cnt <= config::MAX_LISTENERS else { return false; }
     for _ in (l_cnt as i64) {
-        guard decode_listener_cfg(c, out) else { return false; }
+        guard decode_listener_cfg(raw, idx, out) else { return false; }
     }
     return true;
 }
 
-// Decodes pool entries from `c` into `out.pools`.
-// Advances `c` past the pool array or returns `false` on truncation/overflow.
+// Decodes pool entries from `raw` at `idx` into `out.pools`.
+// Advances `idx` past the pool array or returns `false` on truncation/overflow.
 //
 // Example:
-//   c = [u16 count=0] -> returns true, out.pools.len = 0
-inline fn decode_snapshot_pools(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let p_cnt, ok_pc = c.read_u16();
+//   raw = [0x00, 0x00], idx = 0 -> returns true, out.pools.len = 0, idx = 2
+inline fn decode_snapshot_pools(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
+    let p_cnt, ok_pc = read_wire_u16(raw, idx);
     guard ok_pc && p_cnt <= config::MAX_POOLS else { return false; }
     for _ in (p_cnt as i64) {
-        guard decode_snapshot_pool(c, out) else { return false; }
+        guard decode_snapshot_pool(raw, idx, out) else { return false; }
     }
     return true;
 }
 
-// Decodes route entries from `c` into `out.routes` and `out.route_pool_indices`.
-// Advances `c` past the route array or returns `false` on truncation/overflow.
+// Decodes route entries from `raw` at `idx` into `out.routes` and `out.route_pool_indices`.
+// Advances `idx` past the route array or returns `false` on truncation/overflow.
 //
 // Example:
-//   c = [u16 count=0] -> returns true, out.routes.len = 0
-inline fn decode_snapshot_routes(c: core::ByteCursor&, out: RuntimeSnapshot&) -> bool {
-    let r_cnt, ok_rc = c.read_u16();
+//   raw = [0x00, 0x00], idx = 0 -> returns true, out.routes.len = 0, idx = 2
+inline fn decode_snapshot_routes(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&) -> bool {
+    let r_cnt, ok_rc = read_wire_u16(raw, idx);
     guard ok_rc && r_cnt <= config::MAX_ROUTES else { return false; }
     for _ in (r_cnt as i64) {
-        guard decode_snapshot_route(c, out) else { return false; }
+        guard decode_snapshot_route(raw, idx, out) else { return false; }
     }
     return true;
 }
@@ -1397,14 +1553,14 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     var committed = false;
     defer if !committed { zeroize_runtime_snapshot(out); };
 
-    var c = core::cursor_from(raw);
-    guard decode_snapshot_header_and_runtime(c, out) else { return false; }
-    guard decode_snapshot_listeners(c, out) else { return false; }
-    guard decode_snapshot_pools(c, out) else { return false; }
-    guard decode_snapshot_routes(c, out) else { return false; }
-    guard decode_snapshot_acme_challenges(c, out) else { return false; }
-    guard decode_snapshot_sni_certs(c, out) else { return false; }
-    guard c.buf.len == 0 else { return false; }
+    var idx: i64 = 0;
+    guard decode_snapshot_header_and_runtime(raw, idx, out) else { return false; }
+    guard decode_snapshot_listeners(raw, idx, out) else { return false; }
+    guard decode_snapshot_pools(raw, idx, out) else { return false; }
+    guard decode_snapshot_routes(raw, idx, out) else { return false; }
+    guard decode_snapshot_acme_challenges(raw, idx, out) else { return false; }
+    guard decode_snapshot_sni_certs(raw, idx, out) else { return false; }
+    guard idx == raw.len else { return false; }
     committed = true;
     return true;
 }
