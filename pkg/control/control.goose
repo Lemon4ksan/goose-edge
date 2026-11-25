@@ -102,6 +102,7 @@ inline fn serialize_control_parse_error(
 fn drain_and_shutdown_plain_tcp(conn_fd: i64) {
     guard conn_fd > 0 else { return; }
     let _ = net::tcp_shutdown(conn_fd, net::SHUT_WR);
+    guard net::tcp_set_nonblocking(conn_fd, true) else { return; }
     var sink: u8[4096] = [0; 4096];
     defer core::secure_zeroize_slice(sink[..]);
     for _ in 32 {

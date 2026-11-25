@@ -589,38 +589,6 @@ fn test_listener_security_and_live_tcp_tls() {
     assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
     assert(ex.calls == 1);
 
-    // Oversize chunked body (> 65536 bytes actually sent on wire) returns 413 Content Too Large
-    var big_chunk_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
-    big_chunk_req.append(TEST_TOKEN);
-    big_chunk_req.append("\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n101d0\r\n");
-    for _ in 66000 { big_chunk_req.push(' '); }
-    big_chunk_req.append("\r\n0\r\n\r\n");
-    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_chunk_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
-    assert(ex.calls == 1);
-
-    // Max-size 8192-byte header (across two <= 4096B headers) + 65536-byte body succeeds cleanly (200)
-    var max_hdr: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
-    max_hdr.append(TEST_TOKEN);
-    max_hdr.append("\r\nContent-Length: 65536\r\nConnection: close\r\nX-Pad1: ");
-    for _ in 4000 { max_hdr.push('p'); }
-    max_hdr.append("\r\nX-Pad2: ");
-    let pad_need = 8192 - max_hdr.len - 4;
-    assert(pad_need > 0 && pad_need <= 4096);
-    for _ in pad_need { max_hdr.push('q'); }
-    max_hdr.append("\r\n\r\n");
-    assert(max_hdr.len == 8192);
-    var max_body: u8[>..] = "{\"listeners\":[],\"pools\":[],\"pad\":\"";
-    for _ in (65536 - max_body.len - 2) { max_body.push('z'); }
-    max_body.append("\"}");
-    assert(max_body.len == 65536);
-    var max_req: u8[>..] = [];
-    max_req.append(max_hdr[..]);
-    max_req.append(max_body[..]);
-    roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, max_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"live\":true"));
-    assert(ex.calls == 2);
-
     net::tcp_close(lfd);
 
     // 5. Valid TLS cert+key files pass security validation and bind TLS control socket

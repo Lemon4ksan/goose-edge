@@ -97,6 +97,29 @@ fn send_https_control_req(
     }
 }
 
+fn send_plain_control_req(port: u16, raw_req: const u8[:], out_rx: u8[..4096]&) {
+    out_rx.clear();
+    let cfd = net::tcp_connect("127.0.0.1", port, 4000);
+    assert(cfd > 0);
+    defer net::tcp_close(cfd);
+
+    var off: i64 = 0;
+    while off < raw_req.len {
+        let step = min(off + 16384, raw_req.len);
+        let ns = net::tcp_send(cfd, raw_req[off..step]);
+        if ns <= 0 { break; }
+        off += ns;
+    }
+    assert(off > 0);
+
+    var chunk: u8[1024] = [0; 1024];
+    for _ in 16 {
+        let nr = net::tcp_recv_slice(cfd, chunk[..], 3000);
+        if nr <= 0 { break; }
+        assert(out_rx.try_append(chunk[..nr]));
+    }
+}
+
 fn main() {
     net::reset_shutdown_signals();
     defer net::reset_shutdown_signals();
@@ -164,5 +187,49 @@ fn main() {
     net::request_shutdown();
     assert(thread_wait(tid));
     net::tcp_close(lfd);
+
+    // 3. Large >64 KiB plain wire roundtrips on concurrent listener (avoids Winsock pre-accept deadlock)
+    net::reset_shutdown_signals();
+    var plain_cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(plain_cfg.bind_host.try_set("127.0.0.1"));
+    assert(plain_cfg.bearer_token.try_set(TEST_TLS_TOKEN));
+    let plain_lfd = control::listen_control_socket(plain_cfg);
+    assert(plain_lfd > 0);
+    let plain_port = net::tcp_getsockname_port(plain_lfd);
+    assert(plain_port > 0);
+
+    let plain_tid = thread_spawn(control_tls_server_worker, TlsWorkerArgs { listener_fd: plain_lfd, cfg: plain_cfg });
+
+    var big_chunk_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    big_chunk_req.append(TEST_TLS_TOKEN);
+    big_chunk_req.append("\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n101d0\r\n");
+    for _ in 66000 { big_chunk_req.push(' '); }
+    big_chunk_req.append("\r\n0\r\n\r\n");
+    send_plain_control_req(plain_port, big_chunk_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
+
+    var max_hdr: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
+    max_hdr.append(TEST_TLS_TOKEN);
+    max_hdr.append("\r\nContent-Length: 65536\r\nConnection: close\r\nX-Pad1: ");
+    for _ in 4000 { max_hdr.push('p'); }
+    max_hdr.append("\r\nX-Pad2: ");
+    let pad_need = 8192 - max_hdr.len - 4;
+    assert(pad_need > 0 && pad_need <= 4096);
+    for _ in pad_need { max_hdr.push('q'); }
+    max_hdr.append("\r\n\r\n");
+    assert(max_hdr.len == 8192);
+    var max_body: u8[>..] = "{\"listeners\":[],\"pools\":[],\"pad\":\"";
+    for _ in (65536 - max_body.len - 2) { max_body.push('z'); }
+    max_body.append("\"}");
+    assert(max_body.len == 65536);
+    var max_req: u8[>..] = [];
+    max_req.append(max_hdr[..]);
+    max_req.append(max_body[..]);
+    send_plain_control_req(plain_port, max_req[..], rx);
+    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "\"tls_live\":true"));
+
+    net::request_shutdown();
+    assert(thread_wait(plain_tid));
+    net::tcp_close(plain_lfd);
     print("EDGE_CONTROL_TLS_LIVE_OK\n");
 }
