@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// RUN: goose --offline %s | %FileCheck %s
+// RUN: goose build --offline -O0 --cc gcc %s -o %t.exe
+// RUN: %t.exe | %FileCheck %s
 // CHECK: EDGE_PROXY_CORE_OK
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
-import router from "../../pkg/router";
-import state from "../../pkg/state";
-import dataplane from "../../pkg/dataplane";
+import edge from "../..";
 
 fn make_route(
     name:         const u8[:],

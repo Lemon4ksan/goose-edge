@@ -19,17 +19,23 @@ fmt-check:
 # Typecheck workspace and entrypoint packages offline
 check:
     goose check --offline workspace.goose
+    goose check --offline edge.goose
     goose check --offline cmd/goose-edge/main.goose
 
 # Run offline Goose LIT test suites
 [unix]
 test:
     mkdir -p build
-    goose --offline --cc gcc tests/lit/verify_config.goose
-    goose --offline --cc gcc tests/lit/verify_router.goose
-    goose --offline --cc gcc tests/lit/verify_state_coordinator.goose
-    goose --offline --cc gcc tests/lit/verify_control_api.goose
-    goose --offline --cc gcc tests/lit/verify_proxy_core.goose
+    goose build --offline -O0 --cc gcc tests/lit/verify_config.goose -o build/verify_config{{ ext }}
+    ./build/verify_config{{ ext }}
+    goose build --offline -O0 --cc gcc tests/lit/verify_router.goose -o build/verify_router{{ ext }}
+    ./build/verify_router{{ ext }}
+    goose build --offline -O0 --cc gcc tests/lit/verify_state_coordinator.goose -o build/verify_state_coordinator{{ ext }}
+    ./build/verify_state_coordinator{{ ext }}
+    goose build --offline -O0 --cc gcc tests/lit/verify_control_api.goose -o build/verify_control_api{{ ext }}
+    ./build/verify_control_api{{ ext }}
+    goose build --offline -O0 --cc gcc tests/lit/verify_proxy_core.goose -o build/verify_proxy_core{{ ext }}
+    ./build/verify_proxy_core{{ ext }}
     goose build --offline -O0 --cc gcc tests/lit/verify_control_tls_live.goose -o build/verify_control_tls_live{{ ext }}
     ./build/verify_control_tls_live{{ ext }}
     goose build --offline -O0 --cc gcc tests/lit/verify_dataplane_live.goose -o build/verify_dataplane_live{{ ext }}
@@ -46,7 +52,7 @@ test:
 [windows]
 test:
     New-Item -ItemType Directory -Force -Path build | Out-Null
-    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose --offline --cc $cc tests/lit/verify_config.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_router.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_state_coordinator.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_control_api.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose --offline --cc $cc tests/lit/verify_proxy_core.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_control_tls_live.goose -o build/verify_control_tls_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_control_tls_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_live.goose -o build/verify_dataplane_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_h2_live.goose -o build/verify_dataplane_h2_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_h2_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_h3_live.goose -o build/verify_dataplane_h3_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_h3_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_acme_mgr.goose -o build/verify_acme_mgr.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_acme_mgr.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_goose_edge_e2e.goose -o build/verify_goose_edge_e2e.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_goose_edge_e2e.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $cc = (Resolve-Path ../goose-wing/tools/gcc_noavx.cmd).Path; goose build --offline -O0 --cc $cc tests/lit/verify_config.goose -o build/verify_config.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_config.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_router.goose -o build/verify_router.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_router.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_state_coordinator.goose -o build/verify_state_coordinator.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_state_coordinator.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_control_api.goose -o build/verify_control_api.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_control_api.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_proxy_core.goose -o build/verify_proxy_core.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_proxy_core.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_control_tls_live.goose -o build/verify_control_tls_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_control_tls_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_live.goose -o build/verify_dataplane_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_h2_live.goose -o build/verify_dataplane_h2_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_h2_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_dataplane_h3_live.goose -o build/verify_dataplane_h3_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_dataplane_h3_live.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_acme_mgr.goose -o build/verify_acme_mgr.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_acme_mgr.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build --offline -O0 --cc $cc tests/lit/verify_goose_edge_e2e.goose -o build/verify_goose_edge_e2e.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\build\verify_goose_edge_e2e.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Build the goose-edge gateway binary into build/
 [unix]

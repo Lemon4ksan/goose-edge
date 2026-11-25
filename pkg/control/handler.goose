@@ -6,8 +6,8 @@ namespace control;
 import std;
 import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import config from "../config";
-import state from "../state";
+import pkg.config.config;
+import pkg.state.state;
 
 const MAX_CONTROL_HEADER_BYTES: i64         = config::MAX_HEADER_BYTES_LIMIT;
 const MAX_CONTROL_BODY_BYTES:   i64         = 65536;

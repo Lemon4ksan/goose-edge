@@ -5,8 +5,8 @@ namespace control;
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import config from "../config";
-import state from "../state";
+import pkg.config.config;
+import pkg.state.state;
 import .handler;
 
 // Default draining predicate for Control Plane executors that do not override `is_control_draining`.

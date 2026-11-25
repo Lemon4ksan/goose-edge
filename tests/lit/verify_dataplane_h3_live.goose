@@ -6,13 +6,7 @@
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
-import router from "../../pkg/router";
-import state from "../../pkg/state";
-import dataplane from "../../pkg/dataplane";
-import control from "../../pkg/control";
-import acme_mgr from "../../pkg/acme_mgr";
-import main from "../../cmd/goose-edge";
+import edge from "../..";
 
 const H3_TEST_POST_LEN:     i64 = 66560;
 const H3_TEST_BIG_RESP_LEN: i64 = 327680;
@@ -2156,7 +2150,7 @@ struct H3MwGwArgs {
 }
 
 thread_fn run_h3_mw_gw(args: H3MwGwArgs) {
-    assert(run_gateway_from_file(args.config_path[..], args.ready_ring));
+    assert(gateway::run_gateway_from_file(args.config_path[..], args.ready_ring));
 }
 
 fn write_h3_mw_config(

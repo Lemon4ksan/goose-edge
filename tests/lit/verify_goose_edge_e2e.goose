@@ -7,13 +7,7 @@ import std;
 import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
-import router from "../../pkg/router";
-import state from "../../pkg/state";
-import control from "../../pkg/control";
-import dataplane from "../../pkg/dataplane";
-import acme_mgr from "../../pkg/acme_mgr";
-import main from "../../cmd/goose-edge";
+import edge from "../..";
 
 const E2E_TOKEN: const u8[:] = "e2e-gateway-secret-token-0123456789";
 
@@ -377,7 +371,7 @@ struct E2eGatewayThreadArgs {
 }
 
 thread_fn e2e_gateway_thread(args: E2eGatewayThreadArgs) {
-    let ok = run_gateway_from_file(args.config_path[..], args.ready_ring);
+    let ok = gateway::run_gateway_from_file(args.config_path[..], args.ready_ring);
     assert(ok);
 }
 
@@ -819,16 +813,16 @@ fn verify_reload_and_graceful_drain(
 }
 
 fn verify_cli_flag_parser() {
-    var cli = CliArgs { .. };
+    var cli = gateway::CliArgs { .. };
     let args_help: const u8[:][2] = ["goose-edge", "--help"];
-    assert(parse_cli_flags(args_help[..], cli) && cli.show_help);
+    assert(gateway::parse_cli_flags(args_help[..], cli) && cli.show_help);
 
     let args_cfg: const u8[:][4] = ["goose-edge", "--check-config", "--config", "cfg.json"];
-    assert(parse_cli_flags(args_cfg[..], cli));
+    assert(gateway::parse_cli_flags(args_cfg[..], cli));
     assert(cli.check_config && !cli.show_help && cli.config_path[..] == "cfg.json");
 
     let args_bad: const u8[:][2] = ["goose-edge", "--bogus"];
-    assert(!parse_cli_flags(args_bad[..], cli));
+    assert(!gateway::parse_cli_flags(args_bad[..], cli));
 }
 
 fn wait_gateway_ready(gw_ready: const core::SpscRing&) -> bool {

@@ -5,9 +5,9 @@ namespace dataplane;
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import config from "../config";
-import router from "../router";
-import state from "../state";
+import pkg.config.config;
+import pkg.router.router;
+import pkg.state.state;
 import .types;
 import .http1_frontend;
 import .proxy_core;
@@ -2012,7 +2012,6 @@ fn init_h3_stream_from_decision(
     let stream .= w.h3_streams[s_idx];
     let conn .= w.h3_conns[conn_slot];
     stream.ep_slot = ep_slot;
-    stream.h3_conn_slot = conn_slot;
     stream.conn_id = conn.conn_id;
     stream.stream_id = stream_id;
     stream.listener_idx = conn.listener_idx;
@@ -2055,6 +2054,7 @@ fn init_h3_stream_from_decision(
         close_h3_stream_slot(w, snap, s_idx, UpstreamEndMode.CloseSocket, now_ns);
         return -1, false;
     }
+    stream.h3_conn_slot = conn_slot;
     conn.active_streams += 1;
     stream.counted_target_active = true;
     add_h3_target_active(w, snap, dec.pool_idx, dec.target_idx, 1);

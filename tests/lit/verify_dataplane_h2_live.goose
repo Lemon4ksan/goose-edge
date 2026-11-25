@@ -6,10 +6,7 @@
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
-import router from "../../pkg/router";
-import state from "../../pkg/state";
-import dataplane from "../../pkg/dataplane";
+import edge from "../..";
 
 const H2_CLIENT_PREFACE:   const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_LARGE_BODY_LEN:   i64         = 65536;

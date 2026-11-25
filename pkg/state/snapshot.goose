@@ -5,7 +5,7 @@ namespace state;
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import config from "../config";
+import pkg.config.config;
 
 const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;

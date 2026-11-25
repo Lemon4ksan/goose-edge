@@ -5,9 +5,9 @@ namespace dataplane;
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import config from "../config";
-import router from "../router";
-import state from "../state";
+import pkg.config.config;
+import pkg.router.router;
+import pkg.state.state;
 
 const MAX_WORKER_CONN_SLOTS:       i32 = 256;
 const CONN_WIRE_IO_CHUNK:          i64 = 8192;

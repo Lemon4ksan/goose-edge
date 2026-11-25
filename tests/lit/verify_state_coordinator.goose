@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// RUN: goose --offline %s | %FileCheck %s
+// RUN: goose build --offline -O0 --cc gcc %s -o %t.exe
+// RUN: %t.exe | %FileCheck %s
 // CHECK: EDGE_STATE_OK
 
 import std;
 import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
-import state from "../../pkg/state";
+import edge from "../..";
 
 fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
     out.append("-----BEGIN ");

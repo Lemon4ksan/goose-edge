@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// RUN: goose --offline %s | %FileCheck %s
+// RUN: goose build --offline -O0 --cc gcc %s -o %t.exe
+// RUN: %t.exe | %FileCheck %s
 // CHECK: EDGE_CONFIG_OK
 
 import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
-import config from "../../pkg/config";
+import edge from "../..";
 
 fn append_minimal_valid_json(out: u8[>..]&) {
     out.clear();
