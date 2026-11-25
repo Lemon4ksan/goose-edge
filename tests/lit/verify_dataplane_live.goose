@@ -2108,7 +2108,9 @@ fn verify_streaming_deadline_advances_once() {
     var dec = dataplane::CoreDecision { .. };
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
-    assert(dataplane::worker_accept_conn(w, snap, c_srv, 0, "127.0.0.1", 1000));
+    assert(dataplane::worker_accept_conn(
+        w, snap, c_srv, 0, "127.0.0.1", core::as_nanos(core::monotonic_now()),
+    ));
     w.conns[0].stage = dataplane::ConnStage.RelayBody;
     w.conns[0].upstream_fd = u_cli;
     w.conns[0].pool_idx = 0;
@@ -2210,11 +2212,105 @@ fn test_https_24k_no_spin_and_streaming_deadline() {
     assert(thread_wait(ctid));
 }
 
+fn verify_saturated_48k_relay_drain() {
+    let cl_l, cl_p, cl_ok = bind_ephemeral_listener();
+    let up_l, up_p, up_ok = bind_ephemeral_listener();
+    assert(cl_ok && up_ok);
+    defer net::tcp_close(cl_l);
+    defer net::tcp_close(up_l);
+
+    var cfg = config::EdgeConfig { .. };
+    init_single_pool_config(cl_p, up_p, false, cfg);
+    var coord = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord);
+    assert(state::init_coordinator_state(cfg, 1000, coord));
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(coord, snap));
+
+    let c_app = connect_client_blocking(cl_p);
+    let c_srv = accept_blocking_one(cl_l);
+    let u_cli = connect_client_blocking(up_p);
+    let u_srv = accept_blocking_one(up_l);
+    assert(c_app >= 0 && c_srv > 0 && u_cli >= 0 && u_srv > 0);
+    defer net::tcp_close(c_app);
+    defer net::tcp_close(u_srv);
+    let _ = net::tcp_set_nonblocking(u_cli, true);
+
+    var w = dataplane::WorkerRuntime { .. };
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+    assert(dataplane::worker_accept_conn(
+        w, snap, c_srv, 0, "127.0.0.1", core::as_nanos(core::monotonic_now()),
+    ));
+
+    let blk16: u8[16384] = ['Q'; 16384];
+    let s .= w.conns[0];
+    s.stage = dataplane::ConnStage.RelayBody;
+    s.upstream_fd = u_cli;
+    s.upstream_writable = true;
+    s.pool_idx = 0;
+    s.target_idx = 0;
+    s.route_idx = 0;
+    s.relay = proxy::relay_init(
+        proxy::StreamBodyMode.FixedLength, 32768, proxy::StreamBodyMode.UntilEof, 0,
+    );
+    assert(s.upstream_tx.try_append(blk16[..]));
+    let acc16, ok_f16 = proxy::relay_feed_client(s.relay, blk16[..]);
+    assert(ok_f16 && acc16 == 16384);
+    assert(s.client_rx.try_append(blk16[..]));
+
+    step_worker_n_ticks(w, snap, dec, 10);
+    assert(s.relay.req_done && s.upstream_tx.len == 0 && s.client_rx.len == 0);
+    assert(proxy::relay_drain_to_upstream(s.relay).len == 0);
+    var up_got: u8[..131072] = [];
+    assert(recv_exact_into(u_srv, up_got, 49152));
+}
+
+fn test_poll_interest_and_backpressure_wakeup() {
+    var probe = dataplane::ConnSlot {
+        in_use:             true,
+        stage:              dataplane::ConnStage.ConnectUpstream,
+        upstream_fd:        1,
+        has_client_tls:     true,
+        client_tls_more_in: true,
+        ..
+    };
+    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
+    probe.stage = dataplane::ConnStage.UpstreamTlsHandshake;
+    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
+    probe.stage = dataplane::ConnStage.SendUpstreamHead;
+    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
+    assert(!dataplane::conn_slot_has_pending_local_work(probe));
+    probe.stage = dataplane::ConnStage.KeepAliveIdle;
+    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.Read);
+    assert(dataplane::conn_slot_has_pending_local_work(probe));
+
+    var s_bp = dataplane::ConnSlot { in_use: true, stage: dataplane::ConnStage.RelayBody, .. };
+    s_bp.relay = proxy::relay_init(
+        proxy::StreamBodyMode.FixedLength, 64, proxy::StreamBodyMode.FixedLength, 64,
+    );
+    let p64: u8[64] = ['R'; 64];
+    let ac, ok_c = proxy::relay_feed_client(s_bp.relay, p64[..]);
+    assert(ok_c && ac == 64 && dataplane::conn_slot_has_pending_local_work(s_bp));
+    let _ = proxy::relay_advance_upstream(s_bp.relay, 64);
+    assert(!dataplane::conn_slot_has_pending_local_work(s_bp));
+
+    let au, ok_u = proxy::relay_feed_upstream(s_bp.relay, p64[..]);
+    assert(ok_u && au == 64 && dataplane::conn_slot_has_pending_local_work(s_bp));
+    s_bp.stage = dataplane::ConnStage.WsTunnel;
+    assert(dataplane::conn_slot_has_pending_local_work(s_bp));
+
+    verify_saturated_48k_relay_drain();
+}
+
 fn test_stream_1xx_eof_via_and_idle_timeout() {
     test_worker_idle_and_deadline_clamp();
     test_worker_reload_orphan_and_drain();
     test_orphaned_tls_handshake_no_oob();
     test_https_24k_no_spin_and_streaming_deadline();
+    test_poll_interest_and_backpressure_wakeup();
 
     let up_listen, up_port, up_ok = bind_ephemeral_listener();
     let fe_listen, fe_port, fe_ok = bind_ephemeral_listener();

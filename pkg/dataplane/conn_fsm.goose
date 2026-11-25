@@ -1973,13 +1973,12 @@ fn relay_client_body_slice(
     }
     let c2u_before = proxy::relay_drain_to_upstream(slot.relay).len;
     guard drain_relay_to_upstream_tx(slot) else { return false; };
-    let c2u_after = proxy::relay_drain_to_upstream(slot.relay).len;
     let utx_before = slot.upstream_tx.len;
     let uttx_before = slot.upstream_tls_tx.len;
     guard flush_upstream_tx(slot) else { return false; };
-    if c2u_after != c2u_before
-        || slot.upstream_tx.len != utx_before
-        || slot.upstream_tls_tx.len != uttx_before {
+    let utx_changed = slot.upstream_tx.len != utx_before || slot.upstream_tls_tx.len != uttx_before;
+    guard drain_relay_to_upstream_tx(slot) else { return false; };
+    if utx_changed || proxy::relay_drain_to_upstream(slot.relay).len != c2u_before {
         moved = true;
     }
     return true;
@@ -2034,6 +2033,23 @@ fn complete_relay_exchange(
     }
 }
 
+fn feed_relay_upstream_resp(slot: ConnSlot&, moved: bool&) -> bool {
+    if !slot.relay.resp_done && slot.upstream_rx.len > 0 {
+        let acc, ok_u = proxy::relay_feed_upstream(slot.relay, slot.upstream_rx[..]);
+        guard ok_u else { return false; };
+        if acc > 0 {
+            slot.upstream_rx.compact_wire_buffer(acc);
+            moved = true;
+        }
+    }
+    if slot.upstream_eof && slot.upstream_rx.len == 0 && !slot.relay.resp_done {
+        guard slot.relay.resp_mode == proxy::StreamBodyMode.UntilEof else { return false; };
+        slot.relay.resp_done = true;
+        moved = true;
+    }
+    return true;
+}
+
 fn pump_relay_upstream_to_client(
     w:      WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -2042,38 +2058,21 @@ fn pump_relay_upstream_to_client(
     moved:  bool&,
     now_ns: u64,
 ) -> bool {
-    if !slot.relay.resp_done && slot.upstream_rx.len > 0 {
-        let acc, ok_u = proxy::relay_feed_upstream(slot.relay, slot.upstream_rx[..]);
-        if !ok_u {
-            fail_exchange_with_502(w, snap, dec, slot, now_ns);
-            return false;
-        }
-        if acc > 0 {
-            slot.upstream_rx.compact_wire_buffer(acc);
-            moved = true;
-        }
-    }
-    if slot.upstream_eof && slot.upstream_rx.len == 0 && !slot.relay.resp_done {
-        if slot.relay.resp_mode == proxy::StreamBodyMode.UntilEof {
-            slot.relay.resp_done = true;
-            moved = true;
-        } else {
-            fail_exchange_with_502(w, snap, dec, slot, now_ns);
-            return false;
-        }
-    }
-    let u2c_before = proxy::relay_drain_to_client(slot.relay).len;
-    let ok_dr = drain_relay_to_client_tx(slot);
-    let u2c_after = proxy::relay_drain_to_client(slot.relay).len;
-    let ctx_before = slot.client_tx.len;
-    let cttx_before = slot.client_tls_tx.len;
-    if !ok_dr || !flush_client_tx(slot) {
+    if !feed_relay_upstream_resp(slot, moved) {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    if u2c_after != u2c_before
-        || slot.client_tx.len != ctx_before
-        || slot.client_tls_tx.len != cttx_before {
+    let u2c_before = proxy::relay_drain_to_client(slot.relay).len;
+    let ok_dr = drain_relay_to_client_tx(slot);
+    let ctx_before = slot.client_tx.len;
+    let cttx_before = slot.client_tls_tx.len;
+    let ok_fl = ok_dr && flush_client_tx(slot);
+    let ctx_changed = slot.client_tx.len != ctx_before || slot.client_tls_tx.len != cttx_before;
+    if !ok_fl || !drain_relay_to_client_tx(slot) {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return false;
+    }
+    if ctx_changed || proxy::relay_drain_to_client(slot.relay).len != u2c_before {
         moved = true;
     }
     return true;
@@ -2236,7 +2235,9 @@ fn step_stage_ws_tunnel(
     let ok_tx = drain_relay_to_upstream_tx(slot)
         && drain_relay_to_client_tx(slot)
         && flush_upstream_tx(slot)
-        && flush_client_tx(slot);
+        && flush_client_tx(slot)
+        && drain_relay_to_upstream_tx(slot)
+        && drain_relay_to_client_tx(slot);
     if !ok_tx || is_ws_tunnel_eof(slot) {
         close_ws_tunnel_and_sync(w, snap, slot, UpstreamEndMode.CloseSocket, now_ns);
         return;
@@ -2259,7 +2260,7 @@ fn step_stage_ws_tunnel(
 fn desired_client_poll_interest(slot: const ConnSlot&) -> core::PollInterest {
     let want_write = slot_has_client_tx_pending(slot);
     let want_read = !slot.client_eof
-        && slot.stage != ConnStage.Closing
+        && stage_pumps_client_rx(slot.stage)
         && slot.client_rx.len < slot.client_rx.cap
         && (!slot.has_client_tls || slot.client_tls_rx.len < slot.client_tls_rx.cap);
     if want_read && want_write { return core::PollInterest.ReadWrite; }
@@ -2341,7 +2342,8 @@ inline fn stage_pumps_client_rx(stage: ConnStage) -> bool {
     return stage == ConnStage.TlsHandshake
         || stage == ConnStage.ReadClientHead
         || stage == ConnStage.RelayBody
-        || stage == ConnStage.WsTunnel;
+        || stage == ConnStage.WsTunnel
+        || stage == ConnStage.KeepAliveIdle;
 }
 
 inline fn stage_pumps_upstream_rx(stage: ConnStage) -> bool {
@@ -2391,6 +2393,29 @@ fn slot_tls_has_pending_local_work(slot: const ConnSlot&) -> bool {
     );
 }
 
+fn relay_buffers_have_local_work(slot: const ConnSlot&, c_pending: bool) -> bool {
+    guard slot.stage == ConnStage.RelayBody || slot.stage == ConnStage.WsTunnel else {
+        return false;
+    }
+    if proxy::relay_drain_to_upstream(slot.relay).len > 0
+        && slot.upstream_tx.len < slot.upstream_tx.cap {
+        return true;
+    }
+    if proxy::relay_drain_to_client(slot.relay).len > 0
+        && slot.client_tx.len < slot.client_tx.cap {
+        return true;
+    }
+    guard slot.stage == ConnStage.RelayBody && slot.resp_head_parsed else { return false; };
+    if slot.upstream_eof && slot.upstream_rx.len == 0
+        && slot.relay.resp_mode == proxy::StreamBodyMode.UntilEof
+        && !slot.relay.resp_done {
+        return true;
+    }
+    return slot.relay.resp_done
+        && proxy::relay_drain_to_client(slot.relay).len == 0
+        && !c_pending;
+}
+
 fn conn_slot_has_pending_local_work(slot: const ConnSlot&) -> bool {
     if slot.stage == ConnStage.ConnectUpstream && slot.upstream_fd < 0 {
         return true;
@@ -2405,12 +2430,7 @@ fn conn_slot_has_pending_local_work(slot: const ConnSlot&) -> bool {
     if slot_tls_has_pending_local_work(slot) {
         return true;
     }
-    guard slot.stage == ConnStage.RelayBody && slot.resp_head_parsed else { return false; };
-    if slot.upstream_eof && slot.upstream_rx.len == 0
-        && slot.relay.resp_mode == proxy::StreamBodyMode.UntilEof && !slot.relay.resp_done {
-        return true;
-    }
-    return slot.relay.resp_done && proxy::relay_drain_to_client(slot.relay).len == 0 && !c_pending;
+    return relay_buffers_have_local_work(slot, c_pending);
 }
 
 fn step_stage_keepalive_idle(slot: ConnSlot&, now_ns: u64) {
