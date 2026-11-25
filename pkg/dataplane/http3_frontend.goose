@@ -983,6 +983,7 @@ fn commit_h3_retry_up_head(
     arena:         http::OverflowArena&,
     stream:        H3StreamSlot&,
 ) -> bool {
+    stream.up_head_sent_off = 0;
     guard !preserve_host else { return true; }
     var host_buf: u8[..160] = [];
     guard proxy_internal::format_upstream_authority(new_tgt.host[..], new_tgt.port, false, host_buf) else {
@@ -1009,7 +1010,6 @@ fn commit_h3_retry_up_head(
     stream.up_head_head_slab = n_head;
     stream.up_head_tail_slab = n_tail;
     stream.up_head_bytes = n_bytes;
-    stream.up_head_sent_off = 0;
     return true;
 }
 
@@ -1429,11 +1429,13 @@ fn feed_h3_chunked_req_slice(
 
 fn feed_one_h3_req_body_chunk(w: WorkerRuntime&, stream: H3StreamSlot&, moved: bool&) -> i32 {
     let free_sp = ring_free_space(stream.relay.c2u);
-    guard free_sp > 0 else { return 0; }
+    let is_chunked = stream.req_body_mode == proxy::StreamBodyMode.Chunked;
+    let reserve = if is_chunked { H2_CHUNK_PREFIX_RESERVE } else { 0 };
+    guard free_sp > reserve else { return 0; }
     let chunk = h2_slab_peek(w, stream.req_body_head_slab);
     guard chunk.len > 0 else { return 0; }
-    let take = min(chunk.len, free_sp);
-    if stream.req_body_mode == proxy::StreamBodyMode.Chunked {
+    let take = min(chunk.len, core::sub_sat_i64(free_sp, reserve));
+    if is_chunked {
         let rc = feed_h3_chunked_req_slice(stream, chunk[..take], free_sp);
         guard rc > 0 else { return rc; }
     } else {
@@ -1458,9 +1460,9 @@ fn flush_h3_req_body_end(stream: H3StreamSlot&, moved: bool&) -> bool {
         stream.req_end_flushed = true;
         return true;
     }
-    guard ring_free_space(stream.relay.c2u) >= 5 else { return true; }
+    guard ring_free_space(stream.relay.c2u) >= H2_CHUNK_EOF_LEN else { return true; }
     let n0, o0 = proxy::relay_feed_client(stream.relay, "0\r\n\r\n");
-    guard o0 && n0 == 5 else { return false; }
+    guard o0 && n0 == H2_CHUNK_EOF_LEN else { return false; }
     stream.req_end_flushed = true;
     stream.relay.req_done = true;
     moved = true;
@@ -2715,12 +2717,18 @@ fn h3_stream_dial_or_tls_work(s: const H3StreamSlot&) -> bool {
 }
 
 fn h3_stream_req_body_work(s: const H3StreamSlot&) -> bool {
-    if s.req_body_bytes_queued > 0 && ring_free_space(s.relay.c2u) > 0 { return true; }
+    let c2u_free = ring_free_space(s.relay.c2u);
+    let min_body_free = if s.req_body_mode == proxy::StreamBodyMode.Chunked {
+        H2_CHUNK_PREFIX_RESERVE
+    } else {
+        0
+    };
+    if s.req_body_bytes_queued > 0 && c2u_free > min_body_free { return true; }
     if proxy::incoming_slice(s.relay.c2u).len > 0 && h3_stream_has_tx_headroom(s) { return true; }
     guard s.req_end_seen && !s.req_end_flushed && s.req_body_bytes_queued == 0 else {
         return false;
     }
-    return s.req_body_mode != proxy::StreamBodyMode.Chunked || ring_free_space(s.relay.c2u) >= 5;
+    return s.req_body_mode != proxy::StreamBodyMode.Chunked || c2u_free >= H2_CHUNK_EOF_LEN;
 }
 
 fn h3_stream_resp_body_work(s: const H3StreamSlot&, pressured: bool) -> bool {
