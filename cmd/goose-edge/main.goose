@@ -478,7 +478,7 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
         }
         total = core::add_sat_i64(total, 1) as i32;
     }
-    total = core::add_sat_i64(total, w.h3_active_conn_count) as i32;
+    total = core::add_sat_i64(total, dataplane::count_inflight_h3_conns(w)) as i32;
     return total;
 }
 

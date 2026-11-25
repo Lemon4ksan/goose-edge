@@ -14,14 +14,18 @@ import control from "../../pkg/control";
 import acme_mgr from "../../pkg/acme_mgr";
 import main from "../../cmd/goose-edge";
 
-const H3_TEST_POST_LEN: i64 = 66560;
-const H3_BIG_HDR_LEN:   i64 = 8500;
-const H3_TAG_SSE_OPEN:  u32 = 1;
-const H3_TAG_SSE_FREE:  u32 = 2;
-const H3_TAG_STOP:      u32 = 3;
-const H3_TAG_QUERY:     u32 = 4;
-const H3_TAG_IDLE_CHK:  u32 = 5;
-const H3_TAG_FINAL:     u32 = 6;
+const H3_TEST_POST_LEN:     i64 = 66560;
+const H3_TEST_BIG_RESP_LEN: i64 = 327680;
+const H3_BIG_HDR_LEN:       i64 = 8500;
+const H3_TAG_SSE_OPEN:      u32 = 1;
+const H3_TAG_SSE_FREE:      u32 = 2;
+const H3_TAG_STOP:          u32 = 3;
+const H3_TAG_QUERY:         u32 = 4;
+const H3_TAG_IDLE_CHK:      u32 = 5;
+const H3_TAG_FINAL:         u32 = 6;
+const H3_TAG_TELEM:         u32 = 7;
+const H3_TAG_RETRY_CHK:     u32 = 8;
+const H3_TAG_INFLIGHT:      u32 = 9;
 
 const TEST_RSA_N: const u8[256] = [
     0xBA, 0x01, 0x1F, 0x1D, 0x6E, 0xF1, 0xA8, 0x09, 0x6F, 0x85, 0x31, 0x54, 0x48, 0x19, 0xE6, 0x51,
@@ -405,6 +409,9 @@ enum MockConnMode {
     ReadClBody,
     ReadChunkedBody,
     WriteReply,
+    ChunkedDrip2,
+    Early103Then200,
+    StreamBigResp,
     SseHold,
     SseWaitDone,
     Closing,
@@ -422,6 +429,8 @@ struct MockUpstreamConn {
     body_seen:     i64          = 0,
     body_verified: bool         = true,
     big_hdr_len:   i64          = 0,
+    delay_ns:      u64          = 0,
+    big_sent:      i64          = 0,
     tx:            u8[..16384]  = [],
 }
 
@@ -455,6 +464,8 @@ fn reset_mock_conn(c: MockUpstreamConn&) {
     c.body_seen = 0;
     c.body_verified = true;
     c.big_hdr_len = 0;
+    c.delay_ns = 0;
+    c.big_sent = 0;
 }
 
 fn inspect_req_headers_meta(
@@ -563,6 +574,29 @@ fn step_mock_read_head(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
     }
     c.tx.clear();
     c.tx_off = 0;
+    if path == "/chunked-up" {
+        assert(c.tx.try_set("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
+        assert(c.tx.try_append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"));
+        c.tx_off = 0;
+        c.delay_ns = core::as_nanos(core::monotonic_now()) + 15000000;
+        c.mode = MockConnMode.ChunkedDrip2;
+        return;
+    }
+    if path == "/early-103" {
+        assert(c.tx.try_set("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"));
+        c.tx_off = 0;
+        c.delay_ns = core::as_nanos(core::monotonic_now()) + 15000000;
+        c.mode = MockConnMode.Early103Then200;
+        return;
+    }
+    if path == "/big-resp-320k" {
+        assert(c.tx.try_set("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
+        assert(c.tx.try_append("Content-Length: 327680\r\nConnection: close\r\n\r\n"));
+        c.tx_off = 0;
+        c.big_sent = 0;
+        c.mode = MockConnMode.StreamBigResp;
+        return;
+    }
     if path == "/get-a" {
         assert(c.tx.try_set("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nalpha"));
     } else {
@@ -632,6 +666,36 @@ fn step_mock_write(c: MockUpstreamConn&) {
     }
 }
 
+fn step_mock_delayed_or_big(c: MockUpstreamConn&) {
+    if c.mode == MockConnMode.ChunkedDrip2 && c.tx_off >= c.tx.len &&
+       core::as_nanos(core::monotonic_now()) >= c.delay_ns {
+        assert(c.tx.try_set("6\r\n-world\r\n0\r\n\r\n"));
+        c.tx_off = 0;
+        c.mode = MockConnMode.WriteReply;
+        return;
+    }
+    if c.mode == MockConnMode.Early103Then200 && c.tx_off >= c.tx.len &&
+       core::as_nanos(core::monotonic_now()) >= c.delay_ns {
+        assert(c.tx.try_set("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"));
+        assert(c.tx.try_append("Content-Length: 9\r\nConnection: close\r\n\r\nhinted-ok"));
+        c.tx_off = 0;
+        c.mode = MockConnMode.WriteReply;
+        return;
+    }
+    if c.mode == MockConnMode.StreamBigResp && c.tx_off >= c.tx.len {
+        c.tx.clear();
+        c.tx_off = 0;
+        let take = min(8192, H3_TEST_BIG_RESP_LEN - c.big_sent);
+        for i in take {
+            assert(c.tx.try_push(pattern_byte_at(c.big_sent + i)));
+        }
+        c.big_sent += take;
+        if c.big_sent >= H3_TEST_BIG_RESP_LEN {
+            c.mode = MockConnMode.WriteReply;
+        }
+    }
+}
+
 fn step_mock_conn(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
     if c.mode == MockConnMode.SseHold && srv.sse_released && c.tx_off >= c.tx.len {
         c.tx.clear();
@@ -639,6 +703,7 @@ fn step_mock_conn(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
         assert(c.tx.try_append("e\r\ndata: tick-2\n\n\r\n0\r\n\r\n"));
         c.mode = MockConnMode.SseWaitDone;
     }
+    step_mock_delayed_or_big(c);
     if c.tx_off < c.tx.len {
         step_mock_write(c);
         if c.mode == MockConnMode.Closing { return; }
@@ -712,20 +777,157 @@ thread_fn run_mock_upstream_loop(args: MockServerArgs) {
     }
 }
 
+// ---- Mock TLS HTTP/1.1 Upstream Server ------------------------------------
+
+struct MockTlsServerArgs {
+    listen_fd: i64            = -1,
+    stop_rx:   core::SpscRing = core::SpscRing {},
+    cert_pem:  u8[..8192]     = [],
+    key_pem:   u8[..4096]     = [],
+}
+
+fn mock_tls_drain_send(fd: i64, ep: tls::TlsEndpoint&) -> bool {
+    var wbuf: u8[16384] = [0; 16384];
+    for _ in 8 {
+        let dn, _ = tls::tls_endpoint_drain_wire(ep, wbuf[..]);
+        if dn == 0 { return true; }
+        guard send_all_tcp_nb(fd, wbuf[..dn]) else { return false; };
+    }
+    return true;
+}
+
+fn mock_tls_handshake(
+    fd:   i64,
+    ep:   tls::TlsEndpoint&,
+    cert: const u8[:],
+    key:  const u8[:],
+) -> bool {
+    var rbuf: u8[16384] = [0; 16384];
+    let dl = wait_deadline_ns(4000);
+    while !tls::tls_endpoint_is_established(ep) && core::as_nanos(core::monotonic_now()) < dl {
+        let hs = tls::tls_endpoint_step_handshake(ep);
+        if hs == tls::TlsBackendStatus.NeedSniCredentials {
+            let ss = tls::tls_endpoint_set_server_credentials_pem(ep, cert, key);
+            guard ss == tls::TlsBackendStatus.Ok else { return false; };
+            continue;
+        }
+        guard hs == tls::TlsBackendStatus.Ok || hs == tls::TlsBackendStatus.WantRead ||
+              hs == tls::TlsBackendStatus.WantWrite else {
+            return false;
+        }
+        guard mock_tls_drain_send(fd, ep) else { return false; };
+        if tls::tls_endpoint_is_established(ep) { break; }
+        let rn = net::tcp_recv_nonblocking_slice(fd, rbuf[..]);
+        if rn > 0 {
+            let _, fst = tls::tls_endpoint_feed_wire(ep, rbuf[..rn]);
+            guard fst == tls::TlsBackendStatus.Ok ||
+                  fst == tls::TlsBackendStatus.WantRead else { return false; };
+        } else if rn == -2 {
+            core::sleep(core::millis(1));
+        } else {
+            return false;
+        }
+    }
+    guard mock_tls_drain_send(fd, ep) else { return false; };
+    return tls::tls_endpoint_is_established(ep);
+}
+
+fn mock_tls_read_head(fd: i64, ep: tls::TlsEndpoint&, rx_app: u8[..16384]&) -> bool {
+    var rbuf: u8[8192] = [0; 8192];
+    var pbuf: u8[8192] = [0; 8192];
+    let dl = wait_deadline_ns(4000);
+    while core::as_nanos(core::monotonic_now()) < dl {
+        let rn = net::tcp_recv_nonblocking_slice(fd, rbuf[..]);
+        if rn > 0 {
+            let _, fst = tls::tls_endpoint_feed_wire(ep, rbuf[..rn]);
+            guard fst == tls::TlsBackendStatus.Ok ||
+                  fst == tls::TlsBackendStatus.WantRead else { return false; };
+        } else if rn == 0 || (rn < 0 && rn != -2) {
+            return false;
+        }
+        let an, _ = tls::tls_endpoint_read_app(ep, pbuf[..]);
+        if an > 0 {
+            assert(rx_app.try_append(pbuf[..an]));
+            if core::fast_find_crlfcrlf(rx_app[..]) >= 0 { return true; }
+        } else if rn <= 0 {
+            core::sleep(core::millis(1));
+        }
+    }
+    return false;
+}
+
+fn handle_one_mock_tls_conn(cfd: i64, cert: const u8[:], key: const u8[:]) {
+    let _ = net::tcp_set_nodelay(cfd, true);
+    var cfg = tls::TlsBackendConfig {
+        kind:                   tls::TlsBackendKind.PureGoose,
+        min_version:            tls::TlsMinVersion.Tls13,
+        is_server:              true,
+        defer_sni_credentials:  true,
+        use_system_roots:       false,
+        enable_session_tickets: false,
+        ..
+    };
+    assert(cfg.alpn_wire.try_set("\x08http/1.1"));
+    var ep, st = tls::tls_endpoint_open(cfg);
+    guard st == tls::TlsBackendStatus.Ok else { return; };
+    defer tls::tls_endpoint_close(ep);
+    guard mock_tls_handshake(cfd, ep, cert, key) else { return; };
+    var rx_app: u8[..16384] = [];
+    guard mock_tls_read_head(cfd, ep, rx_app) else { return; };
+    let rep = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\ntls-up-ok";
+    var off: i64 = 0;
+    while off < rep.len {
+        let wn, _ = tls::tls_endpoint_write_app(ep, rep[off..]);
+        if wn > 0 { off += wn; }
+        guard mock_tls_drain_send(cfd, ep) else { return; };
+        if wn == 0 { core::sleep(core::millis(1)); }
+    }
+    let _ = tls::tls_endpoint_shutdown(ep);
+    let _ = mock_tls_drain_send(cfd, ep);
+}
+
+thread_fn run_mock_tls_up_loop(args: MockTlsServerArgs) {
+    var tag: u32     = 0;
+    var msg: u8[>..] = [];
+    while true {
+        if state::spsc_try_recv_framed_msg(args.stop_rx, tag, msg) && tag == H3_TAG_STOP {
+            break;
+        }
+        let cfd = net::tcp_accept(args.listen_fd);
+        if cfd >= 0 {
+            assert(net::tcp_set_nonblocking(cfd, true));
+            handle_one_mock_tls_conn(cfd, args.cert_pem[..], args.key_pem[..]);
+            net::tcp_close(cfd);
+        } else {
+            core::sleep(core::millis(1));
+        }
+    }
+}
+
 // ---- Worker Thread Harness ------------------------------------------------
 
 struct WorkerRunnerArgs {
-    tcp_fd:  i64            = -1,
-    udp_fd:  i64            = -1,
-    snap_rx: core::SpscRing = core::SpscRing {},
-    stop_rx: core::SpscRing = core::SpscRing {},
-    live_tx: core::SpscRing = core::SpscRing {},
+    tcp_fd:    i64            = -1,
+    udp_fd:    i64            = -1,
+    up_ca_der: u8[..2048]     = [],
+    snap_rx:   core::SpscRing = core::SpscRing {},
+    stop_rx:   core::SpscRing = core::SpscRing {},
+    live_tx:   core::SpscRing = core::SpscRing {},
+}
+
+fn reply_worker_i64(live_tx: const core::SpscRing&, req_tag: u32, val: i64) {
+    var msg: u8[..32] = [];
+    val.format_i64_dec(msg);
+    let _ = state::spsc_send_framed_msg(live_tx, req_tag, msg[..]);
 }
 
 thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
     var w = dataplane::WorkerRuntime { .. };
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
+    if args.up_ca_der.len > 0 {
+        assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, args.up_ca_der[..]));
+    }
 
     var snap = state::RuntimeSnapshot { .. };
     var dec = dataplane::CoreDecision { .. };
@@ -739,21 +941,31 @@ thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
     dataplane::worker_reconcile_snapshot(w, snap);
     assert(dataplane::worker_attach_h3_listener(w, snap, args.udp_fd, 0));
 
-    var dec_buf: u8[>..] = [];
+    var dec_buf:          u8[>..]                    = [];
+    var telem_buf:        state::TelemetryBatch[>..] = [];
+    var max_telem_active: i32                        = -1;
+    var telem_cnt:        i64                        = 0;
+    var p1_t0_fail:       i64                        = 0;
+    var p1_t1_2xx:        i64                        = 0;
     while true {
         if state::spsc_try_recv_framed_msg(args.stop_rx, tag, dec_buf) {
             if tag == H3_TAG_STOP { break; }
             if tag == H3_TAG_QUERY {
-                var qmsg: u8[..32] = [];
-                let live_cnt = dataplane::worker_live_target_conns(w, 0, 0) as i64;
-                live_cnt.format_i64_dec(qmsg);
-                let _ = state::spsc_send_framed_msg(args.live_tx, H3_TAG_QUERY, qmsg[..]);
+                reply_worker_i64(args.live_tx, tag, dataplane::worker_live_target_conns(w, 0, 0));
             } else if tag == H3_TAG_IDLE_CHK {
-                var tmsg: u8[..32] = [];
                 let now_ns = core::as_nanos(core::monotonic_now());
-                let eff_ms = dataplane::calc_effective_poll_timeout_ms(w, 250, now_ns);
-                eff_ms.format_i64_dec(tmsg);
-                let _ = state::spsc_send_framed_msg(args.live_tx, H3_TAG_IDLE_CHK, tmsg[..]);
+                reply_worker_i64(args.live_tx, tag, dataplane::calc_effective_poll_timeout_ms(w, 250, now_ns));
+            } else if tag == H3_TAG_TELEM {
+                let v: i64 = if telem_cnt > 0 { max_telem_active } else { -1 };
+                reply_worker_i64(args.live_tx, tag, v);
+            } else if tag == H3_TAG_RETRY_CHK {
+                let ok_r: i64 = if p1_t0_fail > 0 && p1_t1_2xx > 0 { 1 } else { 0 };
+                reply_worker_i64(args.live_tx, tag, ok_r);
+            } else if tag == H3_TAG_INFLIGHT {
+                let live_all = dataplane::count_inflight_h3_conns(w) +
+                    dataplane::worker_live_target_conns(w, 1, 0) +
+                    dataplane::worker_live_target_conns(w, 1, 1);
+                reply_worker_i64(args.live_tx, tag, live_all);
             }
         }
         if state::spsc_try_recv_framed_msg(args.snap_rx, tag, wire) && tag == state::SPSC_MSG_SNAPSHOT {
@@ -770,13 +982,24 @@ thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
             if !ok_acc { net::tcp_close(cfd); }
         }
         let _ = dataplane::worker_step_once(w, snap, dec, 10, core::as_nanos(core::monotonic_now()));
+        if dataplane::worker_drain_telemetry(w, telem_buf) > 0 {
+            for &tb in telem_buf {
+                telem_cnt += 1;
+                if tb.active_conns_snapshot > max_telem_active {
+                    max_telem_active = tb.active_conns_snapshot;
+                }
+                if tb.pool_idx == 1 && tb.target_idx == 0 && tb.passive_failure { p1_t0_fail += 1; }
+                if tb.pool_idx == 1 && tb.target_idx == 1 && tb.status_2xx_delta > 0 { p1_t1_2xx += 1; }
+            }
+            telem_buf.clear();
+        }
     }
 
-    var live_msg: u8[..32] = [];
-    let total_live = (dataplane::worker_live_target_conns(w, 0, 0) as i64) +
-        w.active_conn_count + w.h3_active_conn_count;
-    total_live.format_i64_dec(live_msg);
-    let _ = state::spsc_send_framed_msg(args.live_tx, H3_TAG_FINAL, live_msg[..]);
+    let total_live = dataplane::worker_live_target_conns(w, 0, 0) +
+        dataplane::worker_live_target_conns(w, 1, 0) +
+        dataplane::worker_live_target_conns(w, 1, 1) +
+        w.active_conn_count + w.h3_active_conn_count + dataplane::count_inflight_h3_conns(w);
+    reply_worker_i64(args.live_tx, H3_TAG_FINAL, total_live);
 }
 
 // ---- QUIC + HTTP/3 Loopback Client ---------------------------------------
@@ -785,8 +1008,10 @@ struct TestH3CliStream {
     stream_id:      u64                    = 0,
     rx_buf:         quic::ReassemblyBuffer = quic::ReassemblyBuffer { .. },
     rx_fin:         bool                   = false,
-    h3_rx:          u8[..32768]            = [],
+    h3_rx:          u8[..65536]            = [],
     status:         i32                    = 0,
+    interim_status: i32                    = 0,
+    interim_link:   u8[..128]              = [],
     head_done:      bool                   = false,
     fin_seen:       bool                   = false,
     reset_err:      bool                   = false,
@@ -796,6 +1021,8 @@ struct TestH3CliStream {
     tx_off:         u64                    = 0,
     fc_limit:       u64                    = 262144,
     consumed:       u64                    = 0,
+    body_len:       i64                    = 0,
+    body_match:     bool                   = true,
     body:           u8[..16384]            = [],
 }
 
@@ -962,7 +1189,11 @@ fn cli_process_h3_bidi_stream(c: TestH3Client&, s_idx: i64) {
             );
             assert(qerr == http3::QpackError.None);
             s.status = pseudo.status;
-            if pseudo.status >= 200 {
+            if pseudo.status >= 100 && pseudo.status < 200 {
+                s.interim_status = pseudo.status;
+                let lk = http::get_header_spill(hdrs, arena, "link");
+                if lk.len > 0 { let _ = s.interim_link.try_set(lk); }
+            } else if pseudo.status >= 200 {
                 s.head_done = true;
                 let av = http::get_header_spill(hdrs, arena, "alt-svc");
                 if av.len > 0 { let _ = s.alt_svc.try_set(av); }
@@ -972,7 +1203,15 @@ fn cli_process_h3_bidi_stream(c: TestH3Client&, s_idx: i64) {
                 s.x_big_resp_len = http::get_header_spill(hdrs, arena, "x-big-resp").len;
             }
         } else if fhdr.frame_type == rfc::H3_FRAME_DATA {
-            assert(s.body.try_append(pay));
+            for bi in pay.len {
+                if pay[bi] != pattern_byte_at(s.body_len + bi) {
+                    s.body_match = false;
+                }
+            }
+            s.body_len += pay.len;
+            if s.body.len + pay.len <= s.body.cap {
+                assert(s.body.try_append(pay));
+            }
         }
         s.h3_rx.compact_wire_buffer(total);
     }
@@ -1062,11 +1301,18 @@ fn cli_pump_crypto_and_acks(c: TestH3Client&) {
         }
         if c.total_stream_rx + 131072 > c.max_data_limit {
             c.max_data_limit = c.total_stream_rx + 262144;
+            if c.max_data_limit > c.conn.flow_ctrl.max_data_local {
+                c.conn.flow_ctrl.max_data_local = c.max_data_limit;
+            }
             assert(quic::encode_max_data_frame(c.max_data_limit, plain));
         }
         for &s in c.streams {
             if s.consumed + 65536 > s.fc_limit {
                 s.fc_limit = s.consumed + 131072;
+                let st_i, ok_st = quic::find_stream(c.conn.stream_table, s.stream_id);
+                if ok_st && s.fc_limit > c.conn.stream_table.streams[st_i].recv_max_data {
+                    c.conn.stream_table.streams[st_i].recv_max_data = s.fc_limit;
+                }
                 let _ = quic::encode_max_stream_data_frame(s.stream_id, s.fc_limit, plain);
             }
         }
@@ -1105,11 +1351,12 @@ fn h3_cli_pump(c: TestH3Client&) {
             if htype == quic::QuicHeaderType.Handshake && res.needs_ack { c.need_hs_ack = true; }
             if htype == quic::QuicHeaderType.OneRtt && res.needs_ack { c.need_app_ack = true; }
             if plain.len > 0 { cli_inspect_plain(c, plain[..]); }
-            cli_pump_crypto_and_acks(c);
+            if !c.app_installed { cli_pump_crypto_and_acks(c); }
             off += cons;
         }
-        cli_pump_crypto_and_acks(c);
+        if !c.app_installed { cli_pump_crypto_and_acks(c); }
     }
+    if c.app_installed { cli_pump_crypto_and_acks(c); }
 }
 
 fn ensure_cli_local_stream(c: TestH3Client&, stream_id: u64) {
@@ -1204,6 +1451,8 @@ fn h3_cli_connect(
     out_c.tls_cli = tls::quic_tls_client_open(sni, "\x02h3", tp_wire[..], trust_pem);
     assert(out_c.tls_cli.slot_idx >= 0);
     out_c.conn = quic::new_client_connection(odcid, scid);
+    out_c.conn.flow_ctrl.max_data_local = 524288;
+    out_c.conn.flow_ctrl.local_window_size = 524288;
     assert(quic::install_initial_keys(out_c.conn, odcid, rfc::QUIC_VERSION_1));
 
     assert(tls::quic_tls_client_start(out_c.tls_cli) == tls::QuicTlsStatus.Ok);
@@ -1311,22 +1560,33 @@ fn verify_concurrent_tcp_tls_get(port: u16, ca_der: const u8[:]) {
 // ---- Snapshot & SPSC Helpers ---------------------------------------------
 
 fn init_h3_coordinator(
-    fe_port:    u16,
-    up_port:    u16,
-    cert_path:  const u8[:],
-    key_path:   const u8[:],
-    a_cert:     const u8[:],
-    a_key:      const u8[:],
-    b_cert:     const u8[:],
-    b_key:      const u8[:],
-    route_name: const u8[:],
-    out_coord:  state::CoordinatorState&,
+    fe_port:     u16,
+    up_port:     u16,
+    bad_port:    u16,
+    tls_up_port: u16,
+    dummy_port:  u16,
+    cert_path:   const u8[:],
+    key_path:    const u8[:],
+    a_cert:      const u8[:],
+    a_key:       const u8[:],
+    b_cert:      const u8[:],
+    b_key:       const u8[:],
+    route_name:  const u8[:],
+    enable_h3:   bool,
+    out_coord:   state::CoordinatorState&,
 ) {
     var cfg_json: u8[>..] = [];
-    cfg_json.append("{\"listeners\":[{\"name\":\"https-h3-public\",\"bind_host\":\"::\",\"bind_port\":");
+    cfg_json.append("{\"listeners\":[");
+    if dummy_port > 0 {
+        cfg_json.append("{\"name\":\"dummy-http\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
+        core::format_u64_dec(dummy_port, cfg_json);
+        cfg_json.append(",\"protocol\":\"http\",\"enable_h3\":false},");
+    }
+    cfg_json.append("{\"name\":\"https-h3-public\",\"bind_host\":\"::\",\"bind_port\":");
     core::format_u64_dec(fe_port, cfg_json);
-    cfg_json.append(",\"protocol\":\"https\",\"enable_h2\":true,\"enable_h3\":true,\"tls\":{");
-    cfg_json.append("\"cert_file\":\"");
+    cfg_json.append(",\"protocol\":\"https\",\"enable_h2\":true,\"enable_h3\":");
+    cfg_json.append(if enable_h3 { "true" } else { "false" });
+    cfg_json.append(",\"tls\":{\"cert_file\":\"");
     cfg_json.append(cert_path);
     cfg_json.append("\",\"key_file\":\"");
     cfg_json.append(key_path);
@@ -1338,8 +1598,17 @@ fn init_h3_coordinator(
     core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"weight\":1},{\"id\":\"up-backup\",\"host\":\"127.0.0.1\",\"port\":");
     core::format_u64_dec(up_port, cfg_json);
-    cfg_json.append(",\"weight\":0}]}],");
-    cfg_json.append("\"routes\":[{\"name\":\"");
+    cfg_json.append(",\"weight\":0}]},");
+    cfg_json.append("{\"name\":\"tls-retry-pool\",\"max_fails\":5,\"max_conns_per_target\":64,");
+    cfg_json.append("\"timeouts\":{\"connect_ms\":1500,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":15000},");
+    cfg_json.append("\"targets\":[{\"id\":\"bad-0\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(bad_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"a.example.test\"},");
+    cfg_json.append("{\"id\":\"tls-1\",\"host\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(tls_up_port, cfg_json);
+    cfg_json.append(",\"use_tls\":true,\"sni_host\":\"a.example.test\"}]}],");
+    cfg_json.append("\"routes\":[{\"name\":\"tls-r\",\"path_prefix\":\"/tls-retry\",\"pool\":\"tls-retry-pool\",");
+    cfg_json.append("\"retry_idempotent_on_connect_fail\":1},{\"name\":\"");
     cfg_json.append(route_name);
     cfg_json.append("\",\"path_prefix\":\"/\",\"pool\":\"up-pool\"}]}");
 
@@ -1416,6 +1685,75 @@ fn pump_clients_until(
         core::sleep(core::millis(1));
     }
     assert(false);
+}
+
+fn pump_client_stream_fin(c: TestH3Client&, stream_id: u64, wait_ms: u64 = 5000) -> i64 {
+    let s_idx = find_or_add_cli_stream(c, stream_id);
+    let dl = wait_deadline_ns(wait_ms);
+    while !c.streams[s_idx].fin_seen && core::as_nanos(core::monotonic_now()) < dl {
+        h3_cli_pump(c);
+        core::sleep(core::millis(1));
+    }
+    assert(c.streams[s_idx].fin_seen);
+    return s_idx;
+}
+
+fn pump_client_trunc_abort(
+    stop_tx: core::SpscRing&,
+    live_rx: core::SpscRing&,
+    cli:     TestH3Client&,
+    s_idx:   i64,
+) {
+    let dl = wait_deadline_ns(3000);
+    while core::as_nanos(core::monotonic_now()) < dl {
+        h3_cli_pump(cli);
+        if cli.streams[s_idx].body.len >= 10 &&
+           query_worker_i64(stop_tx, live_rx, H3_TAG_QUERY) == 0 {
+            return;
+        }
+        core::sleep(core::millis(5));
+    }
+    assert(false);
+}
+
+fn verify_h3_resilience_scenarios(
+    ca:      TestH3Client&,
+    cc:      TestH3Client&,
+    stop_tx: core::SpscRing&,
+    live_rx: core::SpscRing&,
+) {
+    // 8. Stream-scoped post-head abort on /trunc-cl keeps sibling stream on Client C alive.
+    h3_cli_send_request(cc, 0, "GET", "edge.local", "/trunc-cl", "", "", true);
+    let cc0 = find_or_add_cli_stream(cc, 0);
+    pump_client_trunc_abort(stop_tx, live_rx, cc, cc0);
+    assert(cc.streams[cc0].status == 200 && cc.streams[cc0].body[..] == "partial-10");
+    assert(!cc.streams[cc0].fin_seen && !cc.saw_conn_close);
+
+    h3_cli_send_request(cc, 4, "GET", "edge.local", "/get-a", "", "", true);
+    let cc4 = pump_client_stream_fin(cc, 4);
+    assert(cc.streams[cc4].status == 200 && cc.streams[cc4].body[..] == "alpha");
+
+    // 9. Chunked drip, 103 Early Hints, >256 KiB TX stall/resume, and dead->TLS retry.
+    h3_cli_send_request(ca, 24, "GET", "a.example.test", "/chunked-up", "", "", true);
+    let s24 = pump_client_stream_fin(ca, 24);
+    assert(ca.streams[s24].status == 200 && ca.streams[s24].body[..] == "hello-world");
+
+    h3_cli_send_request(ca, 28, "GET", "a.example.test", "/early-103", "", "", true);
+    let s28 = pump_client_stream_fin(ca, 28);
+    assert(ca.streams[s28].interim_status == 103);
+    assert(ca.streams[s28].interim_link[..] == "</style.css>; rel=preload");
+    assert(ca.streams[s28].status == 200 && ca.streams[s28].body[..] == "hinted-ok");
+
+    h3_cli_send_request(ca, 32, "GET", "a.example.test", "/big-resp-320k", "", "", true);
+    let s32 = pump_client_stream_fin(ca, 32, 8000);
+    assert(ca.streams[s32].status == 200 && ca.streams[s32].body_len == H3_TEST_BIG_RESP_LEN);
+    assert(ca.streams[s32].body_match);
+
+    h3_cli_send_request(ca, 36, "GET", "a.example.test", "/tls-retry", "", "", true);
+    let s36 = pump_client_stream_fin(ca, 36);
+    assert(ca.streams[s36].status == 200 && ca.streams[s36].body[..] == "tls-up-ok");
+    assert(query_worker_i64(stop_tx, live_rx, H3_TAG_RETRY_CHK) == 1);
+    assert(query_worker_i64(stop_tx, live_rx, H3_TAG_IDLE_CHK) > 0);
 }
 
 struct H3MwGwArgs {
@@ -1570,6 +1908,15 @@ fn main() {
     assert(up_fd > 0 && net::tcp_set_nonblocking(up_fd, true));
     let up_port = net::tcp_getsockname_port(up_fd);
 
+    let tls_up_fd = net::tcp_listen("127.0.0.1", 0, 16);
+    assert(tls_up_fd > 0 && net::tcp_set_nonblocking(tls_up_fd, true));
+    let tls_up_port = net::tcp_getsockname_port(tls_up_fd);
+
+    let dead_probe_fd = net::tcp_listen("127.0.0.1", 0, 1);
+    assert(dead_probe_fd > 0);
+    let bad_port = net::tcp_getsockname_port(dead_probe_fd);
+    net::tcp_close(dead_probe_fd);
+
     let tcp_fd = net::tcp_listen("127.0.0.1", 0, 32);
     assert(tcp_fd > 0 && net::tcp_set_nonblocking(tcp_fd, true));
     let tcp_port = net::tcp_getsockname_port(tcp_fd);
@@ -1582,15 +1929,17 @@ fn main() {
     let sse_open_tx, ok_so = core::spsc_init(16);
     let sse_free_tx, ok_sf = core::spsc_init(16);
     let up_stop_tx, ok_us = core::spsc_init(16);
+    let tls_stop_tx, ok_ts = core::spsc_init(16);
     let snap_tx, ok_sn = core::spsc_init(4096);
     let w_stop_tx, ok_ws = core::spsc_init(16);
     let w_live_tx, ok_wl = core::spsc_init(64);
-    assert(ok_so && ok_sf && ok_us && ok_sn && ok_ws && ok_wl);
+    assert(ok_so && ok_sf && ok_us && ok_ts && ok_sn && ok_ws && ok_wl);
     defer {
         state::spsc_discard_framed_rx(snap_tx);
         core::spsc_close(sse_open_tx);
         core::spsc_close(sse_free_tx);
         core::spsc_close(up_stop_tx);
+        core::spsc_close(tls_stop_tx);
         core::spsc_close(snap_tx);
         core::spsc_close(w_stop_tx);
         core::spsc_close(w_live_tx);
@@ -1602,20 +1951,28 @@ fn main() {
         sse_free_rx: sse_free_tx,
         stop_rx:     up_stop_tx,
     });
-    let w_tid = thread_spawn(run_h3_worker_loop, WorkerRunnerArgs {
+    var tls_args = MockTlsServerArgs { listen_fd: tls_up_fd, stop_rx: tls_stop_tx, .. };
+    assert(tls_args.cert_pem.try_set(cert_a_pem[..]));
+    assert(tls_args.key_pem.try_set(key_a_pem[..]));
+    let tls_up_tid = thread_spawn(run_mock_tls_up_loop, tls_args);
+
+    var w_args = WorkerRunnerArgs {
         tcp_fd:  tcp_fd,
         udp_fd:  udp_fd,
         snap_rx: snap_tx,
         stop_rx: w_stop_tx,
         live_tx: w_live_tx,
-    });
+        ..
+    };
+    assert(w_args.up_ca_der.try_set(ca_a_der[..]));
+    let w_tid = thread_spawn(run_h3_worker_loop, w_args);
 
     var coord = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(coord);
     init_h3_coordinator(
-        udp_port, up_port, def_cert_path, def_key_path,
+        udp_port, up_port, bad_port, tls_up_port, 0, def_cert_path, def_key_path,
         cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-main", coord,
+        "route-main", true, coord,
     );
     push_h3_snapshot(coord, snap_tx);
 
@@ -1672,9 +2029,9 @@ fn main() {
     var coord_v2 = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(coord_v2);
     init_h3_coordinator(
-        udp_port, up_port, def_cert_path, def_key_path,
+        udp_port, up_port, bad_port, tls_up_port, 0, def_cert_path, def_key_path,
         cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
-        "route-renamed", coord_v2,
+        "route-renamed", true, coord_v2,
     );
     coord_v2.config_version = 2;
     push_h3_snapshot(coord_v2, snap_tx);
@@ -1693,6 +2050,8 @@ fn main() {
     assert(core::contains(ca.streams[s0_idx].alt_svc[..], "h3=\":"));
     assert(ca.streams[s4_idx].status == 200 && ca.streams[s4_idx].body[..] == "ok:66560");
     assert(ca.streams[s8_idx].body[..] == "data: tick-1\n\ndata: tick-2\n\n");
+    let telem_max_act = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_TELEM);
+    assert(telem_max_act >= 0 && telem_max_act <= 4);
 
     // 5. >8 KiB OverflowArena request & response headers + Connection-header hop-by-hop scrub.
     var big_req_val: u8[>..] = [];
@@ -1729,20 +2088,26 @@ fn main() {
     assert(state::apply_control_cmd(coord_v2, del_cmd, 0, 1002, del_rep));
     assert(del_rep.status_code == 200);
 
-    // 8. Truncated Content-Length fails closed (never signals clean EOF on Client C).
-    h3_cli_send_request(cc, 0, "GET", "edge.local", "/trunc-cl", "", "", true);
-    let cc0 = find_or_add_cli_stream(cc, 0);
-    let dl_tr = wait_deadline_ns(3000);
-    while !cc.saw_conn_close && !cc.streams[cc0].reset_err && core::as_nanos(core::monotonic_now()) < dl_tr {
-        h3_cli_pump(cc);
-        core::sleep(core::millis(1));
-    }
-    assert(!cc.streams[cc0].fin_seen && (cc.saw_conn_close || cc.streams[cc0].reset_err));
+    verify_h3_resilience_scenarios(ca, cc, w_stop_tx, w_live_tx);
 
-    // 9. Graceful HTTP/3 GOAWAY on draining snapshot + zero leftover live connections.
-    coord_v2.is_draining = true;
-    coord_v2.config_version = 3;
-    push_h3_snapshot(coord_v2, snap_tx);
+    // 10. Listener reindex reload keeps active H3 connection valid; GOAWAY + enable_h3=false close cleanly.
+    var coord_v3 = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_v3);
+    init_h3_coordinator(
+        udp_port, up_port, bad_port, tls_up_port, bad_port, def_cert_path, def_key_path,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
+        "route-reindexed", true, coord_v3,
+    );
+    coord_v3.config_version = 3;
+    push_h3_snapshot(coord_v3, snap_tx);
+    core::sleep(core::millis(20));
+    h3_cli_send_request(ca, 40, "GET", "a.example.test", "/get-a", "", "", true);
+    let s40 = pump_client_stream_fin(ca, 40);
+    assert(ca.streams[s40].status == 200 && ca.streams[s40].body[..] == "alpha");
+
+    coord_v3.is_draining = true;
+    coord_v3.config_version = 4;
+    push_h3_snapshot(coord_v3, snap_tx);
     pump_clients_until(ca, cb, 0, 3);
     assert(cb.goaway_seen);
 
@@ -1750,17 +2115,34 @@ fn main() {
     h3_cli_pump(ca);
     h3_cli_pump(cb);
     assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_QUERY) == 0);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
+
+    var coord_v5 = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_v5);
+    init_h3_coordinator(
+        udp_port, up_port, bad_port, tls_up_port, 0, def_cert_path, def_key_path,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..],
+        "route-noh3", false, coord_v5,
+    );
+    coord_v5.config_version = 5;
+    push_h3_snapshot(coord_v5, snap_tx);
+    core::sleep(core::millis(20));
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_INFLIGHT) == 0);
+    assert(query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_IDLE_CHK) > 0);
 
     assert(state::spsc_send_framed_msg(w_stop_tx, H3_TAG_STOP, "stop"));
     wait_spsc_tag(w_live_tx, H3_TAG_FINAL);
     assert(thread_wait(w_tid));
 
-    // 10. Multi-worker (workers=2) full gateway binary path binds UDP once without EADDRINUSE.
+    // 11. Multi-worker (workers=2) full gateway binary path binds UDP once without EADDRINUSE.
     verify_multiworker_h3_gateway(up_port, def_cert_path, def_key_path, def_cert_pem[..]);
 
     assert(state::spsc_send_framed_msg(up_stop_tx, H3_TAG_STOP, "stop"));
     assert(thread_wait(up_tid));
+    assert(state::spsc_send_framed_msg(tls_stop_tx, H3_TAG_STOP, "stop"));
+    assert(thread_wait(tls_up_tid));
 
+    net::tcp_close(tls_up_fd);
     net::tcp_close(tcp_fd);
     net::tcp_close(up_fd);
     print("DATAPLANE_H3_MULTIPLEX_OK\n");

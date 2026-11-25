@@ -253,6 +253,7 @@ struct H2StreamSlot {
 struct H3ListenerSlot {
     in_use:              bool                     = false,
     listener_idx:        i32                      = -1,
+    listener_name:       u8[..64]                 = [],
     udp_fd:              i64                      = -1,
     ep:                  quic::QuicServerEndpoint = quic::QuicServerEndpoint { .. },
     udp_poll_registered: bool                     = false,
@@ -272,6 +273,7 @@ struct H3ConnSlot {
     in_use:            bool                 = false,
     ep_slot:           i32                  = -1,
     listener_idx:      i32                  = -1,
+    listener_name:     u8[..64]             = [],
     conn_id:           u64                  = 0,
     peer_ip:           u8[..64]             = [],
     h3_sess:           http3::H3EdgeSession = http3::H3EdgeSession { .. },
@@ -340,6 +342,7 @@ struct H3StreamSlot {
     resp_fin_pending:         bool                           = false,
     resp_fin_sent:            bool                           = false,
     resp_is_chunked:          bool                           = false,
+    resp_chunk_stalled:       bool                           = false,
     resp_chunk_fsm:           http_internal::ChunkFsmDecoder = http_internal::new_chunk_fsm_decoder(),
     up_head_head_slab:        i32                            = -1,
     up_head_tail_slab:        i32                            = -1,

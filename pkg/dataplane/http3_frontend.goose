@@ -69,6 +69,7 @@ fn worker_attach_h3_listener(
         ep:           ep,
         ..
     };
+    let _ = slot.listener_name.try_set(lcfg.name[..]);
     let tag = ((ep_slot as u64) << 3) | POLL_TAG_H3;
     if !sync_one_poll_fd(
         w.poller, slot.udp_fd, tag, core::PollInterest.Read,
@@ -97,13 +98,22 @@ fn h3_sync_listener_poll(w: WorkerRuntime&, ep_slot: i32) {
 }
 
 fn h3_stream_wants_upstream_read(stream: const H3StreamSlot&) -> bool {
-    guard !stream.upstream_eof else { return false; }
+    guard stream.stage == H2StreamStage.RelayBody && !stream.upstream_eof else { return false; }
     let paused = stream.h3_send_stalled || stream.tx_slab_bytes >= H3_STREAM_MAX_TX_SLAB_BYTES;
-    return !paused && stream.upstream_rx.len < stream.upstream_rx.cap;
+    let tls_room = !stream.has_upstream_tls ||
+        stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap;
+    return !paused && stream.upstream_rx.len < stream.upstream_rx.cap && tls_room;
 }
 
 fn h3_stream_wants_upstream_write(stream: const H3StreamSlot&) -> bool {
-    return stream.upstream_tx.len > 0 || stream.upstream_tls_tx.len > 0;
+    let pend = if stream.has_upstream_tls {
+        tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0
+    } else {
+        false
+    };
+    return stream.upstream_tx.len > 0 || stream.upstream_tls_tx.len > 0 || pend ||
+        stream.up_head_bytes > 0 || proxy::incoming_slice(stream.relay.c2u).len > 0 ||
+        stream.req_body_bytes_queued > 0;
 }
 
 fn h3_handshake_poll_interest(stream: const H3StreamSlot&) -> core::PollInterest {
@@ -112,10 +122,13 @@ fn h3_handshake_poll_interest(stream: const H3StreamSlot&) -> core::PollInterest
     } else {
         false
     };
-    if stream.upstream_tls_tx.len > 0 || pend {
-        return core::PollInterest.ReadWrite;
-    }
-    return core::PollInterest.Read;
+    let want_wr = stream.upstream_tls_tx.len > 0 || pend;
+    let want_rd = !stream.upstream_eof &&
+        (!stream.has_upstream_tls || stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap);
+    if want_rd && want_wr { return core::PollInterest.ReadWrite; }
+    if want_wr { return core::PollInterest.Write; }
+    if want_rd { return core::PollInterest.Read; }
+    return core::PollInterest.None;
 }
 
 fn h3_relay_poll_interest(stream: const H3StreamSlot&) -> core::PollInterest {
@@ -429,31 +442,93 @@ fn close_h3_conn_and_streams(
     w.free_h3_conns.push(conn_slot);
 }
 
-fn h3_close_all_listeners(w: WorkerRuntime&) {
-    var empty_snap = state::RuntimeSnapshot { .. };
+fn close_h3_listener_slot(
+    w:            WorkerRuntime&,
+    snap:         state::RuntimeSnapshot&,
+    ep_slot:      i32,
+    close_err:    u64,
+    close_reason: const u8[:],
+) {
+    guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else { return; }
+    let l .= w.h3_listeners[ep_slot];
+    guard l.in_use else { return; }
     for ci in w.h3_conns.len {
-        if w.h3_conns[ci].in_use {
-            let ep_slot = w.h3_conns[ci].ep_slot;
+        if w.h3_conns[ci].in_use && w.h3_conns[ci].ep_slot == ep_slot {
             close_h3_conn_and_streams(
-                w, empty_snap, ep_slot, ci as i32, false, rfc::H3_ERR_NO_ERROR, "shutdown", 0,
+                w, snap, ep_slot, ci as i32, false, close_err, close_reason, 0,
             );
         }
     }
-    for &l in w.h3_listeners {
-        guard l.in_use else { continue; }
-        if l.udp_poll_registered && l.udp_fd >= 0 {
-            let _ = net::deregister_socket(w.poller, l.udp_fd as i32);
-        }
-        l.udp_poll_registered = false;
-        l.udp_poll_interest = core::PollInterest.None;
-        quic::quic_server_close(l.ep);
-        if l.udp_fd >= 0 {
-            net::tcp_close(l.udp_fd);
-            l.udp_fd = -1;
-        }
-        l.in_use = false;
+    if l.udp_poll_registered && l.udp_fd >= 0 {
+        let _ = net::deregister_socket(w.poller, l.udp_fd as i32);
     }
+    l.udp_poll_registered = false;
+    l.udp_poll_interest = core::PollInterest.None;
+    quic::quic_server_close(l.ep);
+    if l.udp_fd >= 0 {
+        net::tcp_close(l.udp_fd);
+    }
+    core::secure_zeroize_slice(l.tx_pkt[..]);
+    l = H3ListenerSlot { .. };
+}
+
+fn h3_close_all_listeners(w: WorkerRuntime&) {
+    var empty_snap = state::RuntimeSnapshot { .. };
+    for ei in w.h3_listeners.len {
+        if w.h3_listeners[ei].in_use {
+            close_h3_listener_slot(w, empty_snap, ei as i32, rfc::H3_ERR_NO_ERROR, "shutdown");
+        }
+    }
+    for &s in w.h3_streams {
+        if s.in_use {
+            close_h3_stream_slot(w, empty_snap, 0, UpstreamEndMode.CloseSocket, 0);
+        }
+        reset_h3_stream_slot(w, s);
+    }
+    core::secure_zeroize_slice(w.h3_udp_rx_buf[..]);
+    core::secure_zeroize_slice(w.h3_wire_scratch[..]);
+    w.h3_listeners.clear();
+    w.h3_conns.clear();
+    w.free_h3_conns.clear();
+    w.h3_streams.clear();
+    w.free_h3_streams.clear();
     w.h3_wire_scratch.clear();
+    w.h3_active_conn_count = 0;
+}
+
+fn count_inflight_h3_conns(w: const WorkerRuntime&) -> i32 {
+    var total: i32 = 0;
+    for &c in w.h3_conns {
+        guard c.in_use else { continue; }
+        let has_uni_pending = (c.ctrl_tx_off < c.ctrl_tx.len) ||
+            (c.qenc_tx_off < c.qenc_tx.len) ||
+            (c.qdec_tx_off < c.qdec_tx.len);
+        if c.active_streams > 0 || has_uni_pending {
+            total = core::add_sat_i64(total, 1) as i32;
+        }
+    }
+    return total;
+}
+
+fn h3_reconcile_listeners_on_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
+    for ei in w.h3_listeners.len {
+        let l .= w.h3_listeners[ei];
+        guard l.in_use else { continue; }
+        let new_li = find_snapshot_listener_idx(snap, l.listener_name[..]);
+        let valid = new_li >= 0 && new_li < snap.listeners.len &&
+            snap.listeners[new_li].protocol == config::ListenerProtocol.Https &&
+            snap.listeners[new_li].enable_h3;
+        if !valid {
+            close_h3_listener_slot(w, snap, ei as i32, rfc::H3_ERR_NO_ERROR, "listener_removed");
+            continue;
+        }
+        l.listener_idx = new_li;
+        for &c in w.h3_conns {
+            if c.in_use && c.ep_slot == (ei as i32) {
+                c.listener_idx = new_li;
+            }
+        }
+    }
 }
 
 fn remap_one_h3_stream(
@@ -470,27 +545,34 @@ fn remap_one_h3_stream(
     guard hs.pool_name.len > 0 else { return; }
 
     let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
-    if p_idx < 0 {
-        hs.indices_orphaned = true;
-        hs.counted_target_active = false;
+    let t_idx = if p_idx >= 0 {
+        find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
+    } else {
+        -1
+    };
+    let r_idx = if hs.route_name.len > 0 {
+        find_snapshot_route_idx(snap, hs.route_name[..])
+    } else {
+        -1
+    };
+    if p_idx < 0 || t_idx < 0 {
         hs.pool_idx = -1;
         hs.target_idx = -1;
         hs.route_idx = -1;
-        return;
-    }
-    let t_idx = find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..]);
-    if t_idx < 0 {
         hs.indices_orphaned = true;
         hs.counted_target_active = false;
-        hs.pool_idx = p_idx;
-        hs.target_idx = -1;
-        hs.route_idx = -1;
+        hs.upstream_keep_alive = false;
+        hs.allow_retry_connect = false;
         return;
     }
     hs.indices_orphaned = false;
     hs.pool_idx = p_idx;
     hs.target_idx = t_idx;
-    hs.route_idx = find_snapshot_route_idx(snap, hs.route_name[..]);
+    hs.route_idx = r_idx;
+    if r_idx < 0 {
+        hs.allow_retry_connect = false;
+    }
+    hs.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
     if hs.counted_target_active && p_idx < TARGET_INDEX_CAP && t_idx < TARGET_INDEX_CAP {
         w.target_active_conns[p_idx][t_idx] =
             core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
@@ -685,6 +767,12 @@ fn queue_h3_stream_tx_bytes(
     return fst != H3TxFlushState.Closed;
 }
 
+fn fail_send_h3_local_response(w: WorkerRuntime&, sess: http3::H3EdgeSession&, stream_id: u64) -> bool {
+    w.h3_wire_scratch.clear();
+    http3::h3_edge_reset_stream(sess, stream_id);
+    return false;
+}
+
 fn send_h3_local_response(
     w:           WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
@@ -707,24 +795,23 @@ fn send_h3_local_response(
     guard conn.h3_opened else { return false; }
 
     guard append_h2_proxy_policy_headers(snap, conn.listener_idx, status_code, hdrs, arena) else {
-        return false;
+        return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
     }
     var cl_buf: u8[..24] = [];
     let body_sz = if is_head { 0 } else { body.len };
     body_sz.format_i64_dec(cl_buf);
     guard http::set_or_replace_spill(hdrs, arena, "content-length", cl_buf[..]) else {
-        return false;
+        return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
     }
 
     guard encode_h3_resp_headers_wire(
         conn.h3_sess, status_code, hdrs, arena, w.h3_wire_scratch,
     ) else {
-        return false;
+        return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
     }
     if !is_head && body.len > 0 {
         guard http3::h3_edge_encode_data_frame(body, w.h3_wire_scratch) else {
-            w.h3_wire_scratch.clear();
-            return false;
+            return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
         }
     }
     let wn, ok_w = quic::quic_server_stream_write(
@@ -732,7 +819,12 @@ fn send_h3_local_response(
     );
     let sent_all = ok_w && wn == w.h3_wire_scratch.len;
     w.h3_wire_scratch.clear();
-    return sent_all;
+    if !sent_all {
+        http3::h3_edge_reset_stream(conn.h3_sess, stream_id);
+        return false;
+    }
+    w.h3_listeners[ep_slot].needs_step = true;
+    return true;
 }
 
 fn send_h3_local_status(
@@ -749,6 +841,9 @@ fn send_h3_local_status(
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
     guard http::append_header_spill(hdrs, arena, "content-type", "text/plain; charset=utf-8") else {
+        if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
+            http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
+        }
         return false;
     }
     return send_h3_local_response(
@@ -771,7 +866,12 @@ fn send_h3_local_decision(
     for &ent in dec.response_headers.entries {
         let nm = http::entry_name(dec.response_headers, ent);
         let vl = http::entry_value(dec.response_headers, ent);
-        guard http::append_header_spill(hdrs, arena, nm, vl) else { return false; }
+        guard http::append_header_spill(hdrs, arena, nm, vl) else {
+            if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
+                http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
+            }
+            return false;
+        }
     }
     return send_h3_local_response(
         w, snap, ep_slot, conn_slot, stream_id, dec.status_code,
@@ -793,54 +893,92 @@ fn fail_h3_stream_upstream(
     let ep_slot = stream.ep_slot;
     let c_idx = stream.h3_conn_slot;
     let sid = stream.stream_id;
+    let p_idx = stream.pool_idx;
+    let t_idx = stream.target_idx;
+    let orphaned = stream.indices_orphaned;
+    let rstart = stream.req_start_ns;
+    let was_counted = stream.counted_target_active;
     let resp_sent = stream.resp_head_sent;
     let is_head = stream.req_method[..] == "HEAD";
 
-    if !stream.indices_orphaned && stream.pool_idx >= 0 && stream.target_idx >= 0 {
-        emit_slot_telemetry(
-            w, stream.pool_idx, stream.target_idx, stream.req_start_ns,
-            status_code, outcome, min(stream.req_body_bytes_relayed, 0x7FFFFFFF) as i32, now_ns,
-        );
+    close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
+    if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
+       t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
+        if was_counted {
+            proxy::record_upstream_failure(snap.pools[p_idx].cluster, t_idx);
+        }
+        let live_after = worker_live_target_conns(w, p_idx, t_idx);
+        emit_slot_telemetry(w, p_idx, t_idx, rstart, status_code, outcome, live_after, now_ns);
+    }
+    guard c_idx >= 0 && c_idx < w.h3_conns.len &&
+        w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened else {
+        return;
     }
     if !resp_sent {
         if dec.response_headers.entries.len > 0 { dec.response_headers.clear(); }
-        let _ = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
-        close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
+        let ok_loc = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
+        if ok_loc && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
+            w.h3_listeners[ep_slot].needs_step = true;
+        }
         return;
     }
-    close_h3_conn_and_streams(
-        w, snap, ep_slot, c_idx, false, rfc::H3_ERR_REQUEST_INCOMPLETE, "upstream_eof", now_ns,
-    );
+    http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, sid);
 }
 
 // ---- Upstream Dial, TLS, Send Head, Retry & Body Relay ------------------
 
-fn rebuild_h3_retry_up_head_slabs(
-    w:             WorkerRuntime&,
-    new_tgt:       const proxy::UpstreamTarget&,
-    preserve_host: bool,
-    stream:        H3StreamSlot&,
+fn unpack_and_parse_h3_up_head(
+    w:          const WorkerRuntime&,
+    stream:     const H3StreamSlot&,
+    raw:        u8[>..]&,
+    out_method: u8[..16]&,
+    out_uri:    u8[>..]&,
+    out_hdrs:   http::HeaderMap&,
+    out_arena:  http::OverflowArena&,
 ) -> bool {
-    guard !preserve_host else { return true; }
-    var raw: u8[>..] = [];
-    defer {
-        core::secure_zeroize_slice(raw[..]);
-        raw.clear();
-    };
+    out_uri.clear();
     unpack_h2_slab_chain(w, stream.up_head_head_slab, raw);
     let crlf = core::find_crlf(raw[..]);
     guard crlf > 0 else { return false; }
     let method, after_m, ok_m = raw[..crlf].split_once_byte(' ');
     let uri, _, ok_u = after_m.split_once_byte(' ');
-    guard ok_m && ok_u && method.len > 0 && uri.len > 0 else { return false; }
-
-    var hdrs = http::HeaderMap { .. };
-    var arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(arena);
-    guard http::parse_request_headers_with_overflow(raw[..], hdrs, arena, false) ==
-        http::HeaderParseError.None else {
+    guard ok_m && ok_u && method.len > 0 && uri.len > 0 && out_method.try_set(method) else {
         return false;
     }
+    out_uri.append(uri);
+    return http::parse_request_headers_with_overflow(raw[..], out_hdrs, out_arena, false) ==
+        http::HeaderParseError.None;
+}
+
+fn build_h3_retry_hash_key(
+    pool_cfg: const state::SnapshotPool&,
+    peer_ip:  const u8[:],
+    uri:      const u8[:],
+    hdrs:     const http::HeaderMap&,
+    arena:    const http::OverflowArena&,
+    out_key:  u8[..256]&,
+) {
+    out_key.clear();
+    guard pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
+    let _ = router::extract_hash_key(pool_cfg.hash_key, peer_ip, uri, hdrs, out_key);
+    let has_spill = arena.spill_raw.len > 0 || arena.spill_entries.len > 0;
+    if out_key.len == 0 && has_spill && pool_cfg.hash_key.kind == config::HashKeyKind.Header {
+        let hv = http::get_header_spill(hdrs, arena, pool_cfg.hash_key.param[..]);
+        let _ = out_key.try_set(hv);
+    }
+}
+
+fn commit_h3_retry_up_head(
+    w:             WorkerRuntime&,
+    new_tgt:       const proxy::UpstreamTarget&,
+    preserve_host: bool,
+    method:        const u8[:],
+    uri:           const u8[:],
+    hdrs:          http::HeaderMap&,
+    arena:         http::OverflowArena&,
+    stream:        H3StreamSlot&,
+) -> bool {
+    guard !preserve_host else { return true; }
     var host_buf: u8[..160] = [];
     guard proxy_internal::format_upstream_authority(new_tgt.host[..], new_tgt.port, false, host_buf) else {
         return false;
@@ -892,22 +1030,44 @@ fn select_h3_retry_target(
     mask_saturated_targets(sel_cluster, worker_cap);
     guard has_selectable_target(sel_cluster, worker_cap) else { return false; }
 
-    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, stream.req_method[..]);
+    var raw:     u8[>..]  = [];
+    var m_buf:   u8[..16] = [];
+    var uri_buf: u8[>..]  = [];
+    var hdrs = http::HeaderMap { .. };
+    var arena = http::OverflowArena { .. };
+    defer {
+        core::secure_zeroize_slice(raw[..]);
+        raw.clear();
+        uri_buf.clear();
+        http::reset_overflow_arena(arena);
+    };
+    guard unpack_and_parse_h3_up_head(w, stream, raw, m_buf, uri_buf, hdrs, arena) else {
+        return false;
+    }
+    var peer_ip: u8[..64] = [];
+    if stream.h3_conn_slot >= 0 && stream.h3_conn_slot < w.h3_conns.len &&
+       w.h3_conns[stream.h3_conn_slot].in_use {
+        let _ = peer_ip.try_set(w.h3_conns[stream.h3_conn_slot].peer_ip[..]);
+    }
+    var hash_key: u8[..256] = [];
+    build_h3_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
+
+    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
     guard ok_sel && new_idx >= 0 && new_idx < pool_cfg.cluster.targets.len else {
         return false;
     }
-    guard rebuild_h3_retry_up_head_slabs(
-        w, pool_cfg.cluster.targets[new_idx], route_cfg.preserve_host, stream,
+    guard commit_h3_retry_up_head(
+        w, pool_cfg.cluster.targets[new_idx], route_cfg.preserve_host,
+        m_buf[..], uri_buf[..], hdrs, arena, stream,
     ) else {
         proxy::release_upstream_connection(sel_cluster, new_idx);
         return false;
     }
     sync_selected_cluster_state(snap.pools[stream.pool_idx].cluster, sel_cluster, new_idx);
-    add_h3_target_active(w, snap, stream.pool_idx, stream.target_idx, -1);
     stream.target_idx = new_idx;
     let _ = stream.target_id.try_set(pool_cfg.target_ids[new_idx][..]);
-    let bit = core::shl_sat_u64(1, new_idx as u32) as u16;
-    stream.tried_target_mask |= bit;
+    stream.counted_target_active = true;
+    stream.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
     add_h3_target_active(w, snap, stream.pool_idx, new_idx, 1);
     return true;
 }
@@ -924,31 +1084,26 @@ fn handle_h3_stream_connect_failure(
     let fail_tgt = stream.target_idx;
     let was_orphaned = stream.indices_orphaned;
     close_h3_stream_upstream(w, snap, stream, UpstreamEndMode.AbortFailure, now_ns);
-    if !was_orphaned && fail_pool >= 0 && fail_tgt >= 0 {
+    if !was_orphaned && fail_pool >= 0 && fail_pool < snap.pools.len &&
+       fail_tgt >= 0 && fail_tgt < snap.pools[fail_pool].cluster.targets.len {
+        proxy::record_upstream_failure(snap.pools[fail_pool].cluster, fail_tgt);
+    }
+
+    let can_retry = !was_orphaned && stream.allow_retry_connect &&
+        !stream.upstream_wrote_any && stream.retry_count < stream.max_retries;
+    if can_retry {
+        let live_after = worker_live_target_conns(w, fail_pool, fail_tgt);
         emit_slot_telemetry(
-            w, fail_pool, fail_tgt, stream.req_start_ns, rfc::STATUS_BAD_GATEWAY,
-            TelemetryOutcomeFlag.PassiveFailure, 0, now_ns,
+            w, fail_pool, fail_tgt, stream.req_start_ns, 0,
+            TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
         );
-    }
-    if !stream.allow_retry_connect || stream.retry_count >= stream.max_retries {
-        fail_h3_stream_upstream(
-            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-            TelemetryOutcomeFlag.PassiveFailure, now_ns,
-        );
-        return;
-    }
-    if !was_orphaned {
-        stream.indices_orphaned = false;
-        stream.pool_idx = fail_pool;
-        stream.target_idx = fail_tgt;
-    }
-    if select_h3_retry_target(w, snap, stream) {
-        stream.retry_count += 1;
-        stream.counted_target_active = true;
-        let c_ms = h3_stream_resolve_timeout(snap, stream, PoolTimeoutKind.Connect);
-        stream.deadline_ns = calc_deadline_ns(now_ns, c_ms);
-        stream.stage = H2StreamStage.ConnectUpstream;
-        return;
+        stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
+        if select_h3_retry_target(w, snap, stream) {
+            let c_ms = h3_stream_resolve_timeout(snap, stream, PoolTimeoutKind.Connect);
+            stream.deadline_ns = calc_deadline_ns(now_ns, c_ms);
+            stream.stage = H2StreamStage.ConnectUpstream;
+            return;
+        }
     }
     fail_h3_stream_upstream(
         w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
@@ -968,6 +1123,8 @@ fn finish_h3_stream_tcp_connect(
     let stream .= w.h3_streams[stream_idx];
     stream.upstream_writable = false;
     stream.upstream_use_tls = target.use_tls;
+    let eff_ms = if write_ms > 0 { write_ms } else { CONN_DEFAULT_WRITE_MS };
+    stream.deadline_ns = calc_deadline_ns(now_ns, eff_ms);
     if target.use_tls {
         let ep, ok_tls = open_client_tls_for_target(w, target);
         guard ok_tls else {
@@ -977,11 +1134,10 @@ fn finish_h3_stream_tcp_connect(
         stream.upstream_tls = ep;
         stream.has_upstream_tls = true;
         stream.stage = H2StreamStage.UpstreamTlsHandshake;
+        step_h3_stream_upstream_tls(w, snap, dec, stream_idx, now_ns);
     } else {
         stream.stage = H2StreamStage.SendUpstreamHead;
     }
-    let eff_ms = if write_ms > 0 { write_ms } else { CONN_DEFAULT_WRITE_MS };
-    stream.deadline_ns = calc_deadline_ns(now_ns, eff_ms);
 }
 
 fn begin_fresh_h3_stream_dial(
@@ -1105,39 +1261,77 @@ fn step_h3_stream_upstream_tls(
         }
         if stream.upstream_tls_rx.len == prev_len { break; }
     }
-    if stream.upstream_eof && stream.upstream_tls_rx.len == 0 && !stream.upstream_tls_more_in {
+    if stream.upstream_eof && !stream.upstream_tls_more_in {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
     }
 }
 
-fn pump_h3_stream_tx_to_upstream(stream: H3StreamSlot&) -> bool {
-    if !stream.has_upstream_tls {
-        let before = stream.upstream_tx.len;
-        guard flush_plain_side_tx(stream.upstream_fd, stream.upstream_tx) else { return false; }
-        if stream.upstream_tx.len < before { stream.upstream_wrote_any = true; }
+fn flush_h3_raw_wire_buf<B>(fd: i64, wire_buf: B&, wrote_any: bool&) -> bool {
+    for _ in 4 {
+        if wire_buf.len == 0 {
+            return true;
+        }
+        let r = pump_raw_tx_slice(fd, wire_buf);
+        if r == IoSideStep.Progress {
+            wrote_any = true;
+            continue;
+        }
+        if r == IoSideStep.ClosedOrError { return false; }
         return true;
     }
-    let before_tls = stream.upstream_tls_tx.len;
-    guard flush_tls_side_tx(
-        stream.upstream_fd, stream.upstream_tls, stream.upstream_tx, stream.upstream_tls_tx,
+    return true;
+}
+
+fn step_h3_tls_tx_iter(stream: H3StreamSlot&, done: bool&) -> bool {
+    if stream.upstream_tx.len > 0 && tls::tls_endpoint_is_established(stream.upstream_tls) {
+        let wn, wst = tls::tls_endpoint_write_app(stream.upstream_tls, stream.upstream_tx[..]);
+        if wn > 0 { stream.upstream_tx.compact_wire_buffer(wn); }
+        guard is_tls_rx_recoverable(wst) else { return false; }
+    }
+    guard drain_tls_to_wire_buf(stream.upstream_tls, stream.upstream_tls_tx) else {
+        return false;
+    }
+    guard flush_h3_raw_wire_buf(
+        stream.upstream_fd, stream.upstream_tls_tx, stream.upstream_wrote_any,
     ) else {
         return false;
     }
-    if stream.upstream_tls_tx.len < before_tls || stream.upstream_tx.len == 0 {
-        stream.upstream_wrote_any = true;
+    done = stream.upstream_tls_tx.len > 0 || (
+        stream.upstream_tx.len == 0 && tls::tls_endpoint_pending_wire(stream.upstream_tls) == 0
+    );
+    return true;
+}
+
+fn pump_h3_stream_tx_to_upstream(stream: H3StreamSlot&) -> bool {
+    if !stream.has_upstream_tls {
+        return flush_h3_raw_wire_buf(
+            stream.upstream_fd, stream.upstream_tx, stream.upstream_wrote_any,
+        );
+    }
+    for _ in 4 {
+        var done = false;
+        guard step_h3_tls_tx_iter(stream, done) else { return false; }
+        if done { return true; }
     }
     return true;
 }
 
 fn pump_h3_stream_upstream_rx(stream: H3StreamSlot&) -> bool {
     guard !stream.upstream_eof else { return true; }
+    let prev_rx_len = stream.upstream_rx.len;
+    var ok = true;
     if !stream.has_upstream_tls {
-        return pump_plain_side_rx(stream.upstream_fd, stream.upstream_rx, stream.upstream_eof);
+        ok = pump_plain_side_rx(stream.upstream_fd, stream.upstream_rx, stream.upstream_eof);
+    } else {
+        ok = pump_tls_side_rx(
+            stream.upstream_fd, stream.upstream_tls, stream.upstream_rx, stream.upstream_tls_rx,
+            stream.upstream_tls_tx, stream.upstream_eof, stream.upstream_tls_more_in,
+        );
     }
-    return pump_tls_side_rx(
-        stream.upstream_fd, stream.upstream_tls, stream.upstream_rx, stream.upstream_tls_rx,
-        stream.upstream_tls_tx, stream.upstream_eof, stream.upstream_tls_more_in,
-    );
+    if ok && (stream.upstream_rx.len > prev_rx_len || stream.upstream_eof) {
+        stream.resp_chunk_stalled = false;
+    }
+    return ok;
 }
 
 fn step_h3_stream_send_head(
@@ -1149,7 +1343,7 @@ fn step_h3_stream_send_head(
 ) {
     let stream .= w.h3_streams[stream_idx];
     while stream.up_head_bytes > 0 {
-        let free_sp = stream.upstream_tx.cap - stream.upstream_tx.len;
+        let free_sp = core::sub_sat_i64(stream.upstream_tx.cap, stream.upstream_tx.len);
         guard free_sp > 0 else { break; }
         let chunk = h2_slab_peek(w, stream.up_head_head_slab);
         guard chunk.len > 0 else { break; }
@@ -1170,7 +1364,10 @@ fn step_h3_stream_send_head(
         }
         return;
     }
-    if stream.up_head_bytes == 0 && stream.upstream_tx.len == 0 && stream.upstream_tls_tx.len == 0 {
+    let tls_tx_pending = stream.has_upstream_tls
+        && tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0;
+    if stream.up_head_bytes == 0 && stream.upstream_tx.len == 0
+       && stream.upstream_tls_tx.len == 0 && !tls_tx_pending {
         stream.stage = H2StreamStage.RelayBody;
         let r_ms = h3_stream_resolve_timeout(snap, stream, PoolTimeoutKind.Read);
         stream.deadline_ns = calc_deadline_ns(now_ns, r_ms);
@@ -1324,6 +1521,55 @@ fn emit_final_h3_stream_resp_head(
     return if is_empty { 2 } else { 1 };
 }
 
+fn emit_h3_interim_1xx_head(
+    w:          WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        CoreDecision&,
+    stream_idx: i32,
+    meta:       const UpstreamSpillHeadMeta&,
+    out_hdrs:   const http::HeaderMap&,
+    out_arena:  const http::OverflowArena&,
+    now_ns:     u64,
+) -> i32 {
+    let stream .= w.h3_streams[stream_idx];
+    if stream.interim_1xx_count >= CONN_MAX_INTERIM_1XX {
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return -1;
+    }
+    if stream.h3_send_stalled || stream.tx_slab_bytes >= H3_STREAM_MAX_TX_SLAB_BYTES {
+        return 0;
+    }
+    let c_idx = stream.h3_conn_slot;
+    guard c_idx >= 0 && c_idx < w.h3_conns.len && w.h3_conns[c_idx].in_use &&
+        w.h3_conns[c_idx].h3_opened else {
+        return -1;
+    }
+    guard encode_h3_resp_headers_wire(
+        w.h3_conns[c_idx].h3_sess, meta.status_code, out_hdrs, out_arena, w.h3_wire_scratch,
+    ) else {
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return -1;
+    }
+    stream.interim_1xx_count = core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
+    stream.upstream_rx.compact_wire_buffer(meta.consumed);
+    let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], false);
+    w.h3_wire_scratch.clear();
+    guard ok_q else {
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return -1;
+    }
+    return 3;
+}
+
 fn process_one_h3_stream_resp_head(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -1368,16 +1614,9 @@ fn process_one_h3_stream_resp_head(
         return -1;
     }
     if proxy::is_interim_1xx_status(meta.status_code) {
-        if stream.interim_1xx_count >= CONN_MAX_INTERIM_1XX {
-            fail_h3_stream_upstream(
-                w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-                TelemetryOutcomeFlag.PassiveFailure, now_ns,
-            );
-            return -1;
-        }
-        stream.interim_1xx_count += 1;
-        stream.upstream_rx.compact_wire_buffer(meta.consumed);
-        return 3;
+        return emit_h3_interim_1xx_head(
+            w, snap, dec, stream_idx, meta, out_hdrs, out_arena, now_ns,
+        );
     }
     return emit_final_h3_stream_resp_head(
         w, snap, dec, stream_idx, meta, out_hdrs, out_arena, now_ns,
@@ -1440,9 +1679,15 @@ fn feed_one_h3_chunked_resp_slice(stream: H3StreamSlot&, moved: bool&) -> i32 {
     }
     if st == http_internal::ChunkFsmStatus.Complete {
         stream.relay.resp_done = true;
+        stream.resp_chunk_stalled = false;
         return 2;
     }
-    return if cons == 0 && chunk.len == 0 { 0 } else { 1 };
+    if cons == 0 && chunk.len == 0 {
+        stream.resp_chunk_stalled = true;
+        return 0;
+    }
+    stream.resp_chunk_stalled = false;
+    return 1;
 }
 
 fn feed_h3_stream_upstream_resp(stream: H3StreamSlot&, moved: bool&) -> bool {
@@ -1497,22 +1742,45 @@ fn finish_h3_stream_relay(
     now_ns:     u64,
 ) {
     let stream .= w.h3_streams[stream_idx];
-    let can_pool = !stream.has_upstream_tls && !stream.upstream_use_tls &&
-        !stream.upstream_err && !stream.upstream_eof && stream.upstream_keep_alive &&
-        stream.req_end_flushed && stream.upstream_rx.len == 0 && stream.upstream_tls_rx.len == 0 &&
-        proxy::incoming_slice(stream.relay.c2u).len == 0 &&
-        proxy::incoming_slice(stream.relay.u2c).len == 0 &&
-        stream.relay.resp_mode != proxy::StreamBodyMode.UntilEof;
+    let p_idx = stream.pool_idx;
+    let t_idx = stream.target_idx;
+    let orphaned = stream.indices_orphaned;
+    let rstart = stream.req_start_ns;
     let sc = stream.last_resp_status;
-    if !stream.indices_orphaned && stream.pool_idx >= 0 && stream.target_idx >= 0 {
-        emit_slot_telemetry(
-            w, stream.pool_idx, stream.target_idx, stream.req_start_ns,
-            sc, TelemetryOutcomeFlag.Normal,
-            min(stream.req_body_bytes_relayed, 0x7FFFFFFF) as i32, now_ns,
-        );
-    }
+    let c_idx = stream.h3_conn_slot;
+    let sid = stream.stream_id;
+    let req_incomplete = !stream.req_end_seen;
+
+    let can_pool = stream.upstream_keep_alive
+        && !orphaned
+        && !stream.has_upstream_tls
+        && !stream.upstream_use_tls
+        && stream.req_end_seen
+        && stream.req_end_flushed
+        && stream.req_body_bytes_queued == 0
+        && stream.relay.req_done
+        && stream.relay.resp_done
+        && !stream.upstream_eof
+        && !stream.upstream_err
+        && !stream.upstream_hup
+        && stream.upstream_rx.len == 0
+        && stream.upstream_tx.len == 0
+        && stream.upstream_tls_tx.len == 0
+        && stream.upstream_tls_rx.len == 0
+        && proxy::relay_drain_to_upstream(stream.relay).len == 0
+        && proxy::relay_drain_to_client(stream.relay).len == 0;
     let end_mode = if can_pool { UpstreamEndMode.ReleaseToPool } else { UpstreamEndMode.CloseSocket };
     close_h3_stream_slot(w, snap, stream_idx, end_mode, now_ns);
+    if req_incomplete && c_idx >= 0 && c_idx < w.h3_conns.len &&
+       w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened {
+        http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, sid);
+    }
+    if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
+       t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
+        proxy::record_upstream_success(snap.pools[p_idx].cluster, t_idx);
+        let live_after = worker_live_target_conns(w, p_idx, t_idx);
+        emit_slot_telemetry(w, p_idx, t_idx, rstart, sc, TelemetryOutcomeFlag.Normal, live_after, now_ns);
+    }
 }
 
 fn pump_h3_c2u_upstream_phase(
@@ -1550,6 +1818,22 @@ fn pump_h3_c2u_upstream_phase(
     return true;
 }
 
+fn abort_h3_stream_post_head(
+    w:          WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    stream_idx: i32,
+    now_ns:     u64,
+) {
+    let s .= w.h3_streams[stream_idx];
+    guard s.in_use else { return; }
+    let c_idx = s.h3_conn_slot;
+    if c_idx >= 0 && c_idx < w.h3_conns.len &&
+       w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened {
+        http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, s.stream_id);
+    }
+    close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
+}
+
 fn pump_h3_u2c_downstream_phase(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -1559,7 +1843,7 @@ fn pump_h3_u2c_downstream_phase(
     now_ns:     u64,
 ) -> bool {
     let stream .= w.h3_streams[stream_idx];
-    if !stream.h3_send_stalled && stream.tx_slab_bytes < H3_STREAM_MAX_TX_SLAB_BYTES {
+    if !h3_stream_tx_pressured(stream) {
         guard pump_h3_stream_upstream_rx(stream) else {
             fail_h3_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
@@ -1583,9 +1867,7 @@ fn pump_h3_u2c_downstream_phase(
         return false;
     }
     guard pump_h3_resp_u2c_to_tx_slabs(w, stream_idx) else {
-        if w.h3_streams[stream_idx].in_use {
-            close_h3_stream_slot(w, snap, stream_idx, UpstreamEndMode.AbortFailure, now_ns);
-        }
+        abort_h3_stream_post_head(w, snap, stream_idx, now_ns);
         return false;
     }
     return true;
@@ -1605,11 +1887,12 @@ fn step_h3_stream_relay_body(
 
     let stream .= w.h3_streams[stream_idx];
     if req_moved || resp_moved {
-        let r_ms = h3_stream_resolve_timeout(snap, stream, PoolTimeoutKind.Read);
+        let kind = if stream.disable_buffering { PoolTimeoutKind.Idle } else { PoolTimeoutKind.Read };
+        let r_ms = h3_stream_resolve_timeout(snap, stream, kind);
         stream.deadline_ns = calc_deadline_ns(now_ns, r_ms);
     }
     if stream.resp_fin_sent && stream.tx_slab_bytes == 0 && stream.relay.resp_done &&
-       proxy::incoming_slice(stream.relay.u2c).len == 0 && stream.req_end_flushed {
+       proxy::incoming_slice(stream.relay.u2c).len == 0 {
         finish_h3_stream_relay(w, snap, stream_idx, now_ns);
     }
 }
@@ -1636,13 +1919,15 @@ fn step_h3_stream_slot(
         return;
     }
     if stream.deadline_ns > 0 && now_ns >= stream.deadline_ns {
-        let is_dial = stream.stage == H2StreamStage.ConnectUpstream ||
-            stream.stage == H2StreamStage.UpstreamTlsHandshake;
-        let sc = if is_dial { rfc::STATUS_BAD_GATEWAY } else { rfc::STATUS_GATEWAY_TIMEOUT };
-        fail_h3_stream_upstream(
-            w, snap, dec, stream_idx, sc, rfc::status_phrase(sc),
-            TelemetryOutcomeFlag.PassiveFailure, now_ns,
-        );
+        if stream.stage == H2StreamStage.ConnectUpstream ||
+           stream.stage == H2StreamStage.UpstreamTlsHandshake {
+            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+        } else {
+            fail_h3_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_GATEWAY_TIMEOUT, "Gateway Timeout",
+                TelemetryOutcomeFlag.PassiveFailure, now_ns,
+            );
+        }
         return;
     }
     match stream.stage {
@@ -1739,6 +2024,13 @@ fn handle_h3_req_head_event(
         if next_gid > conn.next_goaway_id { conn.next_goaway_id = next_gid; }
     }
     if conn.draining || conn.goaway_sent || snap.is_draining {
+        let _ = send_h3_local_status(
+            w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
+            "Service Unavailable", false,
+        );
+        return true;
+    }
+    guard conn.listener_idx >= 0 && conn.listener_idx < snap.listeners.len else {
         let _ = send_h3_local_status(
             w, snap, ep_slot, conn_slot, ev.stream_id, rfc::STATUS_SERVICE_UNAVAILABLE,
             "Service Unavailable", false,
@@ -1980,6 +2272,7 @@ fn open_h3_conn_on_handshake(
     let conn .= w.h3_conns[c_idx];
     conn.ep_slot = ep_slot;
     conn.listener_idx = l.listener_idx;
+    let _ = conn.listener_name.try_set(l.listener_name[..]);
     conn.conn_id = conn_id;
     let _ = conn.peer_ip.try_set(l.last_rx_peer_ip[..]);
     conn.h3_sess = http3::h3_edge_open();
@@ -2010,7 +2303,7 @@ fn open_h3_conn_on_handshake(
     }
     if snap.is_draining {
         trigger_h3_conn_goaway(w, ep_slot, c_idx);
-        conn.drain_close_at_ns = now_ns + H3_DRAIN_GRACE_NS;
+        conn.drain_close_at_ns = core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
     } else {
         let _ = pump_h3_conn_uni_tx(l.ep, conn);
     }
@@ -2135,12 +2428,15 @@ fn dispatch_quic_endpoint_events(
 
 // ---- UDP Loop, Timer Clamping & Tick Stepper ----------------------------
 
-fn clear_ep_stream_send_stalls(w: WorkerRuntime&, ep_slot: i32) {
+fn clear_ep_stream_send_stalls(w: WorkerRuntime&, ep_slot: i32) -> bool {
+    var woke = false;
     for &s in w.h3_streams {
         if s.in_use && s.ep_slot == ep_slot && s.h3_send_stalled {
             s.h3_send_stalled = false;
+            woke = true;
         }
     }
+    return woke;
 }
 
 fn pump_h3_listener_rx(
@@ -2167,7 +2463,6 @@ fn pump_h3_listener_rx(
             let _ = quic::quic_server_feed_datagram(
                 l.ep, w.h3_udp_rx_buf[..nr], peer_ip[..peer_len], peer_pt, now_ns,
             );
-            clear_ep_stream_send_stalls(w, ep_slot);
             dispatch_quic_endpoint_events(w, snap, dec, ep_slot, now_ns);
         }
         rx_cnt += 1;
@@ -2206,8 +2501,11 @@ fn pump_h3_listener_tx(w: WorkerRuntime&, ep_slot: i32, now_ns: u64) -> bool {
             break;
         }
         l.tx_pending = true;
-        guard send_pending_h3_udp_pkt(l) else { return false; }
+        guard send_pending_h3_udp_pkt(l) else { break; }
         sent_cnt += 1;
+    }
+    if sent_cnt > 0 && clear_ep_stream_send_stalls(w, ep_slot) {
+        l.needs_step = true;
     }
     if sent_cnt == H3_TX_DGRAM_BUDGET { l.needs_step = true; }
     return sent_cnt > 0;
@@ -2226,9 +2524,9 @@ fn step_h3_conn_drain_and_uni(
         trigger_h3_conn_goaway(w, ep_slot, conn_slot);
     }
     let _ = pump_h3_conn_uni_tx(w.h3_listeners[ep_slot].ep, conn);
-    if conn.draining && conn.active_streams == 0 && conn.goaway_sent && conn.ctrl_tx.len == 0 {
+    if conn.draining && conn.active_streams == 0 {
         if conn.drain_close_at_ns == 0 {
-            conn.drain_close_at_ns = now_ns + H3_DRAIN_GRACE_NS;
+            conn.drain_close_at_ns = core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
         } else if now_ns >= conn.drain_close_at_ns {
             close_h3_conn_and_streams(
                 w, snap, ep_slot, conn_slot, false, rfc::H3_ERR_NO_ERROR, "drain", now_ns,
@@ -2250,7 +2548,7 @@ fn step_one_h3_listener_stream(
     guard s.in_use && s.ep_slot == ep_slot else { return; }
     if (s.tx_slab_bytes > 0 || s.resp_fin_pending) &&
        pump_h3_stream_tx_to_quic(w, si) == H3TxFlushState.Closed {
-        close_h3_stream_slot(w, snap, si, UpstreamEndMode.AbortFailure, now_ns);
+        abort_h3_stream_post_head(w, snap, si, now_ns);
         return;
     }
     if s.in_use && s.ep_slot == ep_slot && s.upstream_fd >= 0 {
@@ -2336,36 +2634,70 @@ fn h3_step_listeners(
     return stepped;
 }
 
-fn h3_stream_has_dial_or_head_work(s: const H3StreamSlot&) -> bool {
+inline fn h3_stream_has_tx_headroom(s: const H3StreamSlot&) -> bool {
+    if s.upstream_tx.len >= s.upstream_tx.cap { return false; }
+    if s.has_upstream_tls && s.upstream_tls_tx.len >= s.upstream_tls_tx.cap { return false; }
+    return true;
+}
+
+inline fn h3_stream_tx_pressured(s: const H3StreamSlot&) -> bool {
+    return s.h3_send_stalled || s.tx_slab_bytes >= H3_STREAM_MAX_TX_SLAB_BYTES;
+}
+
+fn h3_stream_resp_head_work(s: const H3StreamSlot&) -> bool {
+    guard !s.resp_head_parsed else { return false; }
+    guard !h3_stream_tx_pressured(s) else { return false; }
+    if core::fast_find_crlfcrlf(s.upstream_rx[..]) >= 0 { return true; }
+    if s.upstream_rx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
+    return h3_stream_upstream_plaintext_drained(s);
+}
+
+fn h3_stream_dial_or_tls_work(s: const H3StreamSlot&) -> bool {
     if s.stage == H2StreamStage.ConnectUpstream {
         return s.upstream_fd < 0 || s.upstream_writable;
     }
     if s.stage == H2StreamStage.UpstreamTlsHandshake {
-        return s.upstream_tls_rx.len > 0 || (s.has_upstream_tls && s.upstream_tls_more_in);
+        if s.upstream_eof && !s.upstream_tls_more_in { return true; }
+        if s.upstream_tls_more_in && s.upstream_rx.len < s.upstream_rx.cap { return true; }
+        if s.has_upstream_tls && s.upstream_tls_tx.len < s.upstream_tls_tx.cap &&
+           tls::tls_endpoint_pending_wire(s.upstream_tls) > 0 {
+            return true;
+        }
+        return false;
     }
     if s.stage == H2StreamStage.SendUpstreamHead {
-        return s.up_head_bytes > 0 && s.upstream_tx.len < s.upstream_tx.cap;
+        return s.up_head_bytes > 0 && h3_stream_has_tx_headroom(s);
     }
     return false;
+}
+
+fn h3_stream_resp_body_work(s: const H3StreamSlot&, pressured: bool) -> bool {
+    guard s.resp_head_sent && !s.resp_fin_sent else { return false; }
+    if !s.relay.resp_done && s.upstream_rx.len > 0 && !s.resp_chunk_stalled &&
+       ring_free_space(s.relay.u2c) > 0 {
+        return true;
+    }
+    if !s.relay.resp_done && h3_stream_upstream_plaintext_drained(s) { return true; }
+    return !pressured && (proxy::incoming_slice(s.relay.u2c).len > 0 || s.relay.resp_done);
 }
 
 fn h3_stream_has_relay_body_work(s: const H3StreamSlot&) -> bool {
     guard s.stage == H2StreamStage.RelayBody else { return false; }
     let has_c2u = proxy::incoming_slice(s.relay.c2u).len > 0 || s.req_body_bytes_queued > 0;
-    if has_c2u && s.upstream_tx.len < s.upstream_tx.cap { return true; }
-    if !s.resp_head_parsed && (s.upstream_rx.len > 0 || h3_stream_upstream_plaintext_drained(s)) {
+    if has_c2u && h3_stream_has_tx_headroom(s) { return true; }
+    let pressured = h3_stream_tx_pressured(s);
+    if !pressured && s.has_upstream_tls && s.upstream_tls_more_in &&
+       s.upstream_rx.len < s.upstream_rx.cap {
         return true;
     }
-    if s.resp_head_sent && !s.resp_fin_sent && !s.h3_send_stalled {
-        return proxy::incoming_slice(s.relay.u2c).len > 0 || s.upstream_rx.len > 0 || s.relay.resp_done;
-    }
-    return false;
+    if h3_stream_resp_head_work(s) { return true; }
+    return h3_stream_resp_body_work(s, pressured);
 }
 
 fn h3_stream_has_pending_local_work(s: const H3StreamSlot&) -> bool {
     guard s.in_use else { return false; }
     if s.upstream_err || s.upstream_hup { return true; }
-    return h3_stream_has_dial_or_head_work(s) || h3_stream_has_relay_body_work(s);
+    return h3_stream_dial_or_tls_work(s) || h3_stream_has_relay_body_work(s);
 }
 
 fn min_h3_listener_deadline_ms(
@@ -2375,12 +2707,15 @@ fn min_h3_listener_deadline_ms(
 ) -> bool {
     for &l in w.h3_listeners {
         guard l.in_use else { continue; }
+        let udp_tx_blocked = l.tx_pending && l.tx_blocked;
         if l.needs_step || (l.tx_pending && !l.tx_blocked) {
             min_ms = 0;
             return false;
         }
-        let q_dl = quic::quic_server_next_timeout_ns(l.ep);
-        if !clamp_deadline_poll_ms(q_dl, now_ns, min_ms) { return false; }
+        if !udp_tx_blocked {
+            let q_dl = quic::quic_server_next_timeout_ns(l.ep);
+            if !clamp_deadline_poll_ms(q_dl, now_ns, min_ms) { return false; }
+        }
     }
     return true;
 }

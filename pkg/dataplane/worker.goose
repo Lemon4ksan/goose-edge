@@ -218,6 +218,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         }
     }
     h2_remap_streams_on_snapshot(w, snap);
+    h3_reconcile_listeners_on_snapshot(w, snap);
     h3_remap_streams_on_snapshot(w, snap);
     sync_snapshot_pool_active_conns(w, snap);
     w.has_snapshot = true;
