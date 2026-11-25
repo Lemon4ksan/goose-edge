@@ -45,10 +45,17 @@ fn build_acme_client_config(cfg: const config::AcmeConfig&) -> client::AcmeClien
     return ac, true;
 }
 
-fn compute_cert_key_fingerprint(cert_pem: const u8[:], key_pem: const u8[:]) -> u8[32] {
+fn compute_cert_key_fingerprint(
+    dom:      const u8[:],
+    cert_pem: const u8[:],
+    key_pem:  const u8[:],
+) -> u8[32] {
     var ctx = core::Sha256Ctx { .. };
-    core::sha256_update(ctx, cert_pem);
+    defer core::zeroize_sha256_ctx(ctx);
     let sep: u8[1] = [0x00];
+    core::sha256_update(ctx, dom);
+    core::sha256_update(ctx, sep[..]);
+    core::sha256_update(ctx, cert_pem);
     core::sha256_update(ctx, sep[..]);
     core::sha256_update(ctx, key_pem);
     return core::sha256_final(ctx);
@@ -62,7 +69,7 @@ fn install_sni_if_changed<Bridge>(
     key_pem:  const u8[:],
     bridge:   Bridge&,
 ) -> bool {
-    let fp = compute_cert_key_fingerprint(cert_pem, key_pem);
+    let fp = compute_cert_key_fingerprint(dom, cert_pem, key_pem);
     if slot >= 0 && slot < MAX_ACME_CACHE_DOMAINS && cache.valid[slot] {
         if core::ct_eq_bytes(cache.hashes[slot][..], fp[..]) {
             return true;

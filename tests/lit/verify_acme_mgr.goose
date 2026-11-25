@@ -889,6 +889,8 @@ fn test_storage_safety_and_keys() {
     assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.key.pem.new"));
     assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.key.pem.bak"));
     assert(!file_exists("build/tmp_acme_storage_test/dirblock.example.test.fullchain.pem.new"));
+    assert(!acme_mgr::load_cached_domain_cert(base_dir, "dirblock.example.test", out_cert, out_key));
+    assert(out_cert.len == 0 && out_key.len == 0);
 
     // 4. load_or_create_p256_key creates valid key, reloads identically, and rejects corrupt/zero/order/Ed25519 PEMs.
     let acct_path = "build/tmp_acme_storage_test/nested/account.key.pem";
@@ -1119,7 +1121,7 @@ fn test_live_reconcile_and_worker() {
     net::reset_shutdown_signals();
     assert(!core::spsc_pop(stats_ring, order_cnt));
 
-    // 5b. Cached fingerprint skips redundant Bridge SNI reload on unchanged cached certs.
+    // 5b. Cached fingerprint skips unchanged reloads and reloads when cert changes on same AcmeInstallCache.
     var cache_bridge = MockAcmeBridge { .. };
     defer cleanup_mock_bridge(cache_bridge);
     var icache = acme_mgr::AcmeInstallCache { .. };
@@ -1127,6 +1129,30 @@ fn test_live_reconcile_and_worker() {
     assert(cache_bridge.install_count == 1);
     assert(acme_mgr::reconcile_acme_domains_cached(acme_cfg, sess, now_t2, icache, cache_bridge) == 0);
     assert(cache_bridge.install_count == 1);
+    assert(!core::spsc_pop(stats_ring, order_cnt));
+
+    assert(core::spsc_push(phase_ring, 2));
+    assert(acme_mgr::reconcile_acme_domains_cached(acme_cfg, sess, now_t4, icache, cache_bridge) == 1);
+    assert(core::spsc_pop(stats_ring, order_cnt) && order_cnt == 8);
+    assert(cache_bridge.install_count == 2);
+    assert(cache_bridge.installed_key[..] != key2_disk[..]);
+    assert(acme_mgr::reconcile_acme_domains_cached(acme_cfg, sess, now_t2, icache, cache_bridge) == 0);
+    assert(cache_bridge.install_count == 2);
+
+    // 5c. Oversize contact_email (> 128 bytes) MUST fail cleanly without issuing any ACME order.
+    var long_email_cfg = config::AcmeConfig {
+        enabled:           true,
+        directory_url:     dir_url,
+        renew_before_days: 30,
+        accept_tos:        true,
+        ..
+    };
+    assert(long_email_cfg.storage_dir.try_set(store_dir));
+    assert(long_email_cfg.domains.try_push(dom));
+    for _ in 120 { assert(long_email_cfg.contact_email.try_push('a')); }
+    assert(long_email_cfg.contact_email.try_append("@example.test"));
+    assert(long_email_cfg.contact_email.len == 133);
+    assert(acme_mgr::reconcile_acme_domains(long_email_cfg, sess, now_t2, cache_bridge) < 0);
     assert(!core::spsc_pop(stats_ring, order_cnt));
 
     assert(core::spsc_push(stop_ring, 1));
