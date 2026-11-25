@@ -52,7 +52,7 @@ using the same atomic path as `POST /_lb/reload`. On shutdown signals,
 
 ## Configuration
 
-Configuration is a JSON document containing five top-level sections:
+Configuration is a JSON document containing six top-level sections:
 
 - `listeners`: Array of listener entries (`name`, `bind_host`, `bind_port`,
   `protocol`).
@@ -61,6 +61,8 @@ Configuration is a JSON document containing five top-level sections:
   `consistent_hash`, optional `hash_key_source`, `health_check`, `targets`).
 - `routes`: Routing rules matching `host` and `path_prefix` to a target `pool`,
   with optional `disable_response_buffering`.
+- `acme`: Optional ACME client settings (`enabled`, `directory_url`,
+  `contact_email`, `storage_dir`, `domains`, `renew_before_days`, `accept_tos`).
 - `runtime`: Worker and proxy limits (`workers`, `max_conns_per_worker`,
   `drain_timeout_sec`, `max_header_bytes`, `trust_xff`, `via_pseudonym`).
 
