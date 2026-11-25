@@ -589,6 +589,21 @@ fn close_h2_stream_upstream(
         stream.upstream_fd = -1;
     }
     release_h2_stream_target_active(w, snap, stream);
+    core::secure_zeroize_slice(stream.upstream_rx[..]);
+    core::secure_zeroize_slice(stream.upstream_tx[..]);
+    core::secure_zeroize_slice(stream.upstream_tls_rx[..]);
+    core::secure_zeroize_slice(stream.upstream_tls_tx[..]);
+    stream.upstream_rx.clear();
+    stream.upstream_tx.clear();
+    stream.upstream_tls_rx.clear();
+    stream.upstream_tls_tx.clear();
+    stream.upstream_tls = tls::TlsEndpoint { .. };
+    stream.upstream_eof = false;
+    stream.upstream_readable = false;
+    stream.upstream_writable = false;
+    stream.upstream_err = false;
+    stream.upstream_hup = false;
+    stream.upstream_tls_more_in = false;
 }
 
 fn close_h2_stream_slot(
@@ -1420,6 +1435,14 @@ fn emit_final_h2_stream_resp_head(
     return 1;
 }
 
+inline fn h2_stream_upstream_plaintext_drained(hs: const H2StreamSlot&) -> bool {
+    guard hs.upstream_eof && hs.upstream_rx.len == 0 else { return false; }
+    if hs.has_upstream_tls && hs.upstream_tls_more_in {
+        return false;
+    }
+    return true;
+}
+
 fn process_one_h2_stream_resp_head(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -1432,7 +1455,7 @@ fn process_one_h2_stream_resp_head(
 ) -> i32 {
     let stream .= w.h2_streams[stream_idx];
     if stream.upstream_rx.len == 0 {
-        if stream.upstream_eof {
+        if h2_stream_upstream_plaintext_drained(stream) {
             fail_h2_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
                 TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -1446,7 +1469,9 @@ fn process_one_h2_stream_resp_head(
         stream.upstream_rx[..], stream.req_method[..], out_hdrs, out_arena, meta,
     );
     if rc == 0 {
-        if stream.upstream_eof || stream.upstream_rx.len >= H2_MAX_UPSTREAM_HEADER_BYTES {
+        let tls_pending = stream.has_upstream_tls && stream.upstream_tls_more_in;
+        if (stream.upstream_eof && !tls_pending) ||
+           stream.upstream_rx.len >= H2_MAX_UPSTREAM_HEADER_BYTES {
             fail_h2_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
                 TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -1508,7 +1533,7 @@ fn feed_h2_unframed_upstream_resp(stream: H2StreamSlot&, moved: bool&) -> bool {
             moved = true;
         }
     }
-    if stream.upstream_eof && stream.upstream_rx.len == 0 && !stream.relay.resp_done {
+    if h2_stream_upstream_plaintext_drained(stream) && !stream.relay.resp_done {
         guard stream.relay.resp_mode == proxy::StreamBodyMode.UntilEof else { return false; }
         stream.relay.resp_done = true;
         moved = true;
@@ -1546,7 +1571,7 @@ fn feed_h2_chunked_upstream_resp(stream: H2StreamSlot&, moved: bool&) -> bool {
         if rc < 0 { return false; }
         if rc != 1 { break; }
     }
-    if stream.upstream_eof && stream.upstream_rx.len == 0 && !stream.relay.resp_done {
+    if h2_stream_upstream_plaintext_drained(stream) && !stream.relay.resp_done {
         return false;
     }
     return true;
@@ -2036,7 +2061,7 @@ fn handle_h2_session_events(
 
 // ---- Poller Sync, Event Dispatch, & Worker Tick Integration --------------
 
-fn h2_stream_dial_or_tls_work(hs: const H2StreamSlot&) -> bool {
+fn h2_stream_dial_or_tls_work(hs: const H2StreamSlot&, tx_pressured: bool) -> bool {
     if hs.stage == H2StreamStage.ConnectUpstream && hs.upstream_fd < 0 { return true; }
     if hs.stage == H2StreamStage.SendUpstreamHead && hs.up_head_bytes > 0 &&
        hs.upstream_tx.len < hs.upstream_tx.cap {
@@ -2046,9 +2071,12 @@ fn h2_stream_dial_or_tls_work(hs: const H2StreamSlot&) -> bool {
        tls::tls_endpoint_pending_wire(hs.upstream_tls) > 0 {
         return true;
     }
-    if hs.has_upstream_tls && hs.upstream_rx.len < hs.upstream_rx.cap && hs.upstream_tls_more_in {
-        return true;
-    }
+    if hs.has_upstream_tls && hs.upstream_rx.len < hs.upstream_rx.cap &&
+       hs.upstream_tls_more_in &&
+       (hs.stage == H2StreamStage.UpstreamTlsHandshake ||
+        (hs.stage == H2StreamStage.RelayBody && !tx_pressured)) {
+           return true;
+       }
     return false;
 }
 
@@ -2063,19 +2091,25 @@ fn h2_stream_relay_req_work(hs: const H2StreamSlot&) -> bool {
     return proxy::relay_drain_to_upstream(hs.relay).len > 0 && hs.upstream_tx.len < hs.upstream_tx.cap;
 }
 
+fn h2_stream_resp_head_work(hs: const H2StreamSlot&, tx_pressured: bool) -> bool {
+    guard !hs.resp_head_parsed else { return false; }
+    let tls_pending = hs.has_upstream_tls && hs.upstream_tls_more_in;
+    let has_crlf = core::fast_find_crlfcrlf(hs.upstream_rx[..]) >= 0;
+    if hs.upstream_eof && !tls_pending && !has_crlf {
+        return true;
+    }
+    return !tx_pressured && (has_crlf || hs.upstream_rx.len >= H2_MAX_UPSTREAM_HEADER_BYTES);
+}
+
 fn h2_stream_relay_resp_work(hs: const H2StreamSlot&, tx_pressured: bool) -> bool {
-    if !hs.resp_head_parsed {
-        if hs.upstream_eof { return true; }
-        if !tx_pressured && (core::fast_find_crlfcrlf(hs.upstream_rx[..]) >= 0 ||
-           hs.upstream_rx.len >= H2_MAX_UPSTREAM_HEADER_BYTES) {
-            return true;
-        }
+    if h2_stream_resp_head_work(hs, tx_pressured) {
+        return true;
     }
     guard hs.resp_head_sent && !hs.resp_fin_sent else { return false; }
     if !hs.relay.resp_done && hs.upstream_rx.len > 0 && ring_free_space(hs.relay.u2c) > 0 {
         return true;
     }
-    if hs.upstream_eof && hs.upstream_rx.len == 0 && !hs.relay.resp_done { return true; }
+    if h2_stream_upstream_plaintext_drained(hs) && !hs.relay.resp_done { return true; }
     let u2c_unread = core::sub_sat_i64(hs.relay.u2c.buf.len, hs.relay.u2c.read_pos) > 0;
     return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || hs.relay.resp_done);
 }
@@ -2087,7 +2121,7 @@ fn h2_stream_relay_local_work(hs: const H2StreamSlot&, tx_pressured: bool) -> bo
 }
 
 fn h2_stream_has_pending_local_work(hs: const H2StreamSlot&, tx_pressured: bool) -> bool {
-    if h2_stream_dial_or_tls_work(hs) { return true; }
+    if h2_stream_dial_or_tls_work(hs, tx_pressured) { return true; }
     return h2_stream_relay_local_work(hs, tx_pressured);
 }
 

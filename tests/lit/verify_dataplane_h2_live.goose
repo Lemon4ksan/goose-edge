@@ -1041,6 +1041,20 @@ fn tls_mock_server_handshake(
     return false;
 }
 
+fn send_tls_mock_large_response(fd: i64, ep: tls::TlsEndpoint&, tls_rx: u8[..16384]&) {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 393216\r\nConnection: close\r\n\r\n";
+    guard tls_send_app_all(fd, ep, tls_rx, hdr) else { return; }
+    var sent:  i64         = 0;
+    var chunk: u8[..16384] = [];
+    while sent < H2_LARGE_DL_LEN {
+        chunk.clear();
+        let take = min(H2_LARGE_DL_LEN - sent, 16384);
+        for i in take { assert(chunk.try_push(pattern_byte_at(sent + i))); }
+        guard tls_send_app_all(fd, ep, tls_rx, chunk[..]) else { return; }
+        sent += take;
+    }
+}
+
 fn serve_one_tls_mock_conn(fd: i64, cert_pem: const u8[:], key_pem: const u8[:]) {
     defer net::tcp_close(fd);
     assert(net::tcp_set_nonblocking(fd, true));
@@ -1073,7 +1087,9 @@ fn serve_one_tls_mock_conn(fd: i64, cert_pem: const u8[:], key_pem: const u8[:])
         if saw_eof && rst == tls::TlsBackendStatus.Closed { return; }
         core::sleep(core::millis(1));
     }
-    if !core::contains(app_rx[..], "/tls-post-eof") {
+    if core::contains(app_rx[..], "/tls-large-384k") {
+        send_tls_mock_large_response(fd, ep, tls_rx);
+    } else if !core::contains(app_rx[..], "/tls-post-eof") {
         let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ntls-ok";
         let _ = tls_send_app_all(fd, ep, tls_rx, resp);
     }
@@ -1251,6 +1267,15 @@ fn append_tls_test_pools_and_routes(opts: H2TestConfigOpts, j: u8[>..]&) {
         core::format_u64_dec(opts.up_tlseof_port, j);
         j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"}]}");
     }
+    if opts.up_tls_port > 0 && opts.up_tlseof_port > 0 {
+        j.append(",{\"name\":\"up_tls_retry\",\"policy\":\"round_robin\",\"max_fails\":5,");
+        j.append("\"targets\":[{\"id\":\"tr0\",\"host\":\"127.0.0.1\",\"port\":");
+        core::format_u64_dec(opts.up_tlseof_port, j);
+        j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"},");
+        j.append("{\"id\":\"tr1\",\"host\":\"127.0.0.1\",\"port\":");
+        core::format_u64_dec(opts.up_tls_port, j);
+        j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"}]}");
+    }
 }
 
 fn append_tls_test_routes(opts: H2TestConfigOpts, j: u8[>..]&) {
@@ -1259,10 +1284,16 @@ fn append_tls_test_routes(opts: H2TestConfigOpts, j: u8[>..]&) {
         j.append("\"pool\":\"up_tls\"},");
         j.append("{\"name\":\"tls_peof\",\"host\":\"edge.local\",\"path_prefix\":\"/tls-post-eof\",");
         j.append("\"pool\":\"up_tls\"},");
+        j.append("{\"name\":\"tls_lg\",\"host\":\"edge.local\",\"path_prefix\":\"/tls-large-384k\",");
+        j.append("\"pool\":\"up_tls\"},");
     }
     if opts.up_tlseof_port > 0 {
         j.append("{\"name\":\"tls_heof\",\"host\":\"edge.local\",\"path_prefix\":\"/tls-hs-eof\",");
         j.append("\"pool\":\"up_tlseof\"},");
+    }
+    if opts.up_tls_port > 0 && opts.up_tlseof_port > 0 {
+        j.append("{\"name\":\"tls_rty\",\"host\":\"edge.local\",\"path_prefix\":\"/tls-retry\",");
+        j.append("\"pool\":\"up_tls_retry\",\"retry_idempotent_on_connect_fail\":1},");
     }
 }
 
@@ -1554,6 +1585,13 @@ fn run_h2_upstream_tls_cases(cli: H2TestClient&, expected_altsvc: const u8[:]) {
     pump_h2_until_stream_end(cli, 31);
     let s31 .= cli.streams[find_or_add_h2_stream(cli, 31)];
     assert(s31.status == rfc::STATUS_BAD_GATEWAY && s31.got_end);
+
+    // 2-target TLS upstream: Target 0 fails TLS handshake EOF -> GET retries cleanly on Target 1
+    h2_send_request_headers(cli, 33, "GET", "/tls-retry", "", "", "", true);
+    pump_h2_until_stream_end(cli, 33);
+    let s33 .= cli.streams[find_or_add_h2_stream(cli, 33)];
+    assert(s33.status == rfc::STATUS_OK && s33.body_head[..] == "tls-ok");
+    assert(s33.alt_svc[..] == expected_altsvc);
 }
 
 fn run_h2_removed_listener_503_check(
@@ -1571,10 +1609,10 @@ fn run_h2_removed_listener_503_check(
     push_test_snapshot(cfg_rm, cert_pem, key_pem, snap_ring, snap_ver);
     core::sleep(core::millis(20));
 
-    h2_send_request_headers(cli, 33, "GET", "/get-a", "", "", "", true);
-    pump_h2_until_stream_end(cli, 33);
-    let s33 .= cli.streams[find_or_add_h2_stream(cli, 33)];
-    assert(s33.status == rfc::STATUS_SERVICE_UNAVAILABLE && s33.got_end);
+    h2_send_request_headers(cli, 35, "GET", "/get-a", "", "", "", true);
+    pump_h2_until_stream_end(cli, 35);
+    let s35 .= cli.streams[find_or_add_h2_stream(cli, 35)];
+    assert(s35.status == rfc::STATUS_SERVICE_UNAVAILABLE && s35.got_end);
 
     var cfg_restore = config::EdgeConfig { .. };
     build_test_config_json(opts_base, cfg_restore);
@@ -1582,10 +1620,11 @@ fn run_h2_removed_listener_503_check(
     core::sleep(core::millis(20));
 }
 
-fn run_h2_backpressure_and_resume_check(
+fn run_h2_backpressure_path(
     fe_port:         u16,
     cert_der:        const u8[:],
     expected_altsvc: const u8[:],
+    path:            const u8[:],
 ) {
     var bp = H2TestClient { check_pattern_all: true, .. };
     h2_init_client_with_win(fe_port, cert_der, H2_SMALL_WIN_SZ as u32, 9999999, bp);
@@ -1595,7 +1634,7 @@ fn run_h2_backpressure_and_resume_check(
     };
 
     // Stream 1: stall at 4096 peer send window while upstream serves 384 KiB, then resume via WINDOW_UPDATE
-    h2_send_request_headers(bp, 1, "GET", "/large-384k", "", "", "", true);
+    h2_send_request_headers(bp, 1, "GET", path, "", "", "", true);
     let dl1 = wait_deadline_ns();
     while core::as_nanos(core::monotonic_now()) < dl1 {
         assert(h2_client_pump_once(bp));
@@ -1613,7 +1652,7 @@ fn run_h2_backpressure_and_resume_check(
     assert(s1.alt_svc[..] == expected_altsvc);
 
     // Stream 3: open large send window (524288) while client stops reading for 40ms (> 256 KiB TX slab limit)
-    h2_send_request_headers(bp, 3, "GET", "/large-384k", "", "", "", true);
+    h2_send_request_headers(bp, 3, "GET", path, "", "", "", true);
     var wu: u8[..64] = [];
     assert(wire::encode_window_update_frame(0, 524288, wu));
     assert(wire::encode_window_update_frame(3, 524288, wu));
@@ -1623,6 +1662,15 @@ fn run_h2_backpressure_and_resume_check(
     pump_h2_until_stream_end(bp, 3);
     let s3 .= bp.streams[find_or_add_h2_stream(bp, 3)];
     assert(s3.status == rfc::STATUS_OK && s3.body_len == H2_LARGE_DL_LEN && !s3.body_bad);
+}
+
+fn run_h2_backpressure_and_resume_check(
+    fe_port:         u16,
+    cert_der:        const u8[:],
+    expected_altsvc: const u8[:],
+) {
+    run_h2_backpressure_path(fe_port, cert_der, expected_altsvc, "/large-384k");
+    run_h2_backpressure_path(fe_port, cert_der, expected_altsvc, "/tls-large-384k");
 }
 
 fn run_h2_reload_and_delete_target_conflict(

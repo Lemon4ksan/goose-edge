@@ -461,6 +461,7 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
            (!slot.has_client_tls ||
             (slot.client_tls_rx.len == 0 &&
              slot.client_tls_tx.len == 0 &&
+             !slot.client_tls_more_in &&
              tls::tls_endpoint_pending_wire(slot.client_tls) == 0)) {
                continue;
            }
