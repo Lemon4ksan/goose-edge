@@ -648,10 +648,30 @@ fn emit_h2_stream_access_log(
     );
 }
 
+fn capture_h2_conn_log_meta(
+    w:            const WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    conn_idx:     i32,
+    out_listener: u8[..64]&,
+    out_ip:       u8[..64]&,
+) -> bool {
+    out_listener.clear();
+    out_ip.clear();
+    guard conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use else {
+        return false;
+    }
+    let slot .= w.conns[conn_idx];
+    let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
+    let _ = out_listener.try_set(l_name);
+    let _ = out_ip.try_set(slot.client_ip[..]);
+    return true;
+}
+
 fn emit_h2_head_access_log(
     w:           WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
-    slot:        const ConnSlot&,
+    listener:    const u8[:],
+    client_ip:   const u8[:],
     method:      const u8[:],
     raw_uri:     const u8[:],
     status_code: i32,
@@ -661,9 +681,8 @@ fn emit_h2_head_access_log(
     err_code:    const u8[:],
     now_ns:      u64,
 ) {
-    let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
     emit_access_log(
-        w, snap, state::AccessLogProto.Http2, l_name, slot.client_ip[..],
+        w, snap, state::AccessLogProto.Http2, listener, client_ip,
         method, raw_uri, status_code,
         resolve_snapshot_route_name(snap, route_idx),
         resolve_snapshot_pool_name(snap, pool_idx),
@@ -795,6 +814,31 @@ fn h2_stream_resolve_timeout(
     return resolve_pool_timeout_ms_by_idx(snap, stream.pool_idx, stream.indices_orphaned, kind);
 }
 
+fn dispatch_h2_upstream_fail_response(
+    w:        WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    dec:      CoreDecision&,
+    c_idx:    i32,
+    sid:      u32,
+    status:   i32,
+    msg:      const u8[:],
+    was_sent: bool,
+    now_ns:   u64,
+) -> bool {
+    guard c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use else { return false; }
+    var send_ok = false;
+    if !was_sent {
+        send_ok = send_h2_local_status(w, snap, dec, c_idx, sid, status, msg, now_ns);
+    } else {
+        let _ = http2::h2_edge_reset_stream(w.conns[c_idx].h2_sess, sid, rfc::H2_ERR_CANCEL);
+        send_ok = drain_h2_session_or_abort(w, snap, c_idx, now_ns);
+    }
+    if send_ok && w.conns[c_idx].in_use {
+        w.conns[c_idx].h2_needs_step = true;
+    }
+    return send_ok;
+}
+
 fn fail_h2_stream_upstream(
     w:          WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -805,42 +849,51 @@ fn fail_h2_stream_upstream(
     outcome:    TelemetryOutcomeFlag,
     now_ns:     u64,
 ) {
-    let stream .= w.h2_streams[stream_idx];
-    let c_idx = stream.conn_idx;
-    let sid = stream.stream_id;
-    let p_idx = stream.pool_idx;
-    let t_idx = stream.target_idx;
-    let orphaned = stream.indices_orphaned;
-    let rstart = stream.req_start_ns;
-    let was_sent = stream.resp_head_sent;
-    let last_sc = stream.last_resp_status;
-    let has_conn = c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use;
+    var l_name: u8[..64] = [];
+    var cip:    u8[..64] = [];
+    let c_idx = w.h2_streams[stream_idx].conn_idx;
+    let sid = w.h2_streams[stream_idx].stream_id;
+    let p_idx = w.h2_streams[stream_idx].pool_idx;
+    let t_idx = w.h2_streams[stream_idx].target_idx;
+    let orphaned = w.h2_streams[stream_idx].indices_orphaned;
+    let rstart = w.h2_streams[stream_idx].req_start_ns;
+    let was_sent = w.h2_streams[stream_idx].resp_head_sent;
+    let last_sc = w.h2_streams[stream_idx].last_resp_status;
+    let has_conn = capture_h2_conn_log_meta(w, snap, c_idx, l_name, cip);
+    if !has_conn {
+        let _ = l_name.try_set(
+            resolve_listener_name(snap, w.h2_streams[stream_idx].listener_idx, ""),
+        );
+    }
 
-    close_h2_stream_upstream(w, snap, stream, UpstreamEndMode.AbortFailure, now_ns);
+    close_h2_stream_upstream(w, snap, w.h2_streams[stream_idx], UpstreamEndMode.AbortFailure, now_ns);
     if !orphaned {
         let live_after = worker_live_target_conns(w, p_idx, t_idx);
         emit_slot_telemetry(w, p_idx, t_idx, rstart, status, outcome, live_after, now_ns);
     }
-    let log_sc = if was_sent { last_sc } else { status };
-    let extra_b: u64 = if !was_sent && has_conn { msg.len as u64 } else { 0 };
-    emit_h2_stream_access_log(
-        w, snap, stream, log_sc, extra_b,
-        resolve_upstream_fail_err_code(was_sent, status), now_ns,
+    w.h2_streams[stream_idx].conn_idx = -1;
+    let send_ok = dispatch_h2_upstream_fail_response(
+        w, snap, dec, c_idx, sid, status, msg, was_sent, now_ns,
     );
-    reset_h2_stream_slot(w, stream);
-    w.free_h2_streams.push(stream_idx);
 
-    guard c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use else { return; }
-    var drained_ok = true;
-    if !was_sent {
-        drained_ok = send_h2_local_status(w, snap, dec, c_idx, sid, status, msg, now_ns);
+    let st .= w.h2_streams[stream_idx];
+    let log_sc = if was_sent { last_sc } else { status };
+    let extra_b: u64 = if !was_sent && send_ok { msg.len as u64 } else { 0 };
+    let eff_err = if send_ok {
+        resolve_upstream_fail_err_code(was_sent, status)
     } else {
-        let _ = http2::h2_edge_reset_stream(w.conns[c_idx].h2_sess, sid, rfc::H2_ERR_CANCEL);
-        drained_ok = drain_h2_session_or_abort(w, snap, c_idx, now_ns);
-    }
-    if drained_ok && w.conns[c_idx].in_use {
-        w.conns[c_idx].h2_needs_step = true;
-    }
+        "h2_tx_err"
+    };
+    let total_bytes = core::add_sat_u64(st.bytes_sent, extra_b);
+    st.access_logged = true;
+    emit_access_log(
+        w, snap, state::AccessLogProto.Http2, l_name[..], cip[..],
+        st.req_method[..], st.req_path[..], log_sc,
+        st.route_name[..], st.pool_name[..], st.target_id[..],
+        total_bytes, st.req_start_ns, now_ns, eff_err,
+    );
+    reset_h2_stream_slot(w, st);
+    w.free_h2_streams.push(stream_idx);
 }
 
 fn unpack_h2_slab_chain(w: const WorkerRuntime&, head: i32, out: u8[>..]&) {
@@ -2007,6 +2060,7 @@ fn init_h2_stream_from_decision(
     guard h2_slab_append(
         w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, dec.upstream_head[..],
     ) else {
+        stream.req_start_ns = 0;
         close_h2_stream_slot(w, snap, stream_idx, UpstreamEndMode.CloseSocket, now_ns);
         return -1, false;
     }
@@ -2035,12 +2089,15 @@ fn send_and_log_h2_local_status(
     err_code:  const u8[:],
     now_ns:    u64,
 ) {
+    var l_name: u8[..64] = [];
+    var cip:    u8[..64] = [];
+    let has_meta = capture_h2_conn_log_meta(w, snap, conn_idx, l_name, cip);
     let ok = send_h2_local_status(w, snap, dec, conn_idx, stream_id, status, msg, now_ns);
     let b: u64 = if ok { dec.response_body.len as u64 } else { 0 };
     let ec = if ok { err_code } else { "h2_tx_err" };
-    if conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
+    if has_meta {
         emit_h2_head_access_log(
-            w, snap, w.conns[conn_idx], method, raw_uri, status,
+            w, snap, l_name[..], cip[..], method, raw_uri, status,
             route_idx, pool_idx, b, ec, now_ns,
         );
     }
@@ -2061,6 +2118,9 @@ fn send_and_log_h2_local_decision(
             TelemetryOutcomeFlag.RateLimited, 0, now_ns,
         );
     }
+    var l_name: u8[..64] = [];
+    var cip:    u8[..64] = [];
+    let has_meta = capture_h2_conn_log_meta(w, snap, conn_idx, l_name, cip);
     let dec_st = dec.status_code;
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
@@ -2068,9 +2128,9 @@ fn send_and_log_h2_local_decision(
     let dec_blen = dec.response_body.len as u64;
     let ok = send_h2_local_decision(w, snap, conn_idx, stream_id, dec, now_ns);
     let ec = if ok { resolve_local_err_code(dec_act, dec_st) } else { "h2_tx_err" };
-    if conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
+    if has_meta {
         emit_h2_head_access_log(
-            w, snap, w.conns[conn_idx], req_head.method[..], req_head.uri[..],
+            w, snap, l_name[..], cip[..], req_head.method[..], req_head.uri[..],
             dec_st, dec_r, dec_p, if ok { dec_blen } else { 0 }, ec, now_ns,
         );
     }

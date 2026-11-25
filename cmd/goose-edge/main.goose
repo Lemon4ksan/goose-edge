@@ -33,8 +33,9 @@ struct CliArgs {
 }
 
 struct CoordinatorLogSink {
-    err_reported: bool    = false,
-    buf:          u8[>..] = [],
+    err_reported: bool      = false,
+    last_path:    u8[..256] = [],
+    buf:          u8[>..]   = [],
 }
 
 struct AcceptorArgs {
@@ -772,10 +773,18 @@ fn drain_coordinator_telemetry(st: state::CoordinatorState&, now_sec: i64) -> bo
     return version_bumped;
 }
 
+fn sync_coordinator_log_path(log_path: const u8[:], sink: CoordinatorLogSink&) {
+    if log_path != sink.last_path[..] {
+        sink.err_reported = false;
+        let _ = sink.last_path.try_set(log_path);
+    }
+}
+
 fn emit_coordinator_log_buffer(
     log_path: const u8[:],
     sink:     CoordinatorLogSink&,
 ) {
+    sync_coordinator_log_path(log_path, sink);
     guard sink.buf.len > 0 else { return; }
     if log_path.len > 0 {
         if append_file(log_path, sink.buf[..]) {
@@ -794,6 +803,7 @@ fn drain_coordinator_access_logs(
     st:   const state::CoordinatorState&,
     sink: CoordinatorLogSink&,
 ) -> bool {
+    sync_coordinator_log_path(st.runtime.log_path[..], sink);
     sink.buf.clear();
     var count: i64 = 0;
     for _ in ACCESS_LOG_POLL_BATCH {

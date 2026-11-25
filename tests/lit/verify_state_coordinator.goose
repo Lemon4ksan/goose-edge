@@ -986,7 +986,7 @@ fn check_ndjson_proto(entry: const state::AccessLogEntry&, want_proto: const u8[
     check_ndjson_str(root, "proto", want_proto);
 }
 
-fn test_access_log_filtering_and_ndjson() {
+fn test_access_log_level_matrix() {
     assert(state::should_emit_access_log("debug", 200, false));
     assert(state::should_emit_access_log("info", 200, false));
     assert(!state::should_emit_access_log("warn", 200, false));
@@ -997,7 +997,9 @@ fn test_access_log_filtering_and_ndjson() {
     assert(!state::should_emit_access_log("error", 404, false));
     assert(state::should_emit_access_log("error", 500, false));
     assert(state::should_emit_access_log("error", 200, true));
+}
 
+fn test_access_log_query_strip_and_truncation() {
     assert(state::strip_query_for_access_log("/hook/endpoint?token=secret#frag") == "/hook/endpoint");
     assert(state::strip_query_for_access_log("/frag#sec?q=1") == "/frag");
     assert(state::strip_query_for_access_log("/plain/path") == "/plain/path");
@@ -1009,7 +1011,9 @@ fn test_access_log_filtering_and_ndjson() {
     long_uri.append("?secret=1");
     let stripped_long = state::strip_query_for_access_log(long_uri[..]);
     assert(stripped_long.len == 256 && stripped_long[0] == 'a' && stripped_long[255] == 'a');
+}
 
+fn test_access_log_ndjson_roundtrip() {
     var entry = state::AccessLogEntry {
         ts_sec:      1700000123,
         worker_id:   2,
@@ -1056,6 +1060,12 @@ fn test_access_log_filtering_and_ndjson() {
 
     entry.proto = state::AccessLogProto.Http3;
     check_ndjson_proto(entry, "h3");
+}
+
+fn test_access_log_filtering_and_ndjson() {
+    test_access_log_level_matrix();
+    test_access_log_query_strip_and_truncation();
+    test_access_log_ndjson_roundtrip();
 }
 
 fn main() {

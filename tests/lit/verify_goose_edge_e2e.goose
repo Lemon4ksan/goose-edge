@@ -855,6 +855,38 @@ fn verify_access_log_hook_request(fe_v4_port: u16) {
     net::tcp_close(fd);
 }
 
+fn verify_e2e_access_log_line(
+    line: const u8[:],
+    jdec: u8[>..]&,
+) -> bool {
+    var jdoc: json::Node[>..] = [];
+    let root, err = json::parse(line, jdoc, jdec);
+    assert(err.len == 0);
+
+    let ts, ok_ts = json::as_i64(json::member(root, "ts"));
+    let _, ok_wk = json::as_i64(json::member(root, "worker"));
+    let listener, ok_ls = json::as_string(json::member(root, "listener"));
+    let proto, ok_pr = json::as_string(json::member(root, "proto"));
+    let cip, ok_ip = json::as_string(json::member(root, "client_ip"));
+    let method, ok_mt = json::as_string(json::member(root, "method"));
+    let req_path, ok_pa = json::as_string(json::member(root, "path"));
+    let status, ok_st = json::as_i64(json::member(root, "status"));
+    let lat_us, ok_la = json::as_i64(json::member(root, "latency_us"));
+    let nbytes, ok_by = json::as_i64(json::member(root, "bytes"));
+    let route, ok_rt = json::as_string(json::member(root, "route"));
+    let pool, ok_pl = json::as_string(json::member(root, "pool"));
+    let target, ok_tg = json::as_string(json::member(root, "target"));
+    let err_s, ok_er = json::as_string(json::member(root, "err"));
+    assert(ok_ts && ts > 0 && ok_wk && ok_ls && listener.len > 0 && ok_pr && proto == "h1");
+    assert(ok_ip && cip.len > 0 && ok_mt && ok_pa && ok_st && ok_la && lat_us >= 0 && ok_by);
+    assert(ok_rt && ok_pl && ok_tg && ok_er);
+    guard req_path == "/hook/endpoint" else { return false; }
+    assert(method == "GET" && status == 200);
+    assert(route == "app" && pool == "app" && target.len > 0 && nbytes > 0);
+    assert(err_s.len == 0);
+    return true;
+}
+
 fn verify_e2e_access_log_file(path: const u8[:]) {
     var raw: u8[>..] = [];
     assert(read_file(path, raw));
@@ -864,41 +896,18 @@ fn verify_e2e_access_log_file(path: const u8[:]) {
     var pos:      i64 = 0;
     var lines_ok: i64 = 0;
     var seen_hook = false;
+    // jdec is hoisted across iterations; jdoc stays scoped per line so §5.1 allows jdec.clear().
+    var jdec: u8[>..] = [];
     while pos < raw.len {
+        jdec.clear();
         let rel = raw[pos..].index_of_byte('\n');
         assert(rel > 0);
         let line = raw[pos..(pos + rel)];
         pos = pos + rel + 1;
-
-        var jdoc: json::Node[>..] = [];
-        var jdec: u8[>..]         = [];
-        let root, err = json::parse(line, jdoc, jdec);
-        assert(err.len == 0);
-
-        let ts, ok_ts = json::as_i64(json::member(root, "ts"));
-        let _, ok_wk = json::as_i64(json::member(root, "worker"));
-        let listener, ok_ls = json::as_string(json::member(root, "listener"));
-        let proto, ok_pr = json::as_string(json::member(root, "proto"));
-        let cip, ok_ip = json::as_string(json::member(root, "client_ip"));
-        let method, ok_mt = json::as_string(json::member(root, "method"));
-        let req_path, ok_pa = json::as_string(json::member(root, "path"));
-        let status, ok_st = json::as_i64(json::member(root, "status"));
-        let lat_us, ok_la = json::as_i64(json::member(root, "latency_us"));
-        let nbytes, ok_by = json::as_i64(json::member(root, "bytes"));
-        let route, ok_rt = json::as_string(json::member(root, "route"));
-        let pool, ok_pl = json::as_string(json::member(root, "pool"));
-        let target, ok_tg = json::as_string(json::member(root, "target"));
-        let err_s, ok_er = json::as_string(json::member(root, "err"));
-        assert(ok_ts && ts > 0 && ok_wk && ok_ls && listener.len > 0 && ok_pr && proto == "h1");
-        assert(ok_ip && cip.len > 0 && ok_mt && ok_pa && ok_st && ok_la && lat_us >= 0 && ok_by);
-        assert(ok_rt && ok_pl && ok_tg && ok_er);
-        lines_ok += 1;
-        if req_path == "/hook/endpoint" {
-            assert(method == "GET" && status == 200);
-            assert(route == "app" && pool == "app" && target.len > 0 && nbytes > 0);
-            assert(err_s.len == 0);
+        if verify_e2e_access_log_line(line, jdec) {
             seen_hook = true;
         }
+        lines_ok += 1;
     }
     assert(lines_ok >= 5 && seen_hook);
 }

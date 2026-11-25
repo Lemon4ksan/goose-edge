@@ -1859,6 +1859,26 @@ fn run_h2_downgrade_check(
     assert(!dow_resp[..].contains_fold("alt-svc:"));
 }
 
+fn verify_h2_worker_access_logs(
+    w_stop_ring: core::SpscRing&,
+    live_ring:   core::SpscRing&,
+) {
+    core::sleep(core::millis(20));
+    assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_ALOG_CHK, "alog"));
+    var got_alog_ok = false;
+    var atag: u32     = 0;
+    var amsg: u8[>..] = [];
+    for _ in 200 {
+        if state::spsc_try_recv_framed_msg(live_ring, atag, amsg) && atag == HTTP_TAG_ALOG_CHK {
+            assert(amsg[..] == "1");
+            got_alog_ok = true;
+            break;
+        }
+        core::sleep(core::millis(2));
+    }
+    assert(got_alog_ok);
+}
+
 fn test_multiplex_alt_svc_and_rapid_reset() {
     let up_fd, up_port = bind_loopback_listener();
     let up_tls_fd, up_tls_port = bind_loopback_listener();
@@ -1954,21 +1974,7 @@ fn test_multiplex_alt_svc_and_rapid_reset() {
     run_h2_downgrade_check(
         fe_port, up_port, cert_pem[..], key_pem[..], cert_der[..], snap_ring, snap_ver,
     );
-
-    core::sleep(core::millis(20));
-    assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_ALOG_CHK, "alog"));
-    var got_alog_ok = false;
-    var atag: u32     = 0;
-    var amsg: u8[>..] = [];
-    for _ in 200 {
-        if state::spsc_try_recv_framed_msg(live_ring, atag, amsg) && atag == HTTP_TAG_ALOG_CHK {
-            assert(amsg[..] == "1");
-            got_alog_ok = true;
-            break;
-        }
-        core::sleep(core::millis(2));
-    }
-    assert(got_alog_ok);
+    verify_h2_worker_access_logs(w_stop_ring, live_ring);
 
     assert(state::spsc_send_framed_msg(w_stop_ring, HTTP_TAG_STOP, "stop"));
     assert(state::spsc_send_framed_msg(up_stop_ring, HTTP_TAG_STOP, "stop"));

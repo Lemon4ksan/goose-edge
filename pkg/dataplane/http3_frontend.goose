@@ -2051,6 +2051,7 @@ fn init_h3_stream_from_decision(
         w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
         dec.upstream_head[..],
     ) else {
+        stream.req_start_ns = 0;
         close_h3_stream_slot(w, snap, s_idx, UpstreamEndMode.CloseSocket, now_ns);
         return -1, false;
     }

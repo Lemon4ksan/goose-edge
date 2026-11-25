@@ -745,16 +745,15 @@ fn emit_h1_slot_access_log(
 }
 
 fn emit_h1_abort_access_log(
-    w:            WorkerRuntime&,
-    snap:         const state::RuntimeSnapshot&,
-    slot:         ConnSlot&,
-    fallback_err: const u8[:],
-    now_ns:       u64,
+    w:        WorkerRuntime&,
+    snap:     const state::RuntimeSnapshot&,
+    slot:     ConnSlot&,
+    err_code: const u8[:],
+    now_ns:   u64,
 ) {
     guard slot.req_start_ns > 0 && !slot.access_logged else { return; }
     let sc = if slot.resp_head_sent { slot.last_resp_status } else { 0 };
-    let ec: const u8[:] = if slot.stage == ConnStage.WsTunnel { "" } else { fallback_err };
-    emit_h1_slot_access_log(w, snap, slot, sc, ec, now_ns);
+    emit_h1_slot_access_log(w, snap, slot, sc, err_code, now_ns);
 }
 
 fn reset_slot_request_state(slot: ConnSlot&) {
@@ -891,7 +890,12 @@ fn close_conn_slot(
 
     let sync_ws = slot.counted_target_active && slot.is_ws_upgrade && slot.resp_head_sent && !slot.indices_orphaned;
     if now_ns > 0 && slot.stage != ConnStage.KeepAliveIdle {
-        emit_h1_abort_access_log(w, snap, slot, "conn_closed", now_ns);
+        let close_err: const u8[:] = if slot.stage == ConnStage.WsTunnel {
+            ""
+        } else {
+            "conn_closed"
+        };
+        emit_h1_abort_access_log(w, snap, slot, close_err, now_ns);
     }
     let p_idx = slot.pool_idx;
     let t_idx = slot.target_idx;
