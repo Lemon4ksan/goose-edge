@@ -218,6 +218,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         }
     }
     h2_remap_streams_on_snapshot(w, snap);
+    h3_remap_streams_on_snapshot(w, snap);
     sync_snapshot_pool_active_conns(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
@@ -240,6 +241,7 @@ fn worker_close(w: WorkerRuntime&) {
             close_h2_stream_slot(w, empty_snap, si as i32, UpstreamEndMode.CloseSocket, 0);
         }
     }
+    h3_close_all_listeners(w);
     for &lim in w.limiters {
         security::release_edge_rate_limiter(lim);
     }
@@ -328,6 +330,10 @@ inline fn dispatch_one_poller_event(w: WorkerRuntime&, ev: core::PollReadyEvent)
     let kind = ev.tag & 3;
     if kind == POLL_TAG_H2_STREAM_UPSTREAM {
         h2_dispatch_poller_event(w, ev);
+        return;
+    }
+    if kind == POLL_TAG_H3 {
+        h3_dispatch_poller_event(w, ev);
         return;
     }
     let conn_idx = (ev.tag >> 2) as i32;
@@ -422,6 +428,7 @@ fn calc_effective_poll_timeout_ms(
     var min_ms: i64 = timeout_ms;
     if !min_conn_deadline_ms(w, now_ns, min_ms) { return 0; }
     if !min_h2_stream_deadline_ms(w, now_ns, min_ms) { return 0; }
+    if !calc_h3_effective_poll_timeout_ms(w, now_ns, min_ms) { return 0; }
     return max(min_ms, 0);
 }
 
@@ -461,6 +468,7 @@ fn worker_step_once(
             stepped = core::add_sat_i64(stepped, 1);
         }
     }
+    stepped = core::add_sat_i64(stepped, h3_step_listeners(w, snap, dec, now_ns));
     return stepped as i32;
 }
 

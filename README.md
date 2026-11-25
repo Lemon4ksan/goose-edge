@@ -11,7 +11,7 @@ TLS certificate management across dedicated threads.
 | Thread role | Responsibility |
 | :--- | :--- |
 | Acceptors | Bind sockets with `net::tcp_listen` and dispatch packed FDs by `fnv1a_64(client_ip) % workers` over `core::SpscRing`. |
-| Dataplane workers | Run non-blocking HTTP/1.1 and SSE proxy state machines across `WorkerRuntime` and `RuntimeSnapshot`. |
+| Dataplane workers | Run non-blocking HTTP/1.1, HTTP/2 (`enable_h2`), HTTP/3/QUIC over UDP (`enable_h3`), WebSocket, and SSE proxy state machines across `WorkerRuntime` and `RuntimeSnapshot`. |
 | Coordinator | Process control commands, telemetry, health ticks, SPSC snapshot frames, `SIGHUP` reloads, and shutdown drains. |
 | Control server | Serve `/healthz`, `/metrics`, `/_lb/status`, and runtime mutation endpoints on a dedicated socket. |
 | ACME manager | Publish HTTP-01 challenges and swap SNI certificates through the coordinator when enabled. |
@@ -55,7 +55,12 @@ using the same atomic path as `POST /_lb/reload`. On shutdown signals,
 Configuration is a JSON document containing six top-level sections:
 
 - `listeners`: Array of listener entries (`name`, `bind_host`, `bind_port`,
-  `protocol`).
+  `protocol`, `enable_h2`, `enable_h3`). HTTPS listeners negotiate `h2` and
+  `http/1.1` over TLS 1.3 ALPN when `enable_h2` is true. Enabling `enable_h3`
+  binds a dual-stack UDP QUIC socket on the same port, adds
+  `Alt-Svc: h3=":<port>"`, and emits HTTP/3 `GOAWAY` on drain. With
+  `workers >= 2`, the coordinator binds each UDP socket once and assigns it to
+  worker `0` to prevent `EADDRINUSE` without `SO_REUSEPORT`.
 - `control`: Control plane settings (`bind_host`, `bind_port`, `bearer_token`).
 - `pools`: Backend pools (`name`, `policy` such as `round_robin` or
   `consistent_hash`, optional `hash_key_source`, `health_check`, `targets`).

@@ -1284,11 +1284,11 @@ fn parse_h2_upstream_head(
 }
 
 fn append_h2_proxy_policy_headers(
-    snap:        const state::RuntimeSnapshot&,
-    slot:        const ConnSlot&,
-    status_code: i32,
-    out_hdrs:    http::HeaderMap&,
-    out_arena:   http::OverflowArena&,
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+    status_code:  i32,
+    out_hdrs:     http::HeaderMap&,
+    out_arena:    http::OverflowArena&,
 ) -> bool {
     let via_name = resolve_via_name(snap);
     var via_val: u8[..48] = [];
@@ -1300,7 +1300,9 @@ fn append_h2_proxy_policy_headers(
         }
     }
     var altsvc: u8[..64] = [];
-    resolve_slot_altsvc_val(snap, slot, altsvc);
+    if listener_idx >= 0 && listener_idx < snap.listeners.len {
+        format_listener_altsvc_value(snap.listeners[listener_idx], altsvc);
+    }
     if !proxy::is_interim_1xx_status(status_code) && altsvc.len > 0 &&
        !http::has_header_spill(out_hdrs, out_arena, "alt-svc") {
         guard http::append_header_spill(out_hdrs, out_arena, "alt-svc", altsvc[..]) else {
@@ -1403,7 +1405,7 @@ fn emit_final_h2_stream_resp_head(
     }
     let stream .= w.h2_streams[stream_idx];
     let c_idx = stream.conn_idx;
-    guard append_h2_proxy_policy_headers(snap, slot, meta.status_code, out_hdrs, out_arena) else {
+    guard append_h2_proxy_policy_headers(snap, slot.listener_idx, meta.status_code, out_hdrs, out_arena) else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             TelemetryOutcomeFlag.PassiveFailure, now_ns,

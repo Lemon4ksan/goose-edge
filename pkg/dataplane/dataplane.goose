@@ -14,4 +14,5 @@ import .http1_frontend;
 import .proxy_core;
 import .conn_fsm;
 import .http2_frontend;
+import .http3_frontend;
 import .worker;

@@ -43,6 +43,7 @@ struct WorkerArgs {
     worker_id:         i32                = 0,
     num_listeners:     i32                = 1,
     accept_rings:      core::SpscRing[16] = [core::SpscRing { .. }; 16],
+    h3_udp_fds:        i64[16]            = [-1; 16],
     coord_ring:        core::SpscRing     = core::SpscRing { .. },
     stop_ring:         core::SpscRing     = core::SpscRing { .. },
     upstream_insecure: bool               = false,
@@ -73,6 +74,7 @@ struct GatewayHandles {
     num_listeners:       i32                    = 0,
     num_workers:         i32                    = 0,
     listener_fds:        i64[16]                = [-1; 16],
+    h3_udp_fds:          i64[16]                = [-1; 16],
     ctrl_fd:             i64                    = -1,
     accept_rings:        core::SpscRing[32][16] = [[core::SpscRing { .. }; 32]; 16],
     coord_rings:         core::SpscRing[32]     = [core::SpscRing { .. }; 32],
@@ -476,6 +478,7 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
         }
         total = core::add_sat_i64(total, 1) as i32;
     }
+    total = core::add_sat_i64(total, w.h3_active_conn_count) as i32;
     return total;
 }
 
@@ -532,10 +535,26 @@ inline fn handle_worker_drain_check(
     });
 }
 
+fn attach_pending_worker_h3_listeners(
+    w:    dataplane::WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+    args: WorkerArgs&,
+) {
+    for li in (config::MAX_LISTENERS as i64) {
+        if li >= snap.listeners.len { break; }
+        let ufd = args.h3_udp_fds[li];
+        if ufd <= 0 { continue; }
+        args.h3_udp_fds[li] = -1;
+        if !dataplane::worker_attach_h3_listener(w, snap, ufd, li as i32) {
+            net::tcp_close(ufd);
+        }
+    }
+}
+
 fn process_worker_coord_messages(
     w:       dataplane::WorkerRuntime&,
     snap:    state::RuntimeSnapshot&,
-    args:    const WorkerArgs&,
+    args:    WorkerArgs&,
     rx_tag:  u32&,
     rx_wire: u8[>..]&,
 ) {
@@ -546,6 +565,7 @@ fn process_worker_coord_messages(
         if rx_tag == state::SPSC_MSG_SNAPSHOT {
             if state::decode_runtime_snapshot(rx_wire[..], snap) {
                 dataplane::worker_reconcile_snapshot(w, snap);
+                attach_pending_worker_h3_listeners(w, snap, args);
             } else {
                 w.has_snapshot = false;
             }
@@ -595,24 +615,36 @@ fn flush_worker_telemetry(
     telem_buf.clear();
 }
 
+fn drain_unused_h3_udp_fds(args: WorkerArgs&) {
+    for li in (config::MAX_LISTENERS as i64) {
+        if args.h3_udp_fds[li] > 0 {
+            net::tcp_close(args.h3_udp_fds[li]);
+            args.h3_udp_fds[li] = -1;
+        }
+    }
+}
+
 thread_fn dataplane_worker_thread(args: WorkerArgs) {
+    var local_args = args;
     var snap = state::RuntimeSnapshot { .. };
     defer state::zeroize_runtime_snapshot(snap);
 
     var w = dataplane::WorkerRuntime { .. };
     var dec = dataplane::CoreDecision { .. };
     defer dataplane::reset_core_decision(dec);
-    guard dataplane::worker_init(w, args.worker_id) else {
-        drain_unused_accept_rings(args);
-        state::spsc_discard_framed_rx(args.coord_ring);
+    guard dataplane::worker_init(w, local_args.worker_id) else {
+        drain_unused_accept_rings(local_args);
+        drain_unused_h3_udp_fds(local_args);
+        state::spsc_discard_framed_rx(local_args.coord_ring);
         return;
     }
     defer {
-        drain_unused_accept_rings(args);
-        state::spsc_discard_framed_rx(args.coord_ring);
+        drain_unused_accept_rings(local_args);
+        drain_unused_h3_udp_fds(local_args);
+        state::spsc_discard_framed_rx(local_args.coord_ring);
         dataplane::worker_close(w);
     };
-    w.upstream_insecure_skip_verify = args.upstream_insecure;
+    w.upstream_insecure_skip_verify = local_args.upstream_insecure;
 
     var rx_tag:    u32                        = 0;
     var rx_wire:   u8[>..]                    = [];
@@ -620,9 +652,9 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
     var stop_val:  u64                        = 0;
     defer core::secure_zeroize_slice(rx_wire[..]);
 
-    while !core::spsc_pop(args.stop_ring, stop_val) {
-        accept_worker_connections(w, snap, args, 64);
-        process_worker_coord_messages(w, snap, args, rx_tag, rx_wire);
+    while !core::spsc_pop(local_args.stop_ring, stop_val) {
+        accept_worker_connections(w, snap, local_args, 64);
+        process_worker_coord_messages(w, snap, local_args, rx_tag, rx_wire);
         let step_ns = core::as_nanos(core::monotonic_now());
         let _ = dataplane::worker_step_once(w, snap, dec, WORKER_POLL_TIMEOUT_MS, step_ns);
         flush_worker_telemetry(w, telem_buf);
@@ -1120,6 +1152,10 @@ fn close_gateway_rings_and_sockets(gw: GatewayHandles&) {
         gw.ctrl_fd = -1;
     }
     for li in config::MAX_LISTENERS {
+        if gw.h3_udp_fds[li] > 0 {
+            net::tcp_close(gw.h3_udp_fds[li]);
+            gw.h3_udp_fds[li] = -1;
+        }
         for wi in config::MAX_WORKERS {
             core::spsc_close(gw.accept_rings[li][wi]);
         }
@@ -1196,6 +1232,15 @@ fn bind_gateway_sockets(cfg: const config::EdgeConfig&, gw: GatewayHandles&) -> 
             return false;
         }
         gw.listener_fds[li] = fd;
+        if l.protocol == config::ListenerProtocol.Https && l.enable_h3 {
+            let ufd = net::udp_open_dual(l.bind_host[..], l.bind_port, 0);
+            guard ufd > 0 else {
+                write_stderr("error: failed to bind dataplane HTTP/3 UDP listener socket\n");
+                return false;
+            }
+            let _ = net::tcp_set_nonblocking(ufd, true);
+            gw.h3_udp_fds[li] = ufd;
+        }
     }
     gw.ctrl_fd = control::listen_control_socket(cfg.control);
     guard gw.ctrl_fd > 0 else {
@@ -1218,6 +1263,10 @@ fn spawn_dataplane_workers(gw: GatewayHandles&) {
         for li in (config::MAX_LISTENERS as i64) {
             if li >= gw.num_listeners { break; }
             w_args.accept_rings[li] = gw.accept_rings[li][wi];
+            if wi == 0 && gw.h3_udp_fds[li] > 0 {
+                w_args.h3_udp_fds[li] = gw.h3_udp_fds[li];
+                gw.h3_udp_fds[li] = -1;
+            }
         }
         gw.worker_tids[wi] = thread_spawn(dataplane_worker_thread, w_args);
         gw.worker_spawned[wi] = true;
