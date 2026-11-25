@@ -457,9 +457,13 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
         if slot.stage == dataplane::ConnStage.KeepAliveIdle &&
            slot.client_rx.len == 0 &&
            slot.client_tx.len == 0 &&
-           slot.upstream_fd < 0 {
-            continue;
-        }
+           slot.upstream_fd < 0 &&
+           (!slot.has_client_tls ||
+            (slot.client_tls_rx.len == 0 &&
+             slot.client_tls_tx.len == 0 &&
+             tls::tls_endpoint_pending_wire(slot.client_tls) == 0)) {
+               continue;
+           }
         if slot.stage == dataplane::ConnStage.H2Multiplex &&
            !dataplane::h2_conn_has_active_streams(w, i as i32) &&
            slot.h2_tx_bytes == 0 &&

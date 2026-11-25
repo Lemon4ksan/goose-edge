@@ -1042,11 +1042,13 @@ fn read_tls_app_into_rx(
 }
 
 fn pump_tls_feed_loop(
-    fd:       i64,
-    ep:       tls::TlsEndpoint&,
-    tls_rx:   u8[..16384]&,
-    eof_flag: bool&,
+    fd:          i64,
+    ep:          tls::TlsEndpoint&,
+    tls_rx:      u8[..16384]&,
+    eof_flag:    bool&,
+    out_stalled: bool&,
 ) -> bool {
+    out_stalled = false;
     for _ in 4 {
         if core::sub_sat_i64(tls_rx.cap, tls_rx.len) > 0 && !eof_flag {
             guard pump_plain_side_rx(fd, tls_rx, eof_flag) else { return false; };
@@ -1058,6 +1060,7 @@ fn pump_tls_feed_loop(
         }
         guard is_tls_rx_recoverable(fst) else { return false; };
         if fed == 0 {
+            out_stalled = true;
             return true;
         }
     }
@@ -1073,14 +1076,15 @@ fn pump_tls_side_rx(
     eof_flag: bool&,
     more_in:  bool&,
 ) -> bool {
-    guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag) else { return false; };
+    var feed_stalled = false;
+    guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag, feed_stalled) else { return false; };
     guard drain_tls_to_wire_buf(ep, tls_tx) else { return false; };
     if !tls::tls_endpoint_is_established(ep) {
-        more_in = tls_rx.len > 0;
+        more_in = tls_rx.len > 0 && !feed_stalled;
         return true;
     }
     guard read_tls_app_into_rx(ep, app_rx, eof_flag, more_in) else { return false; };
-    if tls_rx.len > 0 {
+    if tls_rx.len > 0 && !feed_stalled {
         more_in = true;
     }
     return true;
@@ -2547,7 +2551,6 @@ inline fn stage_pumps_upstream_rx(stage: ConnStage) -> bool {
 fn tls_side_has_pending_local_work(
     ep:        const tls::TlsEndpoint&,
     app_rx:    const u8[..16384]&,
-    tls_rx:    const u8[..16384]&,
     tls_tx:    const u8[..20480]&,
     more_in:   bool,
     rx_policy: TlsRxPumpPolicy,
@@ -2556,7 +2559,7 @@ fn tls_side_has_pending_local_work(
         return true;
     }
     guard rx_policy == TlsRxPumpPolicy.PumpRxAllowed else { return false; };
-    return app_rx.len < app_rx.cap && (more_in || tls_rx.len > 0);
+    return app_rx.len < app_rx.cap && more_in;
 }
 
 fn slot_tls_has_pending_local_work(slot: const ConnSlot&) -> bool {
@@ -2567,7 +2570,7 @@ fn slot_tls_has_pending_local_work(slot: const ConnSlot&) -> bool {
             TlsRxPumpPolicy.PumpRxSkipped
         };
         if tls_side_has_pending_local_work(
-            slot.client_tls, slot.client_rx, slot.client_tls_rx, slot.client_tls_tx,
+            slot.client_tls, slot.client_rx, slot.client_tls_tx,
             slot.client_tls_more_in, c_pol,
         ) {
             return true;
@@ -2580,7 +2583,7 @@ fn slot_tls_has_pending_local_work(slot: const ConnSlot&) -> bool {
         TlsRxPumpPolicy.PumpRxSkipped
     };
     return tls_side_has_pending_local_work(
-        slot.upstream_tls, slot.upstream_rx, slot.upstream_tls_rx, slot.upstream_tls_tx,
+        slot.upstream_tls, slot.upstream_rx, slot.upstream_tls_tx,
         slot.upstream_tls_more_in, u_pol,
     );
 }
