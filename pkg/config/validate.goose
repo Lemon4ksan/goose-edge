@@ -143,6 +143,36 @@ fn validate_pool_targets(targets: const TargetConfig[:]) -> bool {
     return true;
 }
 
+fn is_valid_discovery_host(host: const u8[:]) -> bool {
+    guard host.len > 0 && host.len <= 128 else { return false; }
+    for b in host {
+        guard core::is_ascii_vchar(b) &&
+            b != '/' && b != '?' && b != '#' && b != '\\' && b != '@' && b != ',' else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn validate_dns_discovery(disc: const DnsDiscoveryConfig&) -> bool {
+    if !disc.enabled { return true; }
+    guard is_valid_discovery_host(disc.hostname[..]) else { return false; }
+    guard disc.port > 0 else { return false; }
+    guard disc.interval_ms >= MIN_DNS_DISCOVERY_INTERVAL_MS &&
+        disc.interval_ms <= MAX_DNS_DISCOVERY_INTERVAL_MS else {
+        return false;
+    }
+    guard disc.weight >= MIN_DNS_DISCOVERY_WEIGHT &&
+        disc.weight <= MAX_DNS_DISCOVERY_WEIGHT else {
+        return false;
+    }
+    guard disc.sni_host.len <= 128 else { return false; }
+    if disc.sni_host.len > 0 {
+        guard is_valid_discovery_host(disc.sni_host[..]) else { return false; }
+    }
+    return true;
+}
+
 fn validate_pool(pool: const PoolConfig&) -> bool {
     guard pool.name.len > 0 && pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else {
         return false;
@@ -159,6 +189,10 @@ fn validate_pool(pool: const PoolConfig&) -> bool {
         return false;
     }
     guard validate_pool_health_check(pool.health_check) else { return false; }
+    if pool.discovery.enabled {
+        guard validate_dns_discovery(pool.discovery) else { return false; }
+        return pool.targets.len == 0 || validate_pool_targets(pool.targets[..]);
+    }
     return validate_pool_targets(pool.targets[..]);
 }
 

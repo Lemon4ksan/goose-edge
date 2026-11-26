@@ -25,6 +25,9 @@ const FD_PACK_MASK:             u64 = 0x0000FFFFFFFFFFFF;
 const DRAIN_SEQ_TAG_BIT:        u64 = 0x1000000000000000;
 const SNAPSHOT_SEND_RETRIES:    i32 = 200;
 const ACCESS_LOG_POLL_BATCH:    i64 = 64;
+const DNS_POLL_CHUNK_MS:        i64 = 25;
+const DNS_UPDATE_DRAIN_BATCH:   i64 = 64;
+const DNS_QPUT_MAX_RETRIES:     i64 = 20;
 
 struct CliArgs {
     show_help:    bool      = false,
@@ -68,6 +71,24 @@ struct AcmeThreadArgs {
     ack_ring:  core::SpscRing     = core::SpscRing { .. },
 }
 
+struct DnsPoolSpec {
+    pool_name:   u8[..64]  = [],
+    hostname:    u8[..128] = [],
+    port:        u16       = 0,
+    interval_ms: u64       = 5000,
+    weight:      u16       = 1,
+    use_tls:     bool      = false,
+    sni_host:    u8[..128] = [],
+}
+
+struct DnsDiscoverySync {
+    specs: DnsPoolSpec[..16] = [],
+}
+
+struct DnsThreadArgs {
+    stop_ring: core::SpscRing = core::SpscRing { .. },
+}
+
 struct GatewayControlExec {
     draining:    bool = false,
     next_req_id: u64  = 1,
@@ -90,6 +111,7 @@ struct GatewayHandles {
     ctrl_exit_ring:      core::SpscRing         = core::SpscRing { .. },
     acme_stop_ring:      core::SpscRing         = core::SpscRing { .. },
     acme_ack_ring:       core::SpscRing         = core::SpscRing { .. },
+    dns_stop_ring:       core::SpscRing         = core::SpscRing { .. },
     acceptor_tids:       i64[16]                = [0; 16],
     acceptor_spawned:    bool[16]               = [false; 16],
     worker_tids:         i64[32]                = [0; 32],
@@ -98,6 +120,8 @@ struct GatewayHandles {
     ctrl_spawned:        bool                   = false,
     acme_tid:            i64                    = 0,
     acme_spawned:        bool                   = false,
+    dns_tid:             i64                    = 0,
+    dns_spawned:         bool                   = false,
 }
 
 var g_ctrl_exit_ring: core::SpscRing = core::SpscRing { .. };
@@ -398,6 +422,109 @@ thread_fn acme_manager_thread(args: AcmeThreadArgs) {
     defer sess.close();
     var bridge = GatewayAcmeBridge { ack_ring: args.ack_ring };
     let _ = acme_mgr::run_acme_renewal_loop(args.acme_cfg, sess, bridge, gateway_acme_should_stop);
+}
+
+// ---- Background DNS A/AAAA Target Discovery Thread -------------------------
+
+inline fn dns_should_stop(stop_ring: const core::SpscRing&) -> bool {
+    return core::spsc_count(stop_ring) > 0 || net::shutdown_requested();
+}
+
+fn build_dns_discovery_sync(st: const state::CoordinatorState&) -> DnsDiscoverySync {
+    var sync = DnsDiscoverySync { .. };
+    for &p in st.pools {
+        guard p.discovery.enabled else { continue; }
+        let spec = DnsPoolSpec {
+            pool_name:   p.name,
+            hostname:    p.discovery.hostname,
+            port:        p.discovery.port,
+            interval_ms: p.discovery.interval_ms,
+            weight:      p.discovery.weight,
+            use_tls:     p.discovery.use_tls,
+            sni_host:    p.discovery.sni_host,
+        };
+        if !sync.specs.try_push(spec) { break; }
+    }
+    return sync;
+}
+
+fn poll_latest_dns_sync(
+    active_sync:     DnsDiscoverySync&,
+    needs_immediate: bool[16]&,
+) {
+    var got_any = false;
+    for _ in 16 {
+        let next_sync, ok = qpoll<DnsDiscoverySync>();
+        if !ok { break; }
+        active_sync = next_sync;
+        got_any = true;
+    }
+    guard got_any else { return; }
+    for i in 16 {
+        needs_immediate[i] = true;
+    }
+}
+
+fn push_dns_update_bounded(
+    stop_ring: const core::SpscRing&,
+    upd:       const state::DnsDiscoveryUpdate&,
+) -> bool {
+    for _ in DNS_QPUT_MAX_RETRIES {
+        if qput(upd) {
+            return true;
+        }
+        if dns_should_stop(stop_ring) {
+            return false;
+        }
+        sleep_ms(5);
+    }
+    return false;
+}
+
+fn resolve_and_push_dns_spec(
+    stop_ring: const core::SpscRing&,
+    spec:      const DnsPoolSpec&,
+) {
+    var ips: u8[..64][..16] = [];
+    guard net::resolve_host_ips(spec.hostname[..], ips, net::IpFamily.Auto) else { return; }
+    let upd = state::DnsDiscoveryUpdate {
+        pool_name: spec.pool_name,
+        ips:       ips,
+        port:      spec.port,
+        weight:    spec.weight,
+        use_tls:   spec.use_tls,
+        sni_host:  spec.sni_host,
+    };
+    let _ = push_dns_update_bounded(stop_ring, upd);
+}
+
+fn step_dns_discovery_specs(
+    stop_ring:       const core::SpscRing&,
+    active_sync:     const DnsDiscoverySync&,
+    needs_immediate: bool[16]&,
+    next_due_ms:     u64[16]&,
+) {
+    for i in active_sync.specs.len {
+        if dns_should_stop(stop_ring) { return; }
+        let now_ms = core::as_nanos(core::monotonic_now()) / 1000000;
+        guard needs_immediate[i] || now_ms >= next_due_ms[i] else { continue; }
+        needs_immediate[i] = false;
+        resolve_and_push_dns_spec(stop_ring, active_sync.specs[i]);
+        let done_ms = core::as_nanos(core::monotonic_now()) / 1000000;
+        next_due_ms[i] = core::add_sat_u64(done_ms, active_sync.specs[i].interval_ms);
+    }
+}
+
+thread_fn dns_discovery_thread(args: DnsThreadArgs) {
+    var active_sync = DnsDiscoverySync { .. };
+    var needs_immediate: bool[16] = [true; 16];
+    var next_due_ms:     u64[16]  = [0; 16];
+    while !dns_should_stop(args.stop_ring) {
+        poll_latest_dns_sync(active_sync, needs_immediate);
+        step_dns_discovery_specs(args.stop_ring, active_sync, needs_immediate, next_due_ms);
+        if dns_should_stop(args.stop_ring) { break; }
+        sleep_ms(DNS_POLL_CHUNK_MS);
+    }
 }
 
 // ---- Acceptor & Multiplexed Dataplane Worker Threads -----------------------
@@ -1013,6 +1140,40 @@ fn revert_scalar_cmd_mutation(
     return true;
 }
 
+fn is_dns_update_matching_pool(
+    st:  const state::CoordinatorState&,
+    upd: const state::DnsDiscoveryUpdate&,
+) -> bool {
+    let p_idx = state::find_pool_index(st, upd.pool_name[..]);
+    guard p_idx >= 0 && p_idx < st.pools.len else { return false; }
+    let d .= st.pools[p_idx].discovery;
+    return d.enabled &&
+        d.port == upd.port &&
+        d.weight == upd.weight &&
+        d.use_tls == upd.use_tls &&
+        d.sni_host[..] == upd.sni_host[..];
+}
+
+fn drain_stale_dns_updates() {
+    for _ in DNS_UPDATE_DRAIN_BATCH {
+        let _, ok = qpoll<state::DnsDiscoveryUpdate>();
+        if !ok { break; }
+    }
+}
+
+fn drain_coordinator_dns_updates(st: state::CoordinatorState&) -> bool {
+    var any_changed = false;
+    for _ in DNS_UPDATE_DRAIN_BATCH {
+        let upd, has_upd = qpoll<state::DnsDiscoveryUpdate>();
+        if !has_upd { break; }
+        guard is_dns_update_matching_pool(st, upd) else { continue; }
+        if state::sync_discovered_pool_targets(st, upd) {
+            any_changed = true;
+        }
+    }
+    return any_changed;
+}
+
 fn process_single_control_cmd(
     st:              state::CoordinatorState&,
     snap:            state::RuntimeSnapshot&,
@@ -1036,6 +1197,10 @@ fn process_single_control_cmd(
     let mark = capture_cmd_rollback(st, cmd);
     let snap_dirty = state::apply_control_cmd(st, cmd, live_conns, now_sec, reply);
     if snap_dirty {
+        if cmd.op == state::ControlOp.ReloadConfig {
+            drain_stale_dns_updates();
+            let _ = qput(build_dns_discovery_sync(st));
+        }
         if !broadcast_snapshot_to_workers(st, snap, gw) {
             write_stderr("error: failed to broadcast runtime snapshot to workers\n");
             if !revert_scalar_cmd_mutation(st, cmd, mark) {
@@ -1121,6 +1286,8 @@ fn process_sighup_reload(
         write_stderr("error: failed to reload configuration on SIGHUP\n");
         return true;
     }
+    drain_stale_dns_updates();
+    let _ = qput(build_dns_discovery_sync(st));
     if !broadcast_snapshot_to_workers(st, snap, gw) {
         write_stderr("error: failed to broadcast runtime snapshot after SIGHUP reload\n");
         need_snap_retry = true;
@@ -1166,6 +1333,9 @@ fn signal_workers_and_services_stop(gw: GatewayHandles&) {
     if gw.acme_spawned && gw.acme_stop_ring.is_open {
         let _ = core::spsc_push(gw.acme_stop_ring, 1);
     }
+    if gw.dns_spawned && gw.dns_stop_ring.is_open {
+        let _ = core::spsc_push(gw.dns_stop_ring, 1);
+    }
 }
 
 fn join_workers_and_services(gw: GatewayHandles&) {
@@ -1183,6 +1353,10 @@ fn join_workers_and_services(gw: GatewayHandles&) {
     if gw.acme_spawned {
         let _ = thread_wait(gw.acme_tid);
         gw.acme_spawned = false;
+    }
+    if gw.dns_spawned {
+        let _ = thread_wait(gw.dns_tid);
+        gw.dns_spawned = false;
     }
 }
 
@@ -1224,9 +1398,21 @@ fn drain_leftover_control_and_acme() {
     }
 }
 
+fn drain_leftover_dns_queues() {
+    for _ in 64 {
+        let _, ok_s = qpoll<DnsDiscoverySync>();
+        if !ok_s { break; }
+    }
+    for _ in 256 {
+        let _, ok_u = qpoll<state::DnsDiscoveryUpdate>();
+        if !ok_u { break; }
+    }
+}
+
 fn drain_leftover_process_queues() {
     drain_leftover_telemetry_and_acks();
     drain_leftover_control_and_acme();
+    drain_leftover_dns_queues();
 }
 
 fn close_gateway_rings_and_sockets(gw: GatewayHandles&) {
@@ -1251,6 +1437,7 @@ fn close_gateway_rings_and_sockets(gw: GatewayHandles&) {
     core::spsc_close(gw.ctrl_exit_ring);
     core::spsc_close(gw.acme_stop_ring);
     core::spsc_close(gw.acme_ack_ring);
+    core::spsc_close(gw.dns_stop_ring);
 }
 
 fn shutdown_gateway_immediate(
@@ -1294,10 +1481,12 @@ fn init_worker_and_service_rings(gw: GatewayHandles&) -> bool {
     var ctrl_ex, ok_ce = core::spsc_init(STOP_RING_CAP);
     var ac_stop, ok_as = core::spsc_init(STOP_RING_CAP);
     var ac_ack, ok_aa = core::spsc_init(16);
-    guard ok_ce && ok_as && ok_aa else { return false; }
+    var dns_stop, ok_ds = core::spsc_init(STOP_RING_CAP);
+    guard ok_ce && ok_as && ok_aa && ok_ds else { return false; }
     gw.ctrl_exit_ring = ctrl_ex;
     gw.acme_stop_ring = ac_stop;
     gw.acme_ack_ring = ac_ack;
+    gw.dns_stop_ring = dns_stop;
     return true;
 }
 
@@ -1397,6 +1586,11 @@ fn spawn_gateway_workers_and_acceptors(
         });
         gw.acme_spawned = true;
     }
+
+    gw.dns_tid = thread_spawn(dns_discovery_thread, DnsThreadArgs {
+        stop_ring: gw.dns_stop_ring,
+    });
+    gw.dns_spawned = true;
 }
 
 fn boot_gateway(
@@ -1426,6 +1620,8 @@ fn boot_gateway(
     guard bind_gateway_sockets(cfg, gw) else { return false; }
     guard init_gateway_rings(gw) else { return false; }
     guard broadcast_snapshot_to_workers(st, snap, gw) else { return false; }
+    drain_leftover_dns_queues();
+    let _ = qput(build_dns_discovery_sync(st));
     spawn_gateway_workers_and_acceptors(cfg, gw);
     return true;
 }
@@ -1454,6 +1650,9 @@ fn step_gateway_coordinator_tick(
     }
     if process_coordinator_control_cmds(st, snap, gw, drain_seq, need_snap_retry, now_sec) {
         did_work = true;
+    }
+    if drain_coordinator_dns_updates(st) {
+        need_snap = true;
     }
     if state::step_coordinator_health(st, now_ms) {
         need_snap = true;

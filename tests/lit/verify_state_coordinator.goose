@@ -1068,6 +1068,211 @@ fn test_access_log_filtering_and_ndjson() {
     test_access_log_ndjson_roundtrip();
 }
 
+fn make_ip_slice(list: const u8[:][:]) -> u8[..64][..16] {
+    var out: u8[..64][..16] = [];
+    for s in list {
+        var entry: u8[..64] = [];
+        assert(entry.try_set(s));
+        assert(out.try_push(entry));
+    }
+    return out;
+}
+
+fn make_dns_update(
+    pool_name: const u8[:],
+    raw_ips:   const u8[:][:],
+    port:      u16,
+    weight:    u16,
+    use_tls:   bool,
+    sni_host:  const u8[:],
+) -> state::DnsDiscoveryUpdate {
+    var upd = state::DnsDiscoveryUpdate {
+        ips:     make_ip_slice(raw_ips),
+        port:    port,
+        weight:  weight,
+        use_tls: use_tls,
+        ..
+    };
+    assert(upd.pool_name.try_set(pool_name));
+    assert(upd.sni_host.try_set(sni_host));
+    return upd;
+}
+
+fn test_dns_discovery_sync_basic(st: state::CoordinatorState&) {
+    // 1. Initial add from empty pool
+    let ips_1: const u8[:][1] = ["10.0.0.1"];
+    let upd1 = make_dns_update("disc-pool", ips_1[..], 8081, 5, true, "svc.internal");
+    assert(state::sync_discovered_pool_targets(st, upd1));
+    assert(st.config_version == 2);
+    let p .= st.pools[0];
+    assert(p.cluster.targets.len == 1 && p.target_ids.len == 1 && p.target_stats.len == 1);
+    assert(p.health_checker.slots.len == 1);
+    assert(p.target_ids[0][..] == "dns:10.0.0.1");
+    assert(p.cluster.targets[0].host[..] == "10.0.0.1");
+    assert(p.cluster.targets[0].port == 8081 && p.cluster.targets[0].weight == 5);
+    assert(p.cluster.targets[0].use_tls && p.cluster.targets[0].sni_host[..] == "svc.internal");
+
+    // 2. Idempotent no-op (with duplicate IP in update) must NOT bump config_version
+    let ips_dup: const u8[:][2] = ["10.0.0.1", "10.0.0.1"];
+    let upd_dup = make_dns_update(
+        "disc-pool", ips_dup[..], 8081, 5, true, "svc.internal",
+    );
+    assert(!state::sync_discovered_pool_targets(st, upd_dup));
+    assert(st.config_version == 2);
+
+    // 3. Scale-up to multiple IPs (IPv4 + IPv6) preserves existing target stats/health
+    let tb0 = state::TelemetryBatch {
+        worker_id:             0,
+        pool_idx:              0,
+        target_idx:            0,
+        requests_delta:        11,
+        active_conns_snapshot: 2,
+        last_rtt_us:           150,
+        ..
+    };
+    state::apply_telemetry_batch(st, tb0, 5001);
+    let ips_up: const u8[:][3] = ["10.0.0.1", "10.0.0.2", "::1"];
+    let upd_up = make_dns_update(
+        "disc-pool", ips_up[..], 8081, 5, true, "svc.internal",
+    );
+    assert(state::sync_discovered_pool_targets(st, upd_up));
+    assert(st.config_version == 3);
+    assert(p.cluster.targets.len == 3 && p.health_checker.slots.len == 3);
+    assert(p.target_ids[1][..] == "dns:10.0.0.2" && p.target_ids[2][..] == "dns:::1");
+    assert(p.target_stats[0].requests_total == 11 && p.target_stats[0].last_rtt_us == 150);
+
+    // 4. Reordered identical IPs are a no-op
+    let ips_reord: const u8[:][3] = ["::1", "10.0.0.2", "10.0.0.1"];
+    let upd_reord = make_dns_update(
+        "disc-pool", ips_reord[..], 8081, 5, true, "svc.internal",
+    );
+    assert(!state::sync_discovered_pool_targets(st, upd_reord));
+    assert(st.config_version == 3);
+
+    // 5. Scale-down removes stale IPs while keeping remaining target's stats and probe index consistent
+    let tb1 = state::TelemetryBatch {
+        worker_id:             0,
+        pool_idx:              0,
+        target_idx:            1,
+        requests_delta:        42,
+        active_conns_snapshot: 3,
+        last_rtt_us:           250,
+        ..
+    };
+    state::apply_telemetry_batch(st, tb1, 5002);
+    let ips_down: const u8[:][1] = ["10.0.0.2"];
+    let upd_down = make_dns_update("disc-pool", ips_down[..], 8081, 5, true, "svc.internal");
+    assert(state::sync_discovered_pool_targets(st, upd_down));
+    assert(st.config_version == 4);
+    assert(p.cluster.targets.len == 1 && p.target_ids.len == 1 && p.target_stats.len == 1);
+    assert(p.health_checker.slots.len == 1 && p.health_checker.slots[0].target_idx == 0);
+    assert(p.target_ids[0][..] == "dns:10.0.0.2");
+    assert(p.target_stats[0].requests_total == 42 && p.target_stats[0].last_rtt_us == 250);
+    assert(p.target_stats[0].active_conns == 3 && p.stats.active_conns == 3);
+
+    // 6. Empty DNS fail-safe preserves live targets without bumping version
+    var upd_empty = state::DnsDiscoveryUpdate { port: 8081, weight: 5, use_tls: true, .. };
+    assert(upd_empty.pool_name.try_set("disc-pool"));
+    assert(upd_empty.sni_host.try_set("svc.internal"));
+    assert(!state::sync_discovered_pool_targets(st, upd_empty));
+    assert(st.config_version == 4 && p.cluster.targets.len == 1);
+
+    // 7. Unknown pool is ignored
+    let ips_miss: const u8[:][1] = ["10.0.0.9"];
+    let upd_missing = make_dns_update("no-such-pool", ips_miss[..], 8081, 5, false, "");
+    assert(!state::sync_discovered_pool_targets(st, upd_missing));
+    assert(st.config_version == 4);
+}
+
+fn test_dns_discovery_sync_mixed_and_cap() {
+    var cfg_json: u8[>..] = [];
+    cfg_json.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    cfg_json.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    cfg_json.append("\"pools\":[{\"name\":\"mixed\",\"discovery\":{\"enabled\":true,");
+    cfg_json.append("\"hostname\":\"svc.internal\",\"port\":9001,\"interval_ms\":1000},");
+    cfg_json.append("\"targets\":[{\"id\":\"static-1\",\"host\":\"127.0.0.1\",\"port\":19001}]}],");
+    cfg_json.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"mixed\"}]}");
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(cfg_json[..], cfg) && config::validate_config(cfg));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 6000, st));
+    assert(st.pools[0].discovery.enabled);
+
+    // Sync adds DNS targets alongside static-1, leaving static-1 untouched
+    let ips_m1: const u8[:][2] = ["10.1.0.1", "10.1.0.2"];
+    let upd1 = make_dns_update("mixed", ips_m1[..], 9001, 1, false, "");
+    assert(state::sync_discovered_pool_targets(st, upd1));
+    assert(st.pools[0].cluster.targets.len == 3);
+    assert(st.pools[0].target_ids[0][..] == "static-1");
+    assert(st.pools[0].target_ids[1][..] == "dns:10.1.0.1");
+    assert(st.pools[0].target_ids[2][..] == "dns:10.1.0.2");
+
+    // Port change replaces DNS targets while preserving static-1
+    let ips_m2: const u8[:][1] = ["10.1.0.1"];
+    let upd_port = make_dns_update("mixed", ips_m2[..], 9002, 1, false, "");
+    assert(state::sync_discovered_pool_targets(st, upd_port));
+    assert(st.pools[0].cluster.targets.len == 2);
+    assert(st.pools[0].target_ids[0][..] == "static-1");
+    assert(st.pools[0].target_ids[1][..] == "dns:10.1.0.1");
+    assert(st.pools[0].cluster.targets[1].port == 9002);
+
+    // Capacity cap: 1 static + 16 DNS IPs caps cleanly at MAX_TARGETS_PER_POOL (16)
+    var ips16: u8[..64][..16] = [];
+    for idx in 16 {
+        var ip: u8[..64] = [];
+        assert(ip.try_set("10.2.0."));
+        (idx + 1).format_i64_dec(ip);
+        assert(ips16.try_push(ip));
+    }
+    var upd_cap = state::DnsDiscoveryUpdate {
+        ips:    ips16,
+        port:   9002,
+        weight: 1,
+        ..
+    };
+    assert(upd_cap.pool_name.try_set("mixed"));
+    assert(state::sync_discovered_pool_targets(st, upd_cap));
+    assert(st.pools[0].cluster.targets.len == config::MAX_TARGETS_PER_POOL);
+    assert(st.pools[0].target_ids[0][..] == "static-1");
+}
+
+fn test_dns_discovery_sync() {
+    var cfg_json: u8[>..] = [];
+    cfg_json.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    cfg_json.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    cfg_json.append("\"pools\":[{\"name\":\"disc-pool\",\"discovery\":{\"enabled\":true,");
+    cfg_json.append("\"hostname\":\"backend.internal\",\"port\":8081,\"interval_ms\":1000,");
+    cfg_json.append("\"weight\":5,\"use_tls\":true,\"sni_host\":\"svc.internal\"},\"targets\":[]}],");
+    cfg_json.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"disc-pool\"}]}");
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(cfg_json[..], cfg) && config::validate_config(cfg));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 5000, st));
+    assert(st.pools[0].discovery.enabled && st.pools[0].cluster.targets.len == 0);
+
+    // ReloadConfig with empty-target discovery pool keeps discovery config & builds empty-target snapshot
+    var reply = state::ControlReply { .. };
+    var reload_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(reload_cmd.config_json.try_set(cfg_json[..]));
+    assert(state::apply_control_cmd(st, reload_cmd, 0, 5000, reply));
+    assert(reply.status_code == 200 && st.pools[0].discovery.enabled);
+    st.config_version = 1;
+
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    assert(state::build_runtime_snapshot(st, snap));
+    assert(snap.pools[0].cluster.targets.len == 0);
+
+    test_dns_discovery_sync_basic(st);
+    test_dns_discovery_sync_mixed_and_cap();
+}
+
 fn main() {
     test_spsc_framed_messaging();
     test_spsc_slab_pool_discard_and_capacity();
@@ -1076,5 +1281,6 @@ fn main() {
     test_disk_certs_and_snapshot_default_cert();
     test_sni_trailing_dot_and_capacity_rollback();
     test_access_log_filtering_and_ndjson();
+    test_dns_discovery_sync();
     print("EDGE_STATE_OK\n");
 }

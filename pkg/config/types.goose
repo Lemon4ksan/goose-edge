@@ -6,23 +6,27 @@ namespace config;
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 
-const MAX_LISTENERS:              i64 = 16;
-const MAX_SNI_CERTS:              i64 = 32;
-const MAX_ALPN_PROTOCOLS:         i64 = 4;
-const MAX_ACME_DOMAINS:           i64 = 32;
-const MAX_POOLS:                  i64 = 16;
-const MAX_TARGETS_PER_POOL:       i64 = 16;
-const MAX_ROUTES:                 i64 = 64;
-const MIN_CONTROL_TOKEN_LEN:      i64 = 16;
-const MIN_WORKERS:                i32 = 1;
-const MAX_WORKERS:                i32 = 32;
-const MAX_CONNS_PER_WORKER_LIMIT: i32 = 65536;
-const MAX_HEADER_BYTES_LIMIT:     i64 = 8192;
-const MAX_RETRY_CONNECT_FAIL:     u8  = 2;
-const MIN_ACME_RENEW_DAYS:        u32 = 1;
-const MAX_ACME_RENEW_DAYS:        u32 = 89;
-const MAX_ACME_CONTACT_LEN:       i64 = 128;
-const MAX_DOMAIN_NAME_LEN:        i64 = 253;
+const MAX_LISTENERS:                 i64 = 16;
+const MAX_SNI_CERTS:                 i64 = 32;
+const MAX_ALPN_PROTOCOLS:            i64 = 4;
+const MAX_ACME_DOMAINS:              i64 = 32;
+const MAX_POOLS:                     i64 = 16;
+const MAX_TARGETS_PER_POOL:          i64 = 16;
+const MAX_ROUTES:                    i64 = 64;
+const MIN_CONTROL_TOKEN_LEN:         i64 = 16;
+const MIN_WORKERS:                   i32 = 1;
+const MAX_WORKERS:                   i32 = 32;
+const MAX_CONNS_PER_WORKER_LIMIT:    i32 = 65536;
+const MAX_HEADER_BYTES_LIMIT:        i64 = 8192;
+const MAX_RETRY_CONNECT_FAIL:        u8  = 2;
+const MIN_ACME_RENEW_DAYS:           u32 = 1;
+const MAX_ACME_RENEW_DAYS:           u32 = 89;
+const MAX_ACME_CONTACT_LEN:          i64 = 128;
+const MAX_DOMAIN_NAME_LEN:           i64 = 253;
+const MIN_DNS_DISCOVERY_INTERVAL_MS: u64 = 500;
+const MAX_DNS_DISCOVERY_INTERVAL_MS: u64 = 300000;
+const MIN_DNS_DISCOVERY_WEIGHT:      u16 = 1;
+const MAX_DNS_DISCOVERY_WEIGHT:      u16 = 1000;
 
 enum ListenerProtocol {
     Http,
@@ -110,6 +114,16 @@ struct TargetConfig {
     sni_host: u8[..128] = [],
 }
 
+struct DnsDiscoveryConfig {
+    enabled:     bool      = false,
+    hostname:    u8[..128] = [],
+    port:        u16       = 0,
+    interval_ms: u64       = 5000,
+    weight:      u16       = 1,
+    use_tls:     bool      = false,
+    sni_host:    u8[..128] = [],
+}
+
 struct PoolConfig {
     name:                 u8[..64]           = [],
     policy:               proxy::LbPolicy    = proxy::LbPolicy.RoundRobin,
@@ -118,6 +132,7 @@ struct PoolConfig {
     max_conns_per_target: i32                = 256,
     timeouts:             PoolTimeouts       = PoolTimeouts { .. },
     health_check:         HealthCheckConfig  = HealthCheckConfig { .. },
+    discovery:            DnsDiscoveryConfig = DnsDiscoveryConfig { .. },
     targets:              TargetConfig[..16] = [],
 }
 

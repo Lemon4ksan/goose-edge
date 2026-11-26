@@ -479,6 +479,62 @@ inline fn parse_targets_arr(r: json::Reader&, pool: PoolConfig&, had_err: bool&)
     };
 }
 
+// Parses a pool `discovery` JSON configuration object into `disc`.
+//
+// Example:
+//   r = `{"enabled":true,"hostname":"api.internal","port":8080}`
+//   returns: had_err = false, disc.enabled = true, disc.port = 8080
+inline fn parse_dns_discovery(r: json::Reader&, disc: DnsDiscoveryConfig&, had_err: bool&) {
+    guard json::peek(r) == '{' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    json::each_member(r) { key =>
+        if key == "enabled" {
+            disc.enabled = read_json_bool_val(r, had_err);
+        } else if key == "hostname" {
+            read_json_str(r, disc.hostname, had_err);
+        } else if key == "port" {
+            disc.port = read_json_i64_bounded(r, 0, 65535, had_err) as! u16;
+        } else if key == "interval_ms" {
+            disc.interval_ms = read_json_i64_bounded(r, 0, 86400000, had_err) as! u64;
+        } else if key == "weight" {
+            disc.weight = read_json_i64_bounded(r, 0, 65535, had_err) as! u16;
+        } else if key == "use_tls" {
+            disc.use_tls = read_json_bool_val(r, had_err);
+        } else if key == "sni_host" {
+            read_json_str(r, disc.sni_host, had_err);
+        } else {
+            json::skip(r);
+        }
+    };
+}
+
+// Parses a pool `policy` JSON string value into `pool.policy`.
+//
+// Example:
+//   r = `"round_robin"`
+//   returns: had_err = false, pool.policy = RoundRobin
+inline fn parse_pool_policy(r: json::Reader&, pool: PoolConfig&, had_err: bool&) {
+    var p_buf: u8[..32] = [];
+    read_json_str(r, p_buf, had_err);
+    let pol, ok = parse_lb_policy(p_buf[..]);
+    if ok { pool.policy = pol; } else { had_err = true; }
+}
+
+// Parses a pool `hash_key_source` JSON string value into `pool.hash_key`.
+//
+// Example:
+//   r = `"header:X-Tenant-Id"`
+//   returns: had_err = false, pool.hash_key.kind = Header
+inline fn parse_pool_hash_key(r: json::Reader&, pool: PoolConfig&, had_err: bool&) {
+    var hk_buf: u8[..160] = [];
+    read_json_str(r, hk_buf, had_err);
+    let spec, ok = parse_hash_key_source(hk_buf[..]);
+    if ok { pool.hash_key = spec; } else { had_err = true; }
+}
+
 // Parses a single upstream pool JSON object member `key` into `pool`.
 //
 // Example:
@@ -493,15 +549,9 @@ inline fn parse_pool_member(
     if key == "name" {
         read_json_str(r, pool.name, had_err);
     } else if key == "policy" {
-        var p_buf: u8[..32] = [];
-        read_json_str(r, p_buf, had_err);
-        let pol, ok = parse_lb_policy(p_buf[..]);
-        if ok { pool.policy = pol; } else { had_err = true; }
+        parse_pool_policy(r, pool, had_err);
     } else if key == "hash_key_source" {
-        var hk_buf: u8[..160] = [];
-        read_json_str(r, hk_buf, had_err);
-        let spec, ok = parse_hash_key_source(hk_buf[..]);
-        if ok { pool.hash_key = spec; } else { had_err = true; }
+        parse_pool_hash_key(r, pool, had_err);
     } else if key == "max_fails" {
         pool.max_fails = read_json_i64_bounded(r, 0, 10000, had_err) as! i32;
     } else if key == "max_conns_per_target" {
@@ -510,6 +560,8 @@ inline fn parse_pool_member(
         parse_pool_timeouts(r, pool.timeouts, had_err);
     } else if key == "health_check" {
         parse_health_check(r, pool.health_check, had_err);
+    } else if key == "discovery" {
+        parse_dns_discovery(r, pool.discovery, had_err);
     } else if key == "targets" {
         parse_targets_arr(r, pool, had_err);
     } else {

@@ -295,6 +295,99 @@ fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
     assert(config::validate_config(cfg));
 }
 
+fn test_dns_discovery_config(cfg: config::EdgeConfig&) {
+    // 1. Valid discovery pool with empty targets array
+    var disc_empty_arr: u8[>..] = [];
+    disc_empty_arr.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    disc_empty_arr.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    disc_empty_arr.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    disc_empty_arr.append("\"pools\":[{\"name\":\"app\",\"discovery\":{\"enabled\":true,");
+    disc_empty_arr.append("\"hostname\":\"backend.internal\",\"port\":8081,\"interval_ms\":1000,");
+    disc_empty_arr.append("\"weight\":5,\"use_tls\":true,\"sni_host\":\"svc.internal\"},");
+    disc_empty_arr.append("\"targets\":[]}],");
+    disc_empty_arr.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    disc_empty_arr.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+    assert(config::parse_config_json(disc_empty_arr[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.pools[0].discovery.enabled);
+    assert(cfg.pools[0].discovery.hostname[..] == "backend.internal");
+    assert(cfg.pools[0].discovery.port == 8081);
+    assert(cfg.pools[0].discovery.interval_ms == 1000);
+    assert(cfg.pools[0].discovery.weight == 5);
+    assert(cfg.pools[0].discovery.use_tls);
+    assert(cfg.pools[0].discovery.sni_host[..] == "svc.internal");
+    assert(cfg.pools[0].targets.len == 0);
+
+    // 2. Valid discovery pool with targets field omitted completely
+    var disc_no_targets: u8[>..] = [];
+    disc_no_targets.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    disc_no_targets.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    disc_no_targets.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    disc_no_targets.append("\"pools\":[{\"name\":\"app\",\"discovery\":{\"enabled\":true,");
+    disc_no_targets.append("\"hostname\":\"svc.local\",\"port\":9000}}],");
+    disc_no_targets.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    disc_no_targets.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+    assert(config::parse_config_json(disc_no_targets[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.pools[0].discovery.interval_ms == 5000);
+    assert(cfg.pools[0].discovery.weight == 1);
+
+    // 3. Valid mixed static + discovery pool
+    var static_tgt = config::TargetConfig { port: 8082, weight: 2, .. };
+    assert(static_tgt.id.try_set("static-1"));
+    assert(static_tgt.host.try_set("127.0.0.1"));
+    assert(cfg.pools[0].targets.try_push(static_tgt));
+    assert(config::validate_config(cfg));
+
+    // 4. Rejections: missing hostname, whitespace/CTL hostname, port 0, bad interval, bad weight, bad sni
+    assert(config::parse_config_json(disc_no_targets[..], cfg));
+    cfg.pools[0].discovery.hostname.clear();
+    assert(!config::validate_config(cfg));
+
+    assert(cfg.pools[0].discovery.hostname.try_set("bad host"));
+    assert(!config::validate_config(cfg));
+    let ctl_host: u8[5] = ['a', '.', 10, 'b', 'c'];
+    assert(cfg.pools[0].discovery.hostname.try_set(ctl_host[..]));
+    assert(!config::validate_config(cfg));
+    assert(cfg.pools[0].discovery.hostname.try_set("svc.local"));
+
+    cfg.pools[0].discovery.port = 0;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.port = 9000;
+
+    cfg.pools[0].discovery.interval_ms = 499;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.interval_ms = 300001;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.interval_ms = 500;
+    assert(config::validate_config(cfg));
+
+    cfg.pools[0].discovery.weight = 0;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.weight = 1001;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.weight = 1;
+
+    assert(cfg.pools[0].discovery.sni_host.try_set("bad sni"));
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].discovery.sni_host.clear();
+
+    // 5. Non-discovery pool with empty targets (omitted or []) must still be rejected
+    cfg.pools[0].discovery.enabled = false;
+    assert(cfg.pools[0].targets.len == 0);
+    assert(!config::validate_config(cfg));
+
+    var no_disc_empty: u8[>..] = [];
+    no_disc_empty.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    no_disc_empty.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    no_disc_empty.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    no_disc_empty.append("\"pools\":[{\"name\":\"app\",\"targets\":[]}],");
+    no_disc_empty.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    no_disc_empty.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+    assert(config::parse_config_json(no_disc_empty[..], cfg));
+    assert(!config::validate_config(cfg));
+}
+
 fn main() {
     var cfg = config::EdgeConfig { .. };
     test_valid_configs(cfg);
@@ -304,5 +397,6 @@ fn main() {
     test_negative_json_parsing(cfg);
     test_access_log_path_validation(cfg);
     test_zeroize_and_file_load(cfg);
+    test_dns_discovery_config(cfg);
     print("EDGE_CONFIG_OK\n");
 }

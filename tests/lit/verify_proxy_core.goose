@@ -613,6 +613,33 @@ fn test_max_fails_retry_mask_preserves_health() {
     assert(!snap.pools[0].cluster.targets[0].is_healthy);
 }
 
+fn test_empty_pool_returns_503() {
+    var snap = state::RuntimeSnapshot { .. };
+    snap.runtime.workers = 1;
+    assert(snap.runtime.via_pseudonym.try_set("goose-edge"));
+    snap.listeners.push(make_listener("http-empty", 8080, config::ListenerProtocol.Http));
+
+    let p_empty = make_pool("empty-pool", proxy::LbPolicy.RoundRobin, config::HashKeyKind.None, "");
+    snap.pools.push(p_empty);
+    snap.routes.push(make_route("empty", "*", "/empty", "", "empty-pool"));
+    wire_snapshot_routes(snap);
+
+    var limiters: security::EdgeRateLimiter[>..] = [];
+    defer release_limiters(limiters);
+
+    var head = dataplane::ProxyRequestHead { .. };
+    var body_off: i64 = 0;
+    let raw: const u8[:] = "GET /empty/item HTTP/1.1\r\nHost: svc.test\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw, 8192, "198.51.100.8", false, head, body_off) == 1);
+
+    var dec = dataplane::CoreDecision { .. };
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 6000000000, dec));
+    assert(dec.action == dataplane::CoreAction.RespondError);
+    assert(dec.status_code == 503);
+    assert(dec.pool_idx == 0 && dec.target_idx == -1);
+    assert(core::contains(dec.response_wire[..], "HTTP/1.1 503 Service Unavailable\r\n"));
+}
+
 fn test_ws_upgrade_policy(
     snap:     state::RuntimeSnapshot&,
     limiters: security::EdgeRateLimiter[>..]&,
@@ -751,5 +778,6 @@ fn main() {
     test_multi_target_worker_cap_failover();
     test_retry_ws_preserve_host_and_consistent_hash();
     test_max_fails_retry_mask_preserves_health();
+    test_empty_pool_returns_503();
     print("EDGE_PROXY_CORE_OK\n");
 }

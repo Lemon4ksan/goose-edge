@@ -465,8 +465,14 @@ fn build_reloaded_e2e_config(
     append_target_json(out, "n2", n2_port);
     out.push(',');
     append_target_json(out, "n3", n3_port);
-    out.append("]}],\"routes\":[{\"name\":\"v2\",\"host\":\"*\",\"path_prefix\":\"/v2\",");
-    out.append("\"pool\":\"v2_pool\"},{\"name\":\"app\",\"host\":\"*\",\"path_prefix\":\"/\",");
+    out.append("]},{\"name\":\"dns_pool\",\"policy\":\"round_robin\",");
+    out.append("\"health_check\":{\"enabled\":false},\"discovery\":{\"enabled\":true,");
+    out.append("\"hostname\":\"127.0.0.1\",\"port\":");
+    core::format_u64_dec(n2_port, out);
+    out.append(",\"interval_ms\":500},\"targets\":[]}],\"routes\":[{\"name\":\"v2\",");
+    out.append("\"host\":\"*\",\"path_prefix\":\"/v2\",\"pool\":\"v2_pool\"},");
+    out.append("{\"name\":\"dns\",\"host\":\"*\",\"path_prefix\":\"/dns\",\"pool\":\"dns_pool\"},");
+    out.append("{\"name\":\"app\",\"host\":\"*\",\"path_prefix\":\"/\",");
     out.append("\"pool\":\"app\",\"disable_response_buffering\":true}],");
     out.append("\"runtime\":{\"workers\":2,\"max_conns_per_worker\":128,");
     out.append("\"drain_timeout_sec\":5,\"max_header_bytes\":8192,");
@@ -788,6 +794,34 @@ fn verify_reload_and_graceful_drain(
     ));
     let v2_hdr, v2_body, ok_v2 = split_http_response(v2_rx[..]);
     assert(ok_v2 && core::starts_with(v2_hdr, "HTTP/1.1 200 OK") && v2_body == "n3:/v2/ping");
+
+    // Verify background DNS discovery populates `dns_pool` ("dns:127.0.0.1") after reload.
+    var dns_ok = false;
+    for _ in 200 {
+        var dns_rx: u8[..65536] = [];
+        if send_http_request(
+            "127.0.0.1",
+            fe_v4_port,
+            net::IpFamily.Ipv4Only,
+            "GET /dns/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            dns_rx,
+        ) {
+            let d_hdr, d_body, ok_d = split_http_response(dns_rx[..]);
+            if ok_d && core::starts_with(d_hdr, "HTTP/1.1 200 OK") && d_body == "n2:/dns/ping" {
+                dns_ok = true;
+                break;
+            }
+        }
+        core::sleep(core::millis(10));
+    }
+    assert(dns_ok);
+    assert(send_ctrl_request(ctrl_port, "GET", "/_lb/status", true, "", ctrl_rx));
+    let dst_hdr, dst_body, ok_dst = split_http_response(ctrl_rx[..]);
+    assert(ok_dst && core::starts_with(dst_hdr, "HTTP/1.1 200 OK"));
+    var d_jdoc: json::Node[>..] = [];
+    var d_jdec: u8[>..]         = [];
+    let d_root, d_err = json::parse(dst_body, d_jdoc, d_jdec);
+    assert(d_err.len == 0 && status_json_has_pool_target(d_root, "dns_pool", "dns:127.0.0.1"));
 
     // In-flight request held at 103 Early Hints before graceful shutdown drain.
     let hold_fd = connect_loopback("127.0.0.1", fe_v4_port, net::IpFamily.Ipv4Only);

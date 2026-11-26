@@ -170,6 +170,7 @@ fn init_single_pool(p_cfg: const config::PoolConfig&, out: CoordinatorState&) ->
     pool.max_conns_per_target = p_cfg.max_conns_per_target;
     pool.timeouts = p_cfg.timeouts;
     pool.health_check = p_cfg.health_check;
+    pool.discovery = p_cfg.discovery;
     pool.health_check_enabled = p_cfg.health_check.enabled;
 
     var hc_cfg = proxy::new_health_check_config(
@@ -335,6 +336,13 @@ fn remove_target_metadata_at(pool: CoordinatorPool&, target_idx: i32) {
     pool.stats.active_conns = min(total_active, 0x7FFFFFFF) as! i32;
 }
 
+fn remove_pool_target_at(pool: CoordinatorPool&, target_idx: i32) -> bool {
+    guard proxy::remove_upstream_target(pool.cluster, target_idx) else { return false; }
+    let _ = proxy::unregister_target_for_probing(pool.health_checker, target_idx);
+    remove_target_metadata_at(pool, target_idx);
+    return true;
+}
+
 fn handle_delete_target(
     st:                CoordinatorState&,
     cmd:               const ControlCmd&,
@@ -357,12 +365,10 @@ fn handle_delete_target(
         return false;
     }
 
-    guard proxy::remove_upstream_target(pool.cluster, t_idx) else {
+    guard remove_pool_target_at(pool, t_idx) else {
         set_json_reply(out_reply, cmd.req_id, 500, "failed to remove target", false);
         return false;
     }
-    let _ = proxy::unregister_target_for_probing(pool.health_checker, t_idx);
-    remove_target_metadata_at(pool, t_idx);
 
     st.config_version = core::add_sat_u64(st.config_version, 1);
     set_json_reply(out_reply, cmd.req_id, 200, "", true);
@@ -790,4 +796,160 @@ fn apply_acme_event(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> b
             true
         },
     };
+}
+
+fn format_dns_target_id(ip: const u8[:]) -> u8[..64], bool {
+    var tid: u8[..64] = [];
+    guard ip.len > 0 else { return tid, false; }
+    guard tid.try_set("dns:") && tid.try_append(ip) else {
+        tid.clear();
+        return tid, false;
+    }
+    return tid, true;
+}
+
+fn contains_ascii_ip(ips: const u8[..64][..16]&, cand: const u8[:]) -> bool {
+    for &existing in ips {
+        if existing[..].eq_ascii_fold(cand) { return true; }
+    }
+    return false;
+}
+
+fn collect_unique_dns_targets(
+    raw_ips: const u8[..64][..16]&,
+    out_ips: u8[..64][..16]&,
+    out_ids: u8[..64][..16]&,
+) {
+    out_ips.clear();
+    out_ids.clear();
+    for &ip in raw_ips {
+        let s = ip[..];
+        guard s.len > 0 && !contains_ascii_ip(out_ips, s) else { continue; }
+        let tid, ok_id = format_dns_target_id(s);
+        guard ok_id else { continue; }
+        if !out_ips.try_push(ip) { break; }
+        if !out_ids.try_push(tid) {
+            out_ips.resize(core::sub_sat_i64(out_ips.len, 1));
+            break;
+        }
+    }
+}
+
+fn match_existing_dns_target(
+    pool:       const CoordinatorPool&,
+    t_idx:      i64,
+    unique_ips: const u8[..64][..16]&,
+    unique_ids: const u8[..64][..16]&,
+    upd:        const DnsDiscoveryUpdate&,
+    eff_weight: u16,
+    matched:    bool[16]&,
+) -> bool {
+    let tgt .= pool.cluster.targets[t_idx];
+    let tid = pool.target_ids[t_idx][..];
+    guard tgt.port == upd.port &&
+        tgt.weight == eff_weight &&
+        tgt.use_tls == upd.use_tls &&
+        tgt.sni_host[..] == upd.sni_host[..] else {
+        return false;
+    }
+    for k in unique_ids.len {
+        if !matched[k] && tid == unique_ids[k][..] && tgt.host[..] == unique_ips[k][..] {
+            matched[k] = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn prune_stale_dns_targets(
+    pool:       CoordinatorPool&,
+    unique_ips: const u8[..64][..16]&,
+    unique_ids: const u8[..64][..16]&,
+    upd:        const DnsDiscoveryUpdate&,
+    eff_weight: u16,
+    matched:    bool[16]&,
+) -> bool {
+    var removed = false;
+    var i = min(pool.cluster.targets.len, pool.target_ids.len);
+    while i > 0 {
+        i = core::sub_sat_i64(i, 1);
+        if !core::starts_with(pool.target_ids[i][..], "dns:") { continue; }
+        if match_existing_dns_target(pool, i, unique_ips, unique_ids, upd, eff_weight, matched) {
+            continue;
+        }
+        if remove_pool_target_at(pool, i as! i32) {
+            removed = true;
+        }
+    }
+    return removed;
+}
+
+fn append_new_dns_targets(
+    pool:       CoordinatorPool&,
+    unique_ips: const u8[..64][..16]&,
+    unique_ids: const u8[..64][..16]&,
+    upd:        const DnsDiscoveryUpdate&,
+    eff_weight: u16,
+    matched:    const bool[16]&,
+) -> bool {
+    var added = false;
+    for k in unique_ips.len {
+        if matched[k] { continue; }
+        guard pool.cluster.targets.len < config::MAX_TARGETS_PER_POOL else { break; }
+        if find_target_index(pool, unique_ids[k][..]) >= 0 { continue; }
+        let saved_len = pool.cluster.targets.len;
+        guard proxy::add_upstream_target_tls(
+            pool.cluster, unique_ips[k][..], upd.port, eff_weight, upd.use_tls, upd.sni_host[..],
+        ) else {
+            continue;
+        }
+        let new_idx = saved_len as i32;
+        guard pool.target_ids.try_push(unique_ids[k]) &&
+            pool.target_stats.try_push(TargetStats { .. }) &&
+            proxy::register_target_for_probing(pool.health_checker, new_idx) else {
+            let _ = proxy::remove_upstream_target(pool.cluster, new_idx);
+            pool.target_ids.resize(saved_len);
+            pool.target_stats.resize(saved_len);
+            continue;
+        }
+        added = true;
+    }
+    return added;
+}
+
+// Synchronizes `"dns:<ip>"` targets on the pool named `upd.pool_name`.
+// Preserves static targets and matching DNS targets (keeping active health state and stats),
+// ignores empty `upd.ips` when targets already exist, and bumps `config_version` iff changed.
+fn sync_discovered_pool_targets(
+    st:  CoordinatorState&,
+    upd: const DnsDiscoveryUpdate&,
+) -> bool {
+    guard upd.pool_name.len > 0 && upd.port > 0 && upd.sni_host.len <= 128 else {
+        return false;
+    }
+    let p_idx = find_pool_index(st, upd.pool_name[..]);
+    guard p_idx >= 0 && p_idx < st.pools.len else { return false; }
+
+    var unique_ips: u8[..64][..16] = [];
+    var unique_ids: u8[..64][..16] = [];
+    collect_unique_dns_targets(upd.ips, unique_ips, unique_ids);
+
+    let pool .= st.pools[p_idx];
+    // Fail-safe: keep existing targets on transient empty DNS results.
+    guard unique_ips.len > 0 || pool.cluster.targets.len == 0 else { return false; }
+    if unique_ips.len == 0 {
+        return false;
+    }
+
+    let eff_weight = max(upd.weight, 1);
+    var matched: bool[16] = [false; 16];
+    let removed = prune_stale_dns_targets(
+        pool, unique_ips, unique_ids, upd, eff_weight, matched,
+    );
+    let added = append_new_dns_targets(
+        pool, unique_ips, unique_ids, upd, eff_weight, matched,
+    );
+    guard removed || added else { return false; }
+    st.config_version = core::add_sat_u64(st.config_version, 1);
+    return true;
 }

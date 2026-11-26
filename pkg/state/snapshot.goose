@@ -75,6 +75,7 @@ struct CoordinatorPool {
     max_conns_per_target: i32                         = 256,
     timeouts:             config::PoolTimeouts        = config::PoolTimeouts { .. },
     health_check:         config::HealthCheckConfig   = config::HealthCheckConfig { .. },
+    discovery:            config::DnsDiscoveryConfig  = config::DnsDiscoveryConfig { .. },
     health_check_enabled: bool                        = true,
 }
 
@@ -150,6 +151,15 @@ struct AcmeCoordinatorEvent {
     domain:   u8[..255]     = [],
     key_pem:  u8[..8192]    = [],
     cert_pem: u8[>..]       = [],
+}
+
+struct DnsDiscoveryUpdate {
+    pool_name: u8[..64]       = [],
+    ips:       u8[..64][..16] = [],
+    port:      u16            = 0,
+    weight:    u16            = 1,
+    use_tls:   bool           = false,
+    sni_host:  u8[..128]      = [],
 }
 
 root struct RuntimeSnapshot {
