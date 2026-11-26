@@ -273,7 +273,136 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
     assert(!config::parse_config_json(bad_tgt_sni[..], cfg));
 }
 
+fn clear_override_env_vars() {
+    let _ = crap::native_setenv("EDGE_CONTROL_TOKEN", "");
+    let _ = crap::native_setenv("EDGE_LOG_LEVEL", "");
+    let _ = crap::native_setenv("EDGE_ACME_EMAIL", "");
+    let _ = crap::native_setenv("EDGE_ACME_DOMAINS", "");
+}
+
+fn assert_acme_env_snapshot(
+    cfg:   const config::EdgeConfig&,
+    token: const u8[:],
+    level: const u8[:],
+    email: const u8[:],
+    dom0:  const u8[:],
+    dom1:  const u8[:],
+) {
+    assert(cfg.control.bearer_token[..] == token);
+    assert(cfg.runtime.log_level[..] == level);
+    assert(cfg.acme.contact_email[..] == email);
+    assert(cfg.acme.domains.len == 2);
+    assert(cfg.acme.domains[0][..] == dom0 && cfg.acme.domains[1][..] == dom1);
+}
+
+fn test_parse_acme_domains_csv() {
+    var doms: u8[..255][..32] = [];
+    assert(config::parse_acme_domains_csv("one.example.com, two.example.com", doms));
+    assert(doms.len == 2 && doms[0][..] == "one.example.com" && doms[1][..] == "two.example.com");
+
+    assert(!config::parse_acme_domains_csv("", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("   ", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("a.com,,b.com", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("a.com,   ,b.com", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("a.com,", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("*.bad.com", doms) && doms.len == 0);
+    assert(!config::parse_acme_domains_csv("a.com, *.bad.com", doms) && doms.len == 0);
+
+    var over_csv: u8[>..] = [];
+    for idx in 33 {
+        if idx > 0 { over_csv.push(','); }
+        over_csv.push('d');
+        (idx as u64).format_u64_dec(over_csv);
+        over_csv.append(".example.com");
+    }
+    assert(!config::parse_acme_domains_csv(over_csv[..], doms) && doms.len == 0);
+}
+
+fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
+    clear_override_env_vars();
+    defer clear_override_env_vars();
+    test_parse_acme_domains_csv();
+
+    assert(config::is_valid_acme_email("ops@example.com"));
+    assert(!config::is_valid_acme_email("bad-email"));
+    assert(!config::is_valid_acme_email("ops @example.com"));
+    assert(!config::is_valid_acme_email("ops@example.com\n"));
+
+    assert(config::parse_config_json(make_full_valid_json(), cfg));
+    assert(config::validate_config(cfg));
+
+    // 1. Valid multi-domain & email overrides alongside token and log_level
+    assert(crap::native_setenv("EDGE_CONTROL_TOKEN", "override-control-token-123456") == 0);
+    assert(crap::native_setenv("EDGE_LOG_LEVEL", "warn") == 0);
+    assert(crap::native_setenv("EDGE_ACME_EMAIL", "certs@example.org") == 0);
+    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "one.example.com, two.example.com") == 0);
+    assert(config::apply_env_overrides(cfg));
+    assert(config::validate_config(cfg));
+    assert_acme_env_snapshot(
+        cfg,
+        "override-control-token-123456",
+        "warn",
+        "certs@example.org",
+        "one.example.com",
+        "two.example.com",
+    );
+
+    // 2. Transactional rejection on invalid email leaves all fields untouched
+    assert(crap::native_setenv("EDGE_CONTROL_TOKEN", "unapplied-token-9999999999999") == 0);
+    assert(crap::native_setenv("EDGE_LOG_LEVEL", "debug") == 0);
+    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "fresh.example.com") == 0);
+    assert(crap::native_setenv("EDGE_ACME_EMAIL", "bad-email") == 0);
+    assert(!config::apply_env_overrides(cfg));
+    assert_acme_env_snapshot(
+        cfg,
+        "override-control-token-123456",
+        "warn",
+        "certs@example.org",
+        "one.example.com",
+        "two.example.com",
+    );
+
+    // 3. Transactional rejection on invalid wildcard domain & empty CSV segment leaves cfg untouched
+    assert(crap::native_setenv("EDGE_ACME_EMAIL", "good@example.net") == 0);
+    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "*.bad.com") == 0);
+    assert(!config::apply_env_overrides(cfg));
+    assert_acme_env_snapshot(
+        cfg,
+        "override-control-token-123456",
+        "warn",
+        "certs@example.org",
+        "one.example.com",
+        "two.example.com",
+    );
+
+    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "a.com,,b.com") == 0);
+    assert(!config::apply_env_overrides(cfg));
+    assert_acme_env_snapshot(
+        cfg,
+        "override-control-token-123456",
+        "warn",
+        "certs@example.org",
+        "one.example.com",
+        "two.example.com",
+    );
+
+    // 4. Whitespace-only ACME overrides fail closed and leave cfg untouched
+    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "   ") == 0);
+    assert(!config::apply_env_overrides(cfg));
+    assert_acme_env_snapshot(
+        cfg,
+        "override-control-token-123456",
+        "warn",
+        "certs@example.org",
+        "one.example.com",
+        "two.example.com",
+    );
+}
+
 fn test_zeroize_and_file_load(cfg: config::EdgeConfig&) {
+    clear_override_env_vars();
+    defer clear_override_env_vars();
+
     var min_json: u8[>..] = [];
     append_minimal_valid_json(min_json);
     assert(config::parse_config_json(min_json[..], cfg));
@@ -397,6 +526,7 @@ fn main() {
     test_negative_json_parsing(cfg);
     test_access_log_path_validation(cfg);
     test_zeroize_and_file_load(cfg);
+    test_acme_env_overrides(cfg);
     test_dns_discovery_config(cfg);
     print("EDGE_CONFIG_OK\n");
 }

@@ -155,6 +155,7 @@ struct AcmeCoordinatorEvent {
 
 struct DnsDiscoveryUpdate {
     pool_name: u8[..64]       = [],
+    hostname:  u8[..128]      = [],
     ips:       u8[..64][..16] = [],
     port:      u16            = 0,
     weight:    u16            = 1,

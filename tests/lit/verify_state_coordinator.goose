@@ -1273,6 +1273,64 @@ fn test_dns_discovery_sync() {
     test_dns_discovery_sync_mixed_and_cap();
 }
 
+fn test_dns_discovery_hostname_guard() {
+    gateway::drain_stale_dns_updates();
+    defer gateway::drain_stale_dns_updates();
+
+    var cfg_json: u8[>..] = [];
+    cfg_json.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    cfg_json.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    cfg_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    cfg_json.append("\"pools\":[{\"name\":\"disc-pool\",\"discovery\":{\"enabled\":true,");
+    cfg_json.append("\"hostname\":\"backend.internal\",\"port\":8081,\"interval_ms\":1000,");
+    cfg_json.append("\"weight\":5,\"use_tls\":true,\"sni_host\":\"svc.internal\"},\"targets\":[]}],");
+    cfg_json.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"disc-pool\"}]}");
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(cfg_json[..], cfg) && config::validate_config(cfg));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 7000, st));
+
+    let ips_ok: const u8[:][1] = ["10.7.0.1"];
+    var upd_match = make_dns_update("disc-pool", ips_ok[..], 8081, 5, true, "svc.internal");
+    assert(upd_match.hostname.try_set("BACKEND.INTERNAL"));
+    assert(gateway::is_dns_update_matching_pool(st, upd_match));
+
+    var upd_stale = make_dns_update("disc-pool", ips_ok[..], 8081, 5, true, "svc.internal");
+    assert(upd_stale.hostname.try_set("old-backend.internal"));
+    assert(!gateway::is_dns_update_matching_pool(st, upd_stale));
+
+    var upd_empty_host = make_dns_update("disc-pool", ips_ok[..], 8081, 5, true, "svc.internal");
+    assert(!gateway::is_dns_update_matching_pool(st, upd_empty_host));
+
+    // Reload changing only discovery.hostname must drop queued stale updates for old hostname
+    let h_cfg, t_cfg, ok_split = cfg_json[..].split_once("backend.internal");
+    assert(ok_split);
+    let reload_json = str(h_cfg, "reloaded.internal", t_cfg);
+    var reply = state::ControlReply { .. };
+    var reload_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
+    assert(reload_cmd.config_json.try_set(reload_json[..]));
+    assert(state::apply_control_cmd(st, reload_cmd, 0, 7001, reply) && reply.status_code == 200);
+
+    let ver_after_reload = st.config_version;
+    var stale_queued = make_dns_update("disc-pool", ips_ok[..], 8081, 5, true, "svc.internal");
+    assert(stale_queued.hostname.try_set("backend.internal"));
+    assert(qput(stale_queued));
+    assert(!gateway::drain_coordinator_dns_updates(st));
+    assert(st.config_version == ver_after_reload);
+    assert(st.pools[0].cluster.targets.len == 0);
+
+    let ips_fresh: const u8[:][1] = ["10.7.0.2"];
+    var fresh_queued = make_dns_update("disc-pool", ips_fresh[..], 8081, 5, true, "svc.internal");
+    assert(fresh_queued.hostname.try_set("reloaded.internal"));
+    assert(qput(fresh_queued));
+    assert(gateway::drain_coordinator_dns_updates(st));
+    assert(st.config_version == ver_after_reload + 1);
+    assert(st.pools[0].cluster.targets.len == 1);
+    assert(st.pools[0].cluster.targets[0].host[..] == "10.7.0.2");
+}
+
 fn main() {
     test_spsc_framed_messaging();
     test_spsc_slab_pool_discard_and_capacity();
@@ -1282,5 +1340,6 @@ fn main() {
     test_sni_trailing_dot_and_capacity_rollback();
     test_access_log_filtering_and_ndjson();
     test_dns_discovery_sync();
+    test_dns_discovery_hostname_guard();
     print("EDGE_STATE_OK\n");
 }

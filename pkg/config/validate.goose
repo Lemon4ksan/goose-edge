@@ -98,17 +98,24 @@ fn is_valid_acme_domain(dom: const u8[:]) -> bool {
     return tls::validate_san_dns_name(dom);
 }
 
+fn is_valid_acme_email(email: const u8[:]) -> bool {
+    guard email.len > 0 && email.len <= MAX_ACME_CONTACT_LEN else { return false; }
+    guard email.validate_utf8() &&
+        core::swar_find_ctl(email) == email.len &&
+        !email.contains_byte(0x7F) &&
+        !email.contains_byte(' ') else {
+        return false;
+    }
+    let local, domain, ok_at = email.split_once_byte('@');
+    return ok_at && local.len > 0 && domain.len > 0 && !domain.contains_byte('@');
+}
+
 fn validate_acme(acme: const AcmeConfig&) -> bool {
     if !acme.enabled { return true; }
     let dir_url = acme.directory_url[..];
     let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");
     guard has_http_scheme && dir_url.len > 8 else { return false; }
-    let email = acme.contact_email[..];
-    guard email.len > 0 && email.len <= MAX_ACME_CONTACT_LEN else { return false; }
-    let local, domain, ok_at = email.split_once_byte('@');
-    guard ok_at && local.len > 0 && domain.len > 0 && !domain.contains_byte('@') else {
-        return false;
-    }
+    guard is_valid_acme_email(acme.contact_email[..]) else { return false; }
     guard acme.storage_dir.len > 0 && acme.domains.len > 0 else { return false; }
     for &dom in acme.domains {
         guard is_valid_acme_domain(dom[..]) else { return false; }

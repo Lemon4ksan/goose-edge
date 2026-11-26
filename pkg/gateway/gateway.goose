@@ -487,14 +487,16 @@ fn resolve_and_push_dns_spec(
 ) {
     var ips: u8[..64][..16] = [];
     guard net::resolve_host_ips(spec.hostname[..], ips, net::IpFamily.Auto) else { return; }
-    let upd = state::DnsDiscoveryUpdate {
+    var upd = state::DnsDiscoveryUpdate {
         pool_name: spec.pool_name,
         ips:       ips,
         port:      spec.port,
         weight:    spec.weight,
         use_tls:   spec.use_tls,
         sni_host:  spec.sni_host,
+        ..
     };
+    guard upd.hostname.try_set(spec.hostname[..]) else { return; }
     let _ = push_dns_update_bounded(stop_ring, upd);
 }
 
@@ -1148,6 +1150,7 @@ fn is_dns_update_matching_pool(
     guard p_idx >= 0 && p_idx < st.pools.len else { return false; }
     let d .= st.pools[p_idx].discovery;
     return d.enabled &&
+        d.hostname[..].eq_ascii_fold(upd.hostname[..]) &&
         d.port == upd.port &&
         d.weight == upd.weight &&
         d.use_tls == upd.use_tls &&

@@ -26,7 +26,78 @@ fn load_config_file(path: const u8[:], out: EdgeConfig&) -> bool {
     return parse_config_json(raw[..], out);
 }
 
-// Applies `EDGE_CONTROL_TOKEN` and `EDGE_LOG_LEVEL` environment variable overrides onto `cfg`.
+struct CheckedAcmeEnv {
+    has_email:   bool            = false,
+    email:       u8[..256]       = [],
+    has_domains: bool            = false,
+    domains:     u8[..255][..32] = [],
+}
+
+// Parses a comma-separated list of ACME domains into `out_domains`.
+// Trims HTTP LWS around segments, rejects empty or invalid domains and > `MAX_ACME_DOMAINS`,
+// and clears `out_domains` on entry and failure.
+//
+// Example:
+//   raw = "one.example.com, two.example.com"
+//   returns: true, out_domains = ["one.example.com", "two.example.com"]
+fn parse_acme_domains_csv(raw: const u8[:], out_domains: u8[..255][..32]&) -> bool {
+    out_domains.clear();
+    var committed = false;
+    defer if !committed { out_domains.clear(); };
+
+    var tok = core::make_byte_tokenizer(raw, ',');
+    while true {
+        let part, has_next = core::token_next(tok);
+        if !has_next { break; }
+        let dom = part.trim_lws();
+        guard dom.len > 0 && is_valid_acme_domain(dom) else { return false; }
+        var item: u8[..255] = [];
+        guard item.try_set(dom) else { return false; }
+        guard out_domains.len < MAX_ACME_DOMAINS && out_domains.try_push(item) else {
+            return false;
+        }
+    }
+    guard out_domains.len > 0 else { return false; }
+    committed = true;
+    return true;
+}
+
+fn read_checked_acme_env(email_cap: i64) -> CheckedAcmeEnv, bool {
+    var parsed = CheckedAcmeEnv { .. };
+    var env_email: u8[>..] = [];
+    defer env_email.clear();
+    if env("EDGE_ACME_EMAIL", env_email) && env_email.len > 0 {
+        guard env_email.len <= email_cap &&
+            is_valid_acme_email(env_email[..]) &&
+            parsed.email.try_set(env_email[..]) else {
+            return CheckedAcmeEnv { .. }, false;
+        }
+        parsed.has_email = true;
+    }
+
+    var env_domains: u8[>..] = [];
+    defer env_domains.clear();
+    if env("EDGE_ACME_DOMAINS", env_domains) && env_domains.len > 0 {
+        guard parse_acme_domains_csv(env_domains[..], parsed.domains) else {
+            return CheckedAcmeEnv { .. }, false;
+        }
+        parsed.has_domains = true;
+    }
+    return parsed, true;
+}
+
+fn commit_acme_env_overrides(cfg: EdgeConfig&, acme_env: const CheckedAcmeEnv&) -> bool {
+    if acme_env.has_email {
+        guard cfg.acme.contact_email.try_set(acme_env.email[..]) else { return false; }
+    }
+    if acme_env.has_domains {
+        cfg.acme.domains = acme_env.domains;
+    }
+    return true;
+}
+
+// Applies `EDGE_CONTROL_TOKEN`, `EDGE_LOG_LEVEL`, `EDGE_ACME_EMAIL`, and `EDGE_ACME_DOMAINS`
+// environment variable overrides onto `cfg`.
 // Validates all present environment overrides before mutating `cfg` (transactional).
 fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     var env_token: u8[>..] = [];
@@ -35,17 +106,18 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
         env_token.clear();
     };
     let has_token = env("EDGE_CONTROL_TOKEN", env_token) && env_token.len > 0;
-    if has_token {
-        guard env_token.len <= cfg.control.bearer_token.cap else { return false; }
-    }
+    guard !has_token || env_token.len <= cfg.control.bearer_token.cap else { return false; }
 
     var env_level: u8[>..] = [];
+    defer env_level.clear();
     let has_level = env("EDGE_LOG_LEVEL", env_level) && env_level.len > 0;
-    if has_level {
-        guard is_valid_log_level(env_level[..]) && env_level.len <= cfg.runtime.log_level.cap else {
-            return false;
-        }
+    guard !has_level ||
+        (is_valid_log_level(env_level[..]) && env_level.len <= cfg.runtime.log_level.cap) else {
+        return false;
     }
+
+    let acme_env, ok_acme = read_checked_acme_env(cfg.acme.contact_email.cap);
+    guard ok_acme else { return false; }
 
     if has_token {
         core::secure_zeroize_slice(cfg.control.bearer_token[..]);
@@ -54,5 +126,5 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     if has_level {
         guard cfg.runtime.log_level.try_set(env_level[..]) else { return false; }
     }
-    return true;
+    return commit_acme_env_overrides(cfg, acme_env);
 }
