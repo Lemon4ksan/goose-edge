@@ -1980,7 +1980,7 @@ fn init_tcp_stream_accept_slot(
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
     slot.allow_retry_connect = true;
-    slot.max_retries = 1;
+    slot.max_retries = 2;
     slot.req_start_ns = now_ns;
     let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, PoolTimeoutKind.Connect);
     slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);

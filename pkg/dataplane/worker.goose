@@ -85,6 +85,39 @@ fn find_snapshot_route_idx(snap: const state::RuntimeSnapshot&, name: const u8[:
     return -1;
 }
 
+fn abort_connecting_tcp_slot_for_reselect(
+    w:          WorkerRuntime&,
+    slot:       ConnSlot&,
+    new_pi:     i32,
+    exclude_ti: i32,
+) {
+    slot_deregister_upstream(w, slot);
+    if slot.upstream_fd >= 0 {
+        net::tcp_close(slot.upstream_fd);
+        slot.upstream_fd = -1;
+    }
+    slot.upstream_rx.clear();
+    slot.upstream_tx.clear();
+    slot.upstream_tls_rx.clear();
+    slot.upstream_tls_tx.clear();
+    slot.upstream_eof = false;
+    slot.upstream_readable = false;
+    slot.upstream_writable = false;
+    slot.upstream_err = false;
+    slot.upstream_hup = false;
+    slot.indices_orphaned = false;
+    slot.counted_target_active = false;
+    slot.pool_idx = new_pi;
+    slot.target_idx = -1;
+    slot.route_idx = -1;
+    slot.target_id.clear();
+    slot.tried_target_mask = if exclude_ti >= 0 {
+        core::shl_sat_u64(1, exclude_ti as u32) as u16
+    } else {
+        0
+    };
+}
+
 fn remap_slot_snapshot_indices(
     w:    WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
@@ -106,6 +139,13 @@ fn remap_slot_snapshot_indices(
     } else {
         -1
     };
+    let tcp_reselect = slot.is_tcp_stream && new_pi >= 0 &&
+        slot.stage == ConnStage.ConnectUpstream && !slot.upstream_wrote_any &&
+        (new_ti < 0 || !snap.pools[new_pi].cluster.targets[new_ti].is_healthy);
+    if tcp_reselect {
+        abort_connecting_tcp_slot_for_reselect(w, slot, new_pi, new_ti);
+        return;
+    }
     if new_pi < 0 || new_ti < 0 {
         slot.indices_orphaned = true;
         slot.counted_target_active = false;
@@ -121,7 +161,7 @@ fn remap_slot_snapshot_indices(
     slot.pool_idx = new_pi;
     slot.target_idx = new_ti;
     slot.route_idx = new_ri;
-    if new_ri < 0 {
+    if !slot.is_tcp_stream && new_ri < 0 {
         slot.allow_retry_connect = false;
     }
     slot.tried_target_mask = core::shl_sat_u64(1, new_ti as u32) as u16;
