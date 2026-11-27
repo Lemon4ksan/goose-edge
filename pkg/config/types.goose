@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Strongly typed bounded configuration schema for goose-edge.
+// Core configuration schemas, limits, secret zeroization, and scalar parsers for goose-edge.
 namespace config;
 
 import std;
@@ -52,13 +52,13 @@ struct HashKeySpec {
     param: u8[..128]   = [],
 }
 
-struct SniCertConfig {
-    domain:    u8[..255] = [],
+struct ListenerTlsConfig {
     cert_file: u8[..256] = [],
     key_file:  u8[..256] = [],
 }
 
-struct ListenerTlsConfig {
+struct SniCertConfig {
+    domain:    u8[..255] = [],
     cert_file: u8[..256] = [],
     key_file:  u8[..256] = [],
 }
@@ -115,15 +115,6 @@ struct HealthCheckConfig {
     expected_status:     u16             = 200,
 }
 
-struct TargetConfig {
-    id:       u8[..64]  = [],
-    host:     u8[..128] = [],
-    port:     u16       = 0,
-    weight:   u16       = 1,
-    use_tls:  bool      = false,
-    sni_host: u8[..128] = [],
-}
-
 struct DnsDiscoveryConfig {
     enabled:     bool      = false,
     hostname:    u8[..128] = [],
@@ -132,6 +123,15 @@ struct DnsDiscoveryConfig {
     weight:      u16       = 1,
     use_tls:     bool      = false,
     sni_host:    u8[..128] = [],
+}
+
+struct TargetConfig {
+    id:       u8[..64]  = [],
+    host:     u8[..128] = [],
+    port:     u16       = 0,
+    weight:   u16       = 1,
+    use_tls:  bool      = false,
+    sni_host: u8[..128] = [],
 }
 
 struct PoolConfig {
@@ -204,4 +204,91 @@ fn reset_edge_config(cfg: EdgeConfig&) {
     cfg.pools.clear();
     cfg.routes.clear();
     cfg.runtime = RuntimeConfig { .. };
+}
+
+fn is_loopback_bind_host(host: const u8[:]) -> bool {
+    guard host.len > 0 else { return false; }
+    if host.eq_ascii_fold("localhost") { return true; }
+    let ip, ok = core::parse_ip_addr(host);
+    guard ok else { return false; }
+    if ip.family == core::IpFamily.V4 {
+        return ip.bytes[0] == 127;
+    }
+    if ip.family == core::IpFamily.V6 {
+        for i in 15 {
+            if ip.bytes[i] != 0 { return false; }
+        }
+        return ip.bytes[15] == 1;
+    }
+    return false;
+}
+
+fn is_valid_bind_host(host: const u8[:]) -> bool {
+    guard host.len > 0 else { return false; }
+    if host.eq_ascii_fold("localhost") { return true; }
+    let _, ok = core::parse_ip_addr(host);
+    return ok;
+}
+
+fn is_valid_acme_email(email: const u8[:]) -> bool {
+    guard email.len > 0 && email.len <= MAX_ACME_CONTACT_LEN else { return false; }
+    guard email.validate_utf8() &&
+        core::swar_find_ctl(email) == email.len &&
+        !email.contains_byte(0x7F) &&
+        !email.contains_byte(' ') else {
+        return false;
+    }
+    let local, domain, ok_at = email.split_once_byte('@');
+    return ok_at && local.len > 0 && domain.len > 0 && !domain.contains_byte('@');
+}
+
+inline fn is_valid_http_field_name(name: const u8[:]) -> bool {
+    guard name.len > 0 else { return false; }
+    for b in name {
+        if !core::is_tchar(b) { return false; }
+    }
+    return true;
+}
+
+inline fn is_valid_query_param_name(name: const u8[:]) -> bool {
+    guard name.len > 0 else { return false; }
+    for b in name {
+        if b <= 0x20 || b >= 0x7F || b == '&' || b == '=' || b == '#' { return false; }
+    }
+    return true;
+}
+
+// Parses a consistent-hash key source (`"client_ip"`, `"header:<Name>"`, `"query:<Param>"`, `"path"`).
+//
+// Example:
+//   raw = "header:X-Tenant-Id"
+//   returns: HashKeySpec { kind: HashKeyKind.Header, param: "X-Tenant-Id" }, true
+fn parse_hash_key_source(raw: const u8[:]) -> HashKeySpec, bool {
+    var spec = HashKeySpec { .. };
+    if raw.len == 0 || raw.eq_ascii_fold("none") {
+        return spec, true;
+    }
+    if raw.eq_ascii_fold("client_ip") {
+        spec.kind = HashKeyKind.ClientIp;
+        return spec, true;
+    }
+    if raw.eq_ascii_fold("path") {
+        spec.kind = HashKeyKind.Path;
+        return spec, true;
+    }
+    let hdr_name, is_hdr = raw.strip_prefix_fold("header:");
+    if is_hdr {
+        guard hdr_name.len > 0 && is_valid_http_field_name(hdr_name) else { return spec, false; }
+        guard spec.param.try_set(hdr_name) else { return spec, false; }
+        spec.kind = HashKeyKind.Header;
+        return spec, true;
+    }
+    let q_name, is_q = raw.strip_prefix_fold("query:");
+    if is_q {
+        guard q_name.len > 0 && is_valid_query_param_name(q_name) else { return spec, false; }
+        guard spec.param.try_set(q_name) else { return spec, false; }
+        spec.kind = HashKeyKind.Query;
+        return spec, true;
+    }
+    return spec, false;
 }

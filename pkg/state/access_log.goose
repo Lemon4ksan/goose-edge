@@ -54,12 +54,18 @@ fn should_emit_access_log(log_level: const u8[:], status_code: i32, has_err: boo
 //   returns: "/hook/endpoint"
 fn strip_query_for_access_log(raw_uri: const u8[:]) -> const u8[:] {
     let q_idx = raw_uri.index_of_byte('?');
-    var end = if q_idx >= 0 { q_idx } else { raw_uri.len };
+    var end = raw_uri.len;
+    if q_idx >= 0 && q_idx <= raw_uri.len {
+        end = q_idx;
+    }
+    guard end >= 0 && end <= raw_uri.len else { return raw_uri[..0]; }
     let h_idx = raw_uri[..end].index_of_byte('#');
-    if h_idx >= 0 {
+    if h_idx >= 0 && h_idx <= end {
         end = h_idx;
     }
-    return raw_uri[..min(end, MAX_ACCESS_LOG_PATH_LEN)];
+    let clamped = min(end, MAX_ACCESS_LOG_PATH_LEN);
+    guard clamped >= 0 && clamped <= raw_uri.len else { return raw_uri[..0]; }
+    return raw_uri[..clamped];
 }
 
 inline fn access_log_proto_name(p: AccessLogProto) -> const u8[:] {

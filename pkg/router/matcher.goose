@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Host header normalization, host/path-prefix route matching, and URI rewriting.
+// Public host normalization, route matching, and URI rewriting for goose-edge.
 namespace router;
 
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import pkg.config.config;
-
-const HOST_TIER_NONE:     i32 = 0;
-const HOST_TIER_CATCHALL: i32 = 1;
-const HOST_TIER_WILDCARD: i32 = 2;
-const HOST_TIER_EXACT:    i32 = 3;
+import .matcher_internal;
 
 struct RouteMatch {
     route_idx:     i32        = -1,
@@ -22,31 +18,6 @@ inline fn reset_route_match(out_match: RouteMatch&) {
     out_match.route_idx = -1;
     out_match.pool_idx = -1;
     out_match.rewritten_uri.clear();
-}
-
-fn is_valid_port_str(port_str: const u8[:]) -> bool {
-    guard port_str.len > 0 && port_str.len <= 5 else { return false; }
-    let port, ok = port_str.parse_u32_dec();
-    return ok && port >= 1 && port <= 65535;
-}
-
-inline fn is_valid_domain_char(b: u8) -> bool {
-    if b <= 0x20 || b >= 0x7F { return false; }
-    return b != '/' && b != '\\' && b != '@' && b != '?' && b != '#' &&
-        b != '[' && b != ']' && b != ':' && b != '*';
-}
-
-fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
-    let close_idx = raw_host.index_of_byte(']');
-    guard close_idx > 1 else { return false; }
-    let inner = raw_host[1..close_idx];
-    let rest = raw_host[close_idx + 1..];
-    if rest.len > 0 {
-        guard rest[0] == ':' && is_valid_port_str(rest[1..]) else { return false; }
-    }
-    let ip, ok = core::parse_ip_addr(inner);
-    guard ok && ip.family == core::IpFamily.V6 else { return false; }
-    return core::format_ip_addr(ip, out_host);
 }
 
 // Normalizes an HTTP `Host` header value by lowercasing ASCII, stripping
@@ -62,7 +33,7 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     guard raw_host.len > 0 else { return false; }
 
     if raw_host[0] == '[' {
-        return normalize_bracketed_ipv6(raw_host, out_host);
+        return router_internal::normalize_bracketed_ipv6(raw_host, out_host);
     }
 
     let first_colon = raw_host.index_of_byte(':');
@@ -70,9 +41,11 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     guard first_colon == last_colon else { return false; }
 
     var host_part = raw_host;
-    if first_colon >= 0 {
+    if first_colon >= 0 && first_colon < raw_host.len {
         host_part = raw_host[..first_colon];
-        guard is_valid_port_str(raw_host[first_colon + 1..]) else { return false; }
+        guard router_internal::is_valid_port_str(raw_host[first_colon + 1..]) else {
+            return false;
+        }
     }
 
     let trimmed_host, _ = host_part.strip_suffix(".");
@@ -82,7 +55,7 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
 
     var prev_dot = false;
     for b in host_part {
-        guard is_valid_domain_char(b) else {
+        guard router_internal::is_valid_domain_char(b) else {
             out_host.clear();
             return false;
         }
@@ -100,40 +73,6 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     return true;
 }
 
-fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
-    if route_host == "*" {
-        return HOST_TIER_CATCHALL;
-    }
-    var pat = route_host.trim_end_byte('.');
-    guard pat.len > 0 else { return HOST_TIER_NONE; }
-    if pat.len > 2 && pat[0] == '*' && pat[1] == '.' {
-        let suffix = pat[1..];
-        if norm_host.len > suffix.len && norm_host.ends_with_fold(suffix) {
-            return HOST_TIER_WILDCARD;
-        }
-        return HOST_TIER_NONE;
-    }
-    if pat.len >= 2 && pat[0] == '[' && pat[pat.len - 1] == ']' {
-        pat = pat[1..^1];
-    }
-    if norm_host.eq_ascii_fold(pat) {
-        return HOST_TIER_EXACT;
-    }
-    return HOST_TIER_NONE;
-}
-
-fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
-    guard prefix.len > 0 && prefix[0] == '/' else { return false; }
-    if prefix.len == 1 {
-        return path.len > 0 && path[0] == '/';
-    }
-    guard path.starts_with(prefix) else { return false; }
-    if prefix[prefix.len - 1] == '/' {
-        return true;
-    }
-    return path.len == prefix.len || path[prefix.len] == '/';
-}
-
 fn rewrite_route_uri(
     path:         const u8[:],
     query:        const u8[:],
@@ -144,7 +83,8 @@ fn rewrite_route_uri(
     out_uri.clear();
     var rest = path;
     let clean_strip = strip_prefix.trim_end_byte('/');
-    if clean_strip.len > 0 && matches_path_prefix(path, clean_strip) {
+    if clean_strip.len > 0 && path.len >= clean_strip.len &&
+        router_internal::matches_path_prefix(path, clean_strip) {
         rest = path[clean_strip.len..];
     }
 
@@ -162,91 +102,16 @@ fn rewrite_route_uri(
     return true;
 }
 
-fn is_forbidden_encoded_byte(hi: i32, lo: i32, is_path: bool) -> bool {
-    let val = (hi << 4) | lo;
-    if val == 0x00 || val == 0x0A || val == 0x0D { return true; }
-    return is_path && (val == 0x2F || val == 0x5C);
-}
-
-fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
-    var dots: i64 = 0;
-    var i:    i64 = 0;
-    while i < seg.len {
-        if seg[i] == '.' {
-            dots += 1;
-            i += 1;
-            continue;
-        }
-        let is_pct_dot = seg[i] == '%' && i + 2 < seg.len &&
-            seg[i + 1] == '2' && (seg[i + 2] == 'e' || seg[i + 2] == 'E');
-        guard is_pct_dot else { return false; }
-        dots += 1;
-        i += 3;
-    }
-    return dots == 1 || dots == 2;
-}
-
-fn has_safe_uri_encoding(s: const u8[:], is_path: bool) -> bool {
-    var i: i64 = 0;
-    while i < s.len {
-        if is_path && s[i] == '\\' { return false; }
-        if s[i] != '%' {
-            i += 1;
-            continue;
-        }
-        guard i + 2 < s.len else { return false; }
-        let hi = core::hex_digit_to_val(s[i + 1]);
-        let lo = core::hex_digit_to_val(s[i + 2]);
-        guard hi >= 0 && lo >= 0 && !is_forbidden_encoded_byte(hi, lo, is_path) else {
-            return false;
-        }
-        i += 3;
-    }
-    return true;
-}
-
-fn has_no_dot_segments(path: const u8[:]) -> bool {
-    var pos: i64 = 1;
-    while pos <= path.len {
-        let rel = path[pos..].index_of_byte('/');
-        let end = if rel >= 0 { pos + rel } else { path.len };
-        if is_dot_segment_encoded(path[pos..end]) { return false; }
-        if rel < 0 { break; }
-        pos = end + 1;
-    }
-    return true;
-}
-
 fn is_valid_match_uri(uri: const u8[:]) -> bool {
     guard uri.len > 0 && uri[0] == '/' else { return false; }
     guard core::swar_find_ctl(uri) == uri.len && !uri.contains_byte(0x7F) else { return false; }
     guard !uri.contains_byte(' ') && !uri.contains_byte('#') else { return false; }
     let path, query, has_query = uri.split_once_byte('?');
-    guard has_safe_uri_encoding(path, true) && has_no_dot_segments(path) else { return false; }
-    return !has_query || has_safe_uri_encoding(query, false);
-}
-
-fn select_best_route_idx(
-    routes:    const config::RouteConfig[:],
-    norm_host: const u8[:],
-    path:      const u8[:],
-) -> i64 {
-    var best_idx:    i64 = -1;
-    var best_tier:   i32 = HOST_TIER_NONE;
-    var best_pfx_ln: i64 = -1;
-    for &rt, i in routes {
-        let tier = classify_host_match(rt.host[..], norm_host);
-        if tier == HOST_TIER_NONE || !matches_path_prefix(path, rt.path_prefix[..]) {
-            continue;
-        }
-        let pfx_len = rt.path_prefix.len;
-        if tier > best_tier || (tier == best_tier && pfx_len > best_pfx_ln) {
-            best_idx = i;
-            best_tier = tier;
-            best_pfx_ln = pfx_len;
-        }
+    guard router_internal::has_safe_uri_encoding(path, true) &&
+        router_internal::has_no_dot_segments(path) else {
+        return false;
     }
-    return best_idx;
+    return !has_query || router_internal::has_safe_uri_encoding(query, false);
 }
 
 // Selects the highest-precedence matching route (exact host > wildcard `*.dom`
@@ -271,8 +136,8 @@ fn match_route(
     let path, query, has_query = uri.split_once_byte('?');
     guard path.len > 0 && path[0] == '/' else { return false; }
 
-    let best_idx = select_best_route_idx(routes, norm_host[..], path);
-    guard best_idx >= 0 else { return false; }
+    let best_idx = router_internal::select_best_route_idx(routes, norm_host[..], path);
+    guard best_idx >= 0 && best_idx < routes.len else { return false; }
     let winner .= routes[best_idx];
     guard rewrite_route_uri(path, query, has_query, winner.strip_prefix[..], out_match.rewritten_uri) else {
         reset_route_match(out_match);
