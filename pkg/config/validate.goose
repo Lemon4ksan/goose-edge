@@ -33,6 +33,14 @@ fn is_valid_log_level(level: const u8[:]) -> bool {
         level.eq_ascii_fold("warn") || level.eq_ascii_fold("error");
 }
 
+fn is_valid_node_id(id: const u8[:]) -> bool {
+    guard id.len >= 1 && id.len <= 64 else { return false; }
+    for b in id {
+        guard core::is_ascii_vchar(b) && b != '"' && b != '\'' && b != '\\' else { return false; }
+    }
+    return true;
+}
+
 fn is_valid_bind_host(host: const u8[:]) -> bool {
     guard host.len > 0 else { return false; }
     if host.eq_ascii_fold("localhost") { return true; }
@@ -44,12 +52,17 @@ fn validate_listener(l: const ListenerConfig&, acme: const AcmeConfig&) -> bool 
     guard l.name.len > 0 && is_valid_bind_host(l.bind_host[..]) && l.bind_port > 0 else {
         return false;
     }
-    if l.protocol == ListenerProtocol.Https && l.redirect_to_https {
-        return false;
-    }
     let has_cert = l.tls.cert_file.len > 0;
     let has_key = l.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
+    if l.protocol == ListenerProtocol.Tcp {
+        guard l.tcp_pool.len > 0 && !l.redirect_to_https && !l.acme_enabled else { return false; }
+        return !has_cert && l.sni_certs.len == 0;
+    }
+    guard l.tcp_pool.len == 0 && !l.proxy_protocol_v2 else { return false; }
+    if l.protocol == ListenerProtocol.Https && l.redirect_to_https {
+        return false;
+    }
     if l.protocol == ListenerProtocol.Https && !has_cert {
         guard l.acme_enabled && acme.enabled && acme.domains.len > 0 else { return false; }
     }
@@ -85,7 +98,7 @@ fn validate_control(ctrl: const ControlConfig&) -> bool {
     let has_cert = ctrl.tls.cert_file.len > 0;
     let has_key = ctrl.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
-    if !is_loopback_bind_host(ctrl.bind_host[..]) {
+    if !is_loopback_bind_host(ctrl.bind_host[..]) && !ctrl.allow_insecure_http {
         guard has_cert && has_key else { return false; }
     }
     return true;
@@ -128,11 +141,14 @@ fn validate_acme(acme: const AcmeConfig&) -> bool {
 fn validate_pool_health_check(hc: const HealthCheckConfig&) -> bool {
     guard hc.path.len <= 64 else { return false; }
     if !hc.enabled { return true; }
-    guard hc.path.len > 0 && hc.path[0] == '/' else { return false; }
     guard hc.interval_ms > 0 && hc.timeout_ms > 0 && hc.timeout_ms <= hc.interval_ms else {
         return false;
     }
     guard hc.healthy_threshold > 0 && hc.unhealthy_threshold > 0 else { return false; }
+    if hc.mode == HealthCheckMode.Tcp {
+        return true;
+    }
+    guard hc.path.len > 0 && hc.path[0] == '/' else { return false; }
     return hc.expected_status >= 100 && hc.expected_status <= 599;
 }
 
@@ -200,6 +216,9 @@ fn validate_pool(pool: const PoolConfig&) -> bool {
         guard validate_dns_discovery(pool.discovery) else { return false; }
         return pool.targets.len == 0 || validate_pool_targets(pool.targets[..]);
     }
+    if pool.dynamic_targets {
+        return pool.targets.len == 0 || validate_pool_targets(pool.targets[..]);
+    }
     return validate_pool_targets(pool.targets[..]);
 }
 
@@ -241,6 +260,9 @@ fn validate_routes(routes: const RouteConfig[:], pools: const PoolConfig[:]) -> 
 }
 
 fn validate_runtime(rt: const RuntimeConfig&) -> bool {
+    if rt.node_id.len > 0 {
+        guard is_valid_node_id(rt.node_id[..]) else { return false; }
+    }
     guard rt.workers >= MIN_WORKERS && rt.workers <= MAX_WORKERS else { return false; }
     guard rt.max_conns_per_worker >= 1 && rt.max_conns_per_worker <= MAX_CONNS_PER_WORKER_LIMIT else {
         return false;
@@ -258,6 +280,24 @@ fn validate_runtime(rt: const RuntimeConfig&) -> bool {
     for b in rt.log_path[..] {
         guard b >= 0x20 && b != 0x7F else { return false; }
     }
+    for b in rt.maintenance_html_file[..] {
+        guard b >= 0x20 && b != 0x7F else { return false; }
+    }
+    return true;
+}
+
+fn validate_tcp_listeners_and_routes(cfg: const EdgeConfig&) -> bool {
+    var has_l7_listener = false;
+    for &l in cfg.listeners {
+        if l.protocol == ListenerProtocol.Tcp {
+            guard pool_exists(cfg.pools[..], l.tcp_pool[..]) else { return false; }
+        } else {
+            has_l7_listener = true;
+        }
+    }
+    if has_l7_listener || cfg.routes.len > 0 {
+        return validate_routes(cfg.routes[..], cfg.pools[..]);
+    }
     return true;
 }
 
@@ -267,7 +307,7 @@ fn validate_config(cfg: const EdgeConfig&) -> bool {
     guard validate_control(cfg.control) else { return false; }
     guard validate_acme(cfg.acme) else { return false; }
     guard validate_pools(cfg.pools[..]) else { return false; }
-    guard validate_routes(cfg.routes[..], cfg.pools[..]) else { return false; }
+    guard validate_tcp_listeners_and_routes(cfg) else { return false; }
     guard validate_runtime(cfg.runtime) else { return false; }
     return true;
 }

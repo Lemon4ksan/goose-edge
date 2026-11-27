@@ -31,6 +31,12 @@ const MAX_DNS_DISCOVERY_WEIGHT:      u16 = 1000;
 enum ListenerProtocol {
     Http,
     Https,
+    Tcp,
+}
+
+enum HealthCheckMode {
+    Http,
+    Tcp,
 }
 
 enum HashKeyKind {
@@ -69,13 +75,16 @@ struct ListenerConfig {
     enable_h2:         bool                = true,
     enable_h3:         bool                = true,
     alpn_protocols:    u8[..16][..4]       = [],
+    tcp_pool:          u8[..64]            = [],
+    proxy_protocol_v2: bool                = false,
 }
 
 struct ControlConfig {
-    bind_host:    u8[..64]          = "127.0.0.1",
-    bind_port:    u16               = 9090,
-    bearer_token: u8[..256]         = [],
-    tls:          ListenerTlsConfig = ListenerTlsConfig { .. },
+    bind_host:           u8[..64]          = "127.0.0.1",
+    bind_port:           u16               = 9090,
+    bearer_token:        u8[..256]         = [],
+    allow_insecure_http: bool              = false,
+    tls:                 ListenerTlsConfig = ListenerTlsConfig { .. },
 }
 
 struct AcmeConfig {
@@ -96,13 +105,14 @@ struct PoolTimeouts {
 }
 
 struct HealthCheckConfig {
-    enabled:             bool     = true,
-    path:                u8[..64] = "/healthz",
-    interval_ms:         u64      = 5000,
-    timeout_ms:          u64      = 2000,
-    healthy_threshold:   u32      = 2,
-    unhealthy_threshold: u32      = 3,
-    expected_status:     u16      = 200,
+    enabled:             bool            = true,
+    mode:                HealthCheckMode = HealthCheckMode.Http,
+    path:                u8[..64]        = "/healthz",
+    interval_ms:         u64             = 5000,
+    timeout_ms:          u64             = 2000,
+    healthy_threshold:   u32             = 2,
+    unhealthy_threshold: u32             = 3,
+    expected_status:     u16             = 200,
 }
 
 struct TargetConfig {
@@ -133,6 +143,7 @@ struct PoolConfig {
     timeouts:             PoolTimeouts       = PoolTimeouts { .. },
     health_check:         HealthCheckConfig  = HealthCheckConfig { .. },
     discovery:            DnsDiscoveryConfig = DnsDiscoveryConfig { .. },
+    dynamic_targets:      bool               = false,
     targets:              TargetConfig[..16] = [],
 }
 
@@ -157,14 +168,16 @@ struct RouteConfig {
 }
 
 struct RuntimeConfig {
-    workers:              i32       = 4,
-    max_conns_per_worker: i32       = 512,
-    drain_timeout_sec:    i32       = 30,
-    max_header_bytes:     i64       = 8192,
-    trust_xff:            bool      = false,
-    via_pseudonym:        u8[..32]  = "goose-edge",
-    log_level:            u8[..16]  = "info",
-    log_path:             u8[..256] = [],
+    node_id:               u8[..64]  = [],
+    workers:               i32       = 4,
+    max_conns_per_worker:  i32       = 512,
+    drain_timeout_sec:     i32       = 30,
+    max_header_bytes:      i64       = 8192,
+    trust_xff:             bool      = false,
+    via_pseudonym:         u8[..32]  = "goose-edge",
+    log_level:             u8[..16]  = "info",
+    log_path:              u8[..256] = [],
+    maintenance_html_file: u8[..256] = [],
 }
 
 root struct EdgeConfig {

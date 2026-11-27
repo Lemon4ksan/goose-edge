@@ -162,10 +162,68 @@ fn rewrite_route_uri(
     return true;
 }
 
-inline fn is_valid_match_uri(uri: const u8[:]) -> bool {
+fn is_forbidden_encoded_byte(hi: i32, lo: i32, is_path: bool) -> bool {
+    let val = (hi << 4) | lo;
+    if val == 0x00 || val == 0x0A || val == 0x0D { return true; }
+    return is_path && (val == 0x2F || val == 0x5C);
+}
+
+fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
+    var dots: i64 = 0;
+    var i:    i64 = 0;
+    while i < seg.len {
+        if seg[i] == '.' {
+            dots += 1;
+            i += 1;
+            continue;
+        }
+        let is_pct_dot = seg[i] == '%' && i + 2 < seg.len &&
+            seg[i + 1] == '2' && (seg[i + 2] == 'e' || seg[i + 2] == 'E');
+        guard is_pct_dot else { return false; }
+        dots += 1;
+        i += 3;
+    }
+    return dots == 1 || dots == 2;
+}
+
+fn has_safe_uri_encoding(s: const u8[:], is_path: bool) -> bool {
+    var i: i64 = 0;
+    while i < s.len {
+        if is_path && s[i] == '\\' { return false; }
+        if s[i] != '%' {
+            i += 1;
+            continue;
+        }
+        guard i + 2 < s.len else { return false; }
+        let hi = core::hex_digit_to_val(s[i + 1]);
+        let lo = core::hex_digit_to_val(s[i + 2]);
+        guard hi >= 0 && lo >= 0 && !is_forbidden_encoded_byte(hi, lo, is_path) else {
+            return false;
+        }
+        i += 3;
+    }
+    return true;
+}
+
+fn has_no_dot_segments(path: const u8[:]) -> bool {
+    var pos: i64 = 1;
+    while pos <= path.len {
+        let rel = path[pos..].index_of_byte('/');
+        let end = if rel >= 0 { pos + rel } else { path.len };
+        if is_dot_segment_encoded(path[pos..end]) { return false; }
+        if rel < 0 { break; }
+        pos = end + 1;
+    }
+    return true;
+}
+
+fn is_valid_match_uri(uri: const u8[:]) -> bool {
     guard uri.len > 0 && uri[0] == '/' else { return false; }
     guard core::swar_find_ctl(uri) == uri.len && !uri.contains_byte(0x7F) else { return false; }
-    return !uri.contains_byte(' ') && !uri.contains_byte('#');
+    guard !uri.contains_byte(' ') && !uri.contains_byte('#') else { return false; }
+    let path, query, has_query = uri.split_once_byte('?');
+    guard has_safe_uri_encoding(path, true) && has_no_dot_segments(path) else { return false; }
+    return !has_query || has_safe_uri_encoding(query, false);
 }
 
 fn select_best_route_idx(

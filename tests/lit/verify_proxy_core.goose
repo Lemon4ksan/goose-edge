@@ -241,7 +241,10 @@ fn test_invalid_uri_and_connect_rejects(
     limiters: security::EdgeRateLimiter[>..]&,
 ) {
     var dec = dataplane::CoreDecision { .. };
-    let bad_uris: const u8[:][3] = [".attacker.com:443", "*", "/bad\r\nInjected: 1"];
+    let bad_uris: const u8[:][8] = [
+        ".attacker.com:443", "*", "/bad\r\nInjected: 1",
+        "/a%00b", "/../../etc/passwd", "/%2e%2e/etc/passwd", "/a%5cb", "/a?x=%00",
+    ];
     for u in bad_uris {
         var u_head = dataplane::ProxyRequestHead { .. };
         assert(u_head.method.try_set("GET"));
@@ -622,6 +625,7 @@ fn test_empty_pool_returns_503() {
     let p_empty = make_pool("empty-pool", proxy::LbPolicy.RoundRobin, config::HashKeyKind.None, "");
     snap.pools.push(p_empty);
     snap.routes.push(make_route("empty", "*", "/empty", "", "empty-pool"));
+    snap.routes.push(make_route("api", "*", "/v1", "", "empty-pool"));
     wire_snapshot_routes(snap);
 
     var limiters: security::EdgeRateLimiter[>..] = [];
@@ -638,6 +642,28 @@ fn test_empty_pool_returns_503() {
     assert(dec.status_code == 503);
     assert(dec.pool_idx == 0 && dec.target_idx == -1);
     assert(core::contains(dec.response_wire[..], "HTTP/1.1 503 Service Unavailable\r\n"));
+
+    // Branded HTML maintenance page on browser `Accept: text/html` (skipped for JSON and `/v1/*`).
+    assert(snap.maintenance_html.try_set("<!doctype html><html><body>MAINT_OK</body></html>"));
+    let raw_html: const u8[:] = "GET /empty/item HTTP/1.1\r\nHost: svc.test\r\nAccept: text/html,application/xhtml+xml\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_html, 8192, "198.51.100.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 6000000001, dec));
+    assert(dec.status_code == 503);
+    assert(core::contains(dec.response_wire[..], "Content-Type: text/html; charset=utf-8\r\n"));
+    assert(core::contains(dec.response_wire[..], "Retry-After: 5\r\n"));
+    assert(core::contains(dec.response_wire[..], "MAINT_OK"));
+
+    let raw_json: const u8[:] = "GET /empty/item HTTP/1.1\r\nHost: svc.test\r\nAccept: application/json\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_json, 8192, "198.51.100.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 6000000002, dec));
+    assert(dec.status_code == 503);
+    assert(!core::contains(dec.response_wire[..], "MAINT_OK"));
+
+    let raw_api: const u8[:] = "GET /v1/schedule HTTP/1.1\r\nHost: svc.test\r\nAccept: text/html\r\n\r\n";
+    assert(dataplane::parse_http1_request_head(raw_api, 8192, "198.51.100.8", false, head, body_off) == 1);
+    assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 6000000003, dec));
+    assert(dec.status_code == 503);
+    assert(!core::contains(dec.response_wire[..], "MAINT_OK"));
 }
 
 fn test_ws_upgrade_policy(

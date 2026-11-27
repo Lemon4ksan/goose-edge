@@ -167,6 +167,8 @@ root struct RuntimeSnapshot {
     config_version:     u64                         = 0,
     is_draining:        bool                        = false,
     runtime:            config::RuntimeConfig       = config::RuntimeConfig { .. },
+    acme_storage_dir:   u8[..256]                   = [],
+    maintenance_html:   u8[..12288]                 = [],
     sni:                server::SniRegistry         = server::SniRegistry { .. },
     acme_challenges:    auth::AcmeChallenge[..32]   = [],
     route_pool_indices: i32[..64]                   = [],
@@ -179,21 +181,23 @@ root struct RuntimeSnapshot {
 }
 
 root struct CoordinatorState {
-    config_version:  u64                         = 0,
-    started_at_sec:  i64                         = 0,
-    is_draining:     bool                        = false,
-    config_path:     u8[..256]                   = [],
-    control:         config::ControlConfig       = config::ControlConfig { .. },
-    acme:            config::AcmeConfig          = config::AcmeConfig { .. },
-    runtime:         config::RuntimeConfig       = config::RuntimeConfig { .. },
-    sni:             server::SniRegistry         = server::SniRegistry { .. },
-    acme_challenges: auth::AcmeChallenge[..32]   = [],
-    listeners:       config::ListenerConfig[>..] = [],
-    pools:           CoordinatorPool[>..]        = [],
-    routes:          config::RouteConfig[>..]    = [],
-    sni_certs:       SniCertMeta[>..]            = [],
-    sni_cert_arena:  u8[>..]                     = [],
-    sni_key_arena:   u8[>..]                     = [],
+    config_version:   u64                         = 0,
+    started_at_sec:   i64                         = 0,
+    is_draining:      bool                        = false,
+    node_id:          u8[..64]                    = [],
+    config_path:      u8[..256]                   = [],
+    control:          config::ControlConfig       = config::ControlConfig { .. },
+    acme:             config::AcmeConfig          = config::AcmeConfig { .. },
+    runtime:          config::RuntimeConfig       = config::RuntimeConfig { .. },
+    maintenance_html: u8[..12288]                 = [],
+    sni:              server::SniRegistry         = server::SniRegistry { .. },
+    acme_challenges:  auth::AcmeChallenge[..32]   = [],
+    listeners:        config::ListenerConfig[>..] = [],
+    pools:            CoordinatorPool[>..]        = [],
+    routes:           config::RouteConfig[>..]    = [],
+    sni_certs:        SniCertMeta[>..]            = [],
+    sni_cert_arena:   u8[>..]                     = [],
+    sni_key_arena:    u8[>..]                     = [],
 }
 
 // Scrubs sensitive JSON configuration bytes from `cmd`.
@@ -216,6 +220,8 @@ fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
     snap.config_version = 0;
     snap.is_draining = false;
     snap.runtime = config::RuntimeConfig { .. };
+    snap.acme_storage_dir.clear();
+    snap.maintenance_html.clear();
     snap.acme_challenges.clear();
     snap.route_pool_indices.clear();
     snap.listeners.clear();
@@ -234,10 +240,12 @@ fn zeroize_coordinator_state(st: CoordinatorState&) {
     st.config_version = 0;
     st.started_at_sec = 0;
     st.is_draining = false;
+    st.node_id.clear();
     st.config_path.clear();
     st.control = config::ControlConfig { .. };
     st.acme = config::AcmeConfig { .. };
     st.runtime = config::RuntimeConfig { .. };
+    st.maintenance_html.clear();
     st.acme_challenges.clear();
     st.listeners.clear();
     st.pools.clear();
@@ -709,6 +717,10 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
     out.config_version = st.config_version;
     out.is_draining = st.is_draining;
     out.runtime = st.runtime;
+    out.maintenance_html = st.maintenance_html;
+    if st.acme.enabled && st.acme.storage_dir.len > 0 {
+        guard out.acme_storage_dir.try_set(st.acme.storage_dir[..]) else { return false; }
+    }
     out.acme_challenges = st.acme_challenges;
 
     for &l in st.listeners {
@@ -911,12 +923,28 @@ inline fn encode_listener_caps_and_alpn(
     return true;
 }
 
+inline fn listener_proto_to_wire(p: config::ListenerProtocol) -> u8 {
+    return match p {
+        Http => 0,
+        Https => 1,
+        Tcp => 2,
+    };
+}
+
+inline fn wire_to_listener_proto(v: u8) -> config::ListenerProtocol, bool {
+    if v == 0 { return config::ListenerProtocol.Http, true; }
+    if v == 1 { return config::ListenerProtocol.Https, true; }
+    if v == 2 { return config::ListenerProtocol.Tcp, true; }
+    return config::ListenerProtocol.Http, false;
+}
+
 inline fn encode_listener_cfg(b: core::ByteBuilder&, l: const config::ListenerConfig&) -> bool {
     guard put_str_u8(b, l.name[..]) && put_str_u8(b, l.bind_host[..]) else { return false; }
     b.put_u16(l.bind_port);
-    let proto_u8: u8 = if l.protocol == config::ListenerProtocol.Https { 1 } else { 0 };
-    b.put_u8(proto_u8);
+    b.put_u8(listener_proto_to_wire(l.protocol));
     b.put_u8(if l.redirect_to_https { 1 } else { 0 });
+    guard put_str_u8(b, l.tcp_pool[..]) else { return false; }
+    b.put_u8(if l.proxy_protocol_v2 { 1 } else { 0 });
     guard put_str_u16(b, l.tls.cert_file[..]) && put_str_u16(b, l.tls.key_file[..]) else {
         return false;
     }
@@ -1015,6 +1043,7 @@ inline fn encode_snapshot_pool(b: core::ByteBuilder&, p: const SnapshotPool&) ->
     put_u64_be(b, p.timeouts.idle_ms);
 
     b.put_u8(if p.health_check.enabled { 1 } else { 0 });
+    b.put_u8(if p.health_check.mode == config::HealthCheckMode.Tcp { 1 } else { 0 });
     guard put_str_u8(b, p.health_check.path[..]) else { return false; }
     put_u64_be(b, p.health_check.interval_ms);
     put_u64_be(b, p.health_check.timeout_ms);
@@ -1093,9 +1122,13 @@ inline fn encode_snapshot_header_and_runtime(
     b.put_u32(snap.runtime.drain_timeout_sec as! u32);
     put_u64_be(b, snap.runtime.max_header_bytes as! u64);
     b.put_u8(if snap.runtime.trust_xff { 1 } else { 0 });
-    return put_str_u8(b, snap.runtime.via_pseudonym[..]) &&
+    return put_str_u8(b, snap.runtime.node_id[..]) &&
+        put_str_u8(b, snap.runtime.via_pseudonym[..]) &&
         put_str_u8(b, snap.runtime.log_level[..]) &&
-        put_str_u16(b, snap.runtime.log_path[..]);
+        put_str_u16(b, snap.runtime.log_path[..]) &&
+        put_str_u16(b, snap.runtime.maintenance_html_file[..]) &&
+        put_str_u16(b, snap.acme_storage_dir[..]) &&
+        put_str_u16(b, snap.maintenance_html[..]);
 }
 
 inline fn encode_snapshot_routes_and_acme(
@@ -1214,10 +1247,15 @@ inline fn decode_listener_cfg(raw: const u8[:], idx: i64&, out: RuntimeSnapshot&
     let port, ok_p = read_wire_u16(raw, idx);
     let proto_b, ok_pr = read_wire_u8(raw, idx);
     let redir_b, ok_rd = read_wire_u8(raw, idx);
-    guard ok_p && ok_pr && ok_rd && proto_b <= 1 else { return false; }
+    let proto, ok_proto = wire_to_listener_proto(proto_b);
+    guard ok_p && ok_pr && ok_rd && ok_proto else { return false; }
     l.bind_port = port;
-    l.protocol = if proto_b == 1 { config::ListenerProtocol.Https } else { config::ListenerProtocol.Http };
+    l.protocol = proto;
     l.redirect_to_https = redir_b != 0;
+    guard read_str_u8_into(raw, idx, l.tcp_pool) else { return false; }
+    let pp2_b, ok_pp2 = read_wire_u8(raw, idx);
+    guard ok_pp2 else { return false; }
+    l.proxy_protocol_v2 = pp2_b != 0;
 
     guard read_str_u16_into(raw, idx, l.tls.cert_file) &&
         read_str_u16_into(raw, idx, l.tls.key_file) else {
@@ -1310,7 +1348,10 @@ inline fn decode_pool_timeouts_and_hc(
     };
 
     let hc_en, ok_he = read_wire_u8(raw, idx);
-    guard ok_he && read_str_u8_into(raw, idx, p.health_check.path) else { return 0, false; }
+    let hc_mode_b, ok_hm = read_wire_u8(raw, idx);
+    guard ok_he && ok_hm && hc_mode_b <= 1 && read_str_u8_into(raw, idx, p.health_check.path) else {
+        return 0, false;
+    }
     let hc_iv, ok_hi = read_wire_u64_be(raw, idx);
     let hc_to, ok_ht = read_wire_u64_be(raw, idx);
     let hc_hs, ok_hh = read_wire_u32(raw, idx);
@@ -1322,6 +1363,11 @@ inline fn decode_pool_timeouts_and_hc(
         return 0, false;
     }
     p.health_check.enabled = hc_en != 0;
+    p.health_check.mode = if hc_mode_b == 1 {
+        config::HealthCheckMode.Tcp
+    } else {
+        config::HealthCheckMode.Http
+    };
     p.health_check.interval_ms = hc_iv;
     p.health_check.timeout_ms = hc_to;
     p.health_check.healthy_threshold = hc_hs;
@@ -1484,9 +1530,13 @@ inline fn decode_snapshot_header_and_runtime(
     out.runtime.drain_timeout_sec = dts_u as! i32;
     out.runtime.max_header_bytes = mhb_u as! i64;
     out.runtime.trust_xff = xff_b != 0;
-    return read_str_u8_into(raw, idx, out.runtime.via_pseudonym) &&
+    return read_str_u8_into(raw, idx, out.runtime.node_id) &&
+        read_str_u8_into(raw, idx, out.runtime.via_pseudonym) &&
         read_str_u8_into(raw, idx, out.runtime.log_level) &&
-        read_str_u16_into(raw, idx, out.runtime.log_path);
+        read_str_u16_into(raw, idx, out.runtime.log_path) &&
+        read_str_u16_into(raw, idx, out.runtime.maintenance_html_file) &&
+        read_str_u16_into(raw, idx, out.acme_storage_dir) &&
+        read_str_u16_into(raw, idx, out.maintenance_html);
 }
 
 // Decodes active ACME HTTP-01 challenge entries from `raw` at `idx` into `out`.

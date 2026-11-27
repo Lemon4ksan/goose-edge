@@ -240,7 +240,9 @@ fn apply_h2_pseudo_field(
         return apply_h2_authority_pseudo(val, acc, out_head);
     }
     if name == ":path" {
-        guard !acc.seen_path && val.len > 0 && out_head.uri.try_set(val) else { return false; }
+        guard !acc.seen_path && router::is_valid_match_uri(val) && out_head.uri.try_set(val) else {
+            return false;
+        }
         acc.seen_path = true;
         return true;
     }
@@ -857,6 +859,7 @@ fn fail_h2_stream_upstream(
     let t_idx = w.h2_streams[stream_idx].target_idx;
     let orphaned = w.h2_streams[stream_idx].indices_orphaned;
     let rstart = w.h2_streams[stream_idx].req_start_ns;
+    let req_done = w.h2_streams[stream_idx].req_end_seen;
     let was_sent = w.h2_streams[stream_idx].resp_head_sent;
     let last_sc = w.h2_streams[stream_idx].last_resp_status;
     let has_conn = capture_h2_conn_log_meta(w, snap, c_idx, l_name, cip);
@@ -875,6 +878,10 @@ fn fail_h2_stream_upstream(
     let send_ok = dispatch_h2_upstream_fail_response(
         w, snap, dec, c_idx, sid, status, msg, was_sent, now_ns,
     );
+    if send_ok && !was_sent && !req_done && c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use {
+        let _ = http2::h2_edge_reset_stream(w.conns[c_idx].h2_sess, sid, rfc::H2_ERR_NO_ERROR);
+        let _ = drain_h2_session_or_abort(w, snap, c_idx, now_ns);
+    }
 
     let st .= w.h2_streams[stream_idx];
     let log_sc = if was_sent { last_sc } else { status };

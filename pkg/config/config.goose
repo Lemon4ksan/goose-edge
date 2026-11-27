@@ -96,8 +96,21 @@ fn commit_acme_env_overrides(cfg: EdgeConfig&, acme_env: const CheckedAcmeEnv&) 
     return true;
 }
 
-// Applies `EDGE_CONTROL_TOKEN`, `EDGE_LOG_LEVEL`, `EDGE_ACME_EMAIL`, and `EDGE_ACME_DOMAINS`
-// environment variable overrides onto `cfg`.
+fn parse_strict_env_bool(raw: const u8[:], out_val: bool&) -> bool {
+    let trimmed = raw.trim_lws();
+    if trimmed == "1" || trimmed.eq_ascii_fold("true") {
+        out_val = true;
+        return true;
+    }
+    if trimmed == "0" || trimmed.eq_ascii_fold("false") {
+        out_val = false;
+        return true;
+    }
+    return false;
+}
+
+// Applies `EDGE_CONTROL_TOKEN`, `EDGE_CONTROL_ALLOW_INSECURE_HTTP`, `EDGE_LOG_LEVEL`,
+// `EDGE_NODE_ID`, `EDGE_ACME_EMAIL`, and `EDGE_ACME_DOMAINS` environment overrides onto `cfg`.
 // Validates all present environment overrides before mutating `cfg` (transactional).
 fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     var env_token: u8[>..] = [];
@@ -108,11 +121,27 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     let has_token = env("EDGE_CONTROL_TOKEN", env_token) && env_token.len > 0;
     guard !has_token || env_token.len <= cfg.control.bearer_token.cap else { return false; }
 
+    var env_insecure: u8[>..] = [];
+    defer env_insecure.clear();
+    var insecure_val = false;
+    let has_insecure = env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", env_insecure) && env_insecure.len > 0;
+    guard !has_insecure || parse_strict_env_bool(env_insecure[..], insecure_val) else {
+        return false;
+    }
+
     var env_level: u8[>..] = [];
     defer env_level.clear();
     let has_level = env("EDGE_LOG_LEVEL", env_level) && env_level.len > 0;
     guard !has_level ||
         (is_valid_log_level(env_level[..]) && env_level.len <= cfg.runtime.log_level.cap) else {
+        return false;
+    }
+
+    var env_node_id: u8[>..] = [];
+    defer env_node_id.clear();
+    let has_node_id = env("EDGE_NODE_ID", env_node_id) && env_node_id.len > 0;
+    guard !has_node_id ||
+        (is_valid_node_id(env_node_id[..]) && env_node_id.len <= cfg.runtime.node_id.cap) else {
         return false;
     }
 
@@ -123,8 +152,14 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
         core::secure_zeroize_slice(cfg.control.bearer_token[..]);
         guard cfg.control.bearer_token.try_set(env_token[..]) else { return false; }
     }
+    if has_insecure {
+        cfg.control.allow_insecure_http = insecure_val;
+    }
     if has_level {
         guard cfg.runtime.log_level.try_set(env_level[..]) else { return false; }
+    }
+    if has_node_id {
+        guard cfg.runtime.node_id.try_set(env_node_id[..]) else { return false; }
     }
     return commit_acme_env_overrides(cfg, acme_env);
 }

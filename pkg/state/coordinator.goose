@@ -203,6 +203,19 @@ fn init_single_pool(p_cfg: const config::PoolConfig&, out: CoordinatorState&) ->
     return true;
 }
 
+fn generate_edge_node_id(out_id: u8[..64]&) {
+    out_id.clear();
+    let wall = core::now();
+    let mono = core::monotonic_now();
+    let seed = ((wall.unix() as! u64) << 32) ^
+        ((wall.nsec as! u64) << 16) ^
+        core::as_nanos(mono);
+    var rng = core::new_wyrand(seed);
+    let rand_val = core::next_u64(rng) & 0x0000FFFFFFFFFFFF;
+    let _ = out_id.try_append("edge-");
+    core::format_u64_hex_fixed(rand_val, 12, out_id, false);
+}
+
 // Initializes `out` from validated configuration `cfg` at timestamp `now_sec`.
 // Zeroizes and resets `out` on any pool, target, or certificate loading failure.
 fn init_coordinator_state(
@@ -220,6 +233,19 @@ fn init_coordinator_state(
     out.control = cfg.control;
     out.acme = cfg.acme;
     out.runtime = cfg.runtime;
+    if cfg.runtime.maintenance_html_file.len > 0 && file_exists(cfg.runtime.maintenance_html_file[..]) {
+        var maint_raw: u8[>..] = [];
+        if read_file(cfg.runtime.maintenance_html_file[..], maint_raw) &&
+            maint_raw.len > 0 &&
+            maint_raw.len <= out.maintenance_html.cap {
+            let _ = out.maintenance_html.try_set(maint_raw[..]);
+        }
+    }
+    if cfg.runtime.node_id.len > 0 {
+        guard out.node_id.try_set(cfg.runtime.node_id[..]) else { return false; }
+    } else {
+        generate_edge_node_id(out.node_id);
+    }
 
     for &l, l_idx in cfg.listeners {
         out.listeners.push(l);
@@ -465,10 +491,16 @@ fn commit_staged_coordinator_state(st: CoordinatorState&, staged: const Coordina
     st.config_version = staged.config_version;
     st.started_at_sec = staged.started_at_sec;
     st.is_draining = staged.is_draining;
+    if staged.runtime.node_id.len > 0 {
+        st.node_id = staged.runtime.node_id;
+    } else if st.node_id.len == 0 {
+        st.node_id = staged.node_id;
+    }
     st.config_path = staged.config_path;
     st.control = staged.control;
     st.acme = staged.acme;
     st.runtime = staged.runtime;
+    st.maintenance_html = staged.maintenance_html;
     st.acme_challenges = staged.acme_challenges;
 
     st.listeners.clear();
@@ -539,6 +571,7 @@ fn is_reload_topology_compatible(
     }
     guard st.control.bind_port == new_cfg.control.bind_port &&
         st.control.bind_host[..].eq_ascii_fold(new_cfg.control.bind_host[..]) &&
+        st.control.allow_insecure_http == new_cfg.control.allow_insecure_http &&
         core::ct_eq_bytes(st.control.bearer_token[..], new_cfg.control.bearer_token[..]) &&
         st.control.tls.cert_file[..] == new_cfg.control.tls.cert_file[..] &&
         st.control.tls.key_file[..] == new_cfg.control.tls.key_file[..] else {
@@ -698,6 +731,51 @@ fn apply_telemetry_batch(
     }
 }
 
+fn step_single_tcp_probe(
+    checker:    proxy::ClusterHealthChecker&,
+    cluster:    proxy::UpstreamCluster&,
+    slot_idx:   i64,
+    target_idx: i32,
+    timeout_ms: u64,
+    now_ms:     u64,
+) {
+    checker.total_checks_dispatched = core::add_sat_u64(checker.total_checks_dispatched, 1);
+    checker.slots[slot_idx].health.last_probe_time_ms = now_ms;
+    let eff_timeout = min(max(timeout_ms, 1), 0xFFFFFFFF) as u32;
+    let t_host = cluster.targets[target_idx].host[..];
+    let t_port = cluster.targets[target_idx].port;
+    let start_ns = core::as_nanos(core::monotonic_now());
+    let fd = net::tcp_connect(t_host, t_port, eff_timeout);
+    if fd > 0 {
+        net::tcp_close(fd);
+        let end_ns = core::as_nanos(core::monotonic_now());
+        let elapsed_us = core::sub_sat_u64(end_ns, start_ns) >> 10;
+        let rtt_us = min(max(elapsed_us, 1), 0xFFFFFFFF) as u32;
+        let _ = proxy::on_probe_success(checker, cluster, target_idx, rtt_us);
+    } else {
+        let _ = proxy::on_probe_failure(checker, cluster, target_idx);
+    }
+}
+
+fn step_due_tcp_health_probes(pool: CoordinatorPool&, now_ms: u64) -> i32 {
+    var executed: i32 = 0;
+    for i in pool.health_checker.slots.len {
+        guard pool.health_checker.slots[i].in_use else { continue; }
+        let t_idx = pool.health_checker.slots[i].target_idx;
+        guard t_idx >= 0 && t_idx < pool.cluster.targets.len else { continue; }
+        let last_ms = pool.health_checker.slots[i].health.last_probe_time_ms;
+        let total = pool.health_checker.slots[i].health.total_probes;
+        let elapsed = core::sub_sat_u64(now_ms, last_ms);
+        guard total == 0 || elapsed >= pool.health_checker.config.interval_ms else { continue; }
+        step_single_tcp_probe(
+            pool.health_checker, pool.cluster, i, t_idx,
+            pool.health_checker.config.timeout_ms, now_ms,
+        );
+        executed = (core::add_sat_u64(executed as u64, 1)) as i32;
+    }
+    return executed;
+}
+
 fn step_single_pool_health(pool: CoordinatorPool&, now_ms: u64) -> bool {
     guard pool.health_check_enabled else { return false; }
     var prev_states: proxy::UpstreamHealthState[16] = [proxy::UpstreamHealthState.Up; 16];
@@ -705,7 +783,11 @@ fn step_single_pool_health(pool: CoordinatorPool&, now_ms: u64) -> bool {
     for j in t_cnt {
         prev_states[j] = pool.cluster.targets[j].health_state;
     }
-    let probed = proxy::step_due_health_probes(pool.health_checker, pool.cluster, now_ms);
+    let probed = if pool.health_check.mode == config::HealthCheckMode.Tcp {
+        step_due_tcp_health_probes(pool, now_ms)
+    } else {
+        proxy::step_due_health_probes(pool.health_checker, pool.cluster, now_ms)
+    };
     guard probed > 0 else { return false; }
 
     for &slot in pool.health_checker.slots {

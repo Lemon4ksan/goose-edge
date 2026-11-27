@@ -39,7 +39,7 @@ fn validate_listener_security(cfg: const config::ControlConfig&) -> bool {
     let has_cert = cfg.tls.cert_file.len > 0;
     let has_key = cfg.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
-    if !config::is_loopback_bind_host(cfg.bind_host[..]) {
+    if !config::is_loopback_bind_host(cfg.bind_host[..]) && !cfg.allow_insecure_http {
         guard has_cert && has_key else { return false; }
     }
     if has_cert {
@@ -174,9 +174,10 @@ fn build_control_tls_config(
     out_cfg: tls::TlsBackendConfig&,
 ) -> bool {
     out_cfg = tls::TlsBackendConfig {
-        kind:        tls::TlsBackendKind.PureGoose,
-        min_version: tls::TlsMinVersion.Tls13,
-        is_server:   true,
+        kind:               tls::TlsBackendKind.PureGoose,
+        min_version:        tls::TlsMinVersion.Tls13,
+        is_server:          true,
+        require_alpn_match: true,
         ..
     };
     let alpn_h1: u8[9] = [8, 'h', 't', 't', 'p', '/', '1', '.', '1'];

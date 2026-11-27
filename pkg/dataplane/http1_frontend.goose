@@ -237,8 +237,7 @@ fn parse_h1_tmp_block(
         return false;
     }
     guard !tmp.method[..].eq_ascii_fold("CONNECT") &&
-          tmp.url.len > 0 &&
-          tmp.url[0] == '/' else {
+          router::is_valid_match_uri(tmp.url[..]) else {
         return false;
     }
     let hdr_off = core::add_sat_i64(line_end, 2);

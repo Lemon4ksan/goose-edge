@@ -27,6 +27,9 @@ const POLL_TAG_H3_UPSTREAM_SUB:    u64 = 4;
 const H2_EDGE_MAX_STREAMS_CAP:     u32 = 128;
 const H2_EDGE_INIT_WINDOW_BYTES:   u32 = 65535;
 const MAX_WORKER_ACCESS_LOG_QUEUE: i64 = 1024;
+const PROXY_V2_SIG: const u8[12] = [
+    0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+];
 
 // High-level lifecycle stage for one multiplexed edge client/upstream pair.
 enum ConnStage {
@@ -152,6 +155,11 @@ struct ConnSlot {
     close_after_client_tx:  bool                    = false,
     reenter_keepalive:      bool                    = false,
     is_ws_upgrade:          bool                    = false,
+    is_tcp_stream:          bool                    = false,
+    send_proxy_v2:          bool                    = false,
+    tcp_dst_port:           u16                     = 0,
+    tcp_client_shutwr:      bool                    = false,
+    tcp_upstream_shutwr:    bool                    = false,
     disable_buffering:      bool                    = false,
     max_body_bytes:         i64                     = 0,
     req_body_bytes_relayed: i64                     = 0,
@@ -736,8 +744,13 @@ fn emit_h1_slot_access_log(
     guard !slot.access_logged else { return; }
     slot.access_logged = true;
     let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
+    let proto = if slot.is_tcp_stream {
+        state::AccessLogProto.Tcp
+    } else {
+        state::AccessLogProto.Http1
+    };
     emit_access_log(
-        w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
+        w, snap, proto, l_name, slot.client_ip[..],
         slot.req_head.method[..], slot.req_head.uri[..], status_code,
         slot.route_name[..], slot.pool_name[..], slot.target_id[..],
         slot.bytes_sent, slot.req_start_ns, now_ns, err_code,
@@ -782,6 +795,11 @@ fn reset_slot_request_state(slot: ConnSlot&) {
     slot.close_after_client_tx = false;
     slot.reenter_keepalive = false;
     slot.is_ws_upgrade = false;
+    slot.is_tcp_stream = false;
+    slot.send_proxy_v2 = false;
+    slot.tcp_dst_port = 0;
+    slot.tcp_client_shutwr = false;
+    slot.tcp_upstream_shutwr = false;
     slot.disable_buffering = false;
     slot.max_body_bytes = 0;
     slot.req_body_bytes_relayed = 0;
@@ -888,7 +906,10 @@ fn close_conn_slot(
     let slot .= w.conns[conn_idx];
     guard slot.in_use else { return; };
 
-    let sync_ws = slot.counted_target_active && slot.is_ws_upgrade && slot.resp_head_sent && !slot.indices_orphaned;
+    let sync_ws = slot.counted_target_active &&
+        (slot.is_ws_upgrade || slot.is_tcp_stream) &&
+        slot.resp_head_sent &&
+        !slot.indices_orphaned;
     if now_ns > 0 && slot.stage != ConnStage.KeepAliveIdle {
         let close_err: const u8[:] = if slot.stage == ConnStage.WsTunnel {
             ""
@@ -971,9 +992,22 @@ fn queue_slot_local_error(
 ) -> bool {
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
-    let ok = queue_local_error_wire(
-        status_code, message, dec, resolve_via_name(snap), slot.client_tx, altsvc[..],
-    );
+    let via_name = resolve_via_name(snap);
+    var empty_arena = http::OverflowArena { .. };
+    let is_maint = status_code == rfc::STATUS_SERVICE_UNAVAILABLE ||
+        status_code == rfc::STATUS_BAD_GATEWAY ||
+        status_code == rfc::STATUS_GATEWAY_TIMEOUT;
+    var ok = false;
+    if is_maint && snap.maintenance_html.len > 0 &&
+        wants_html_error_page(slot.req_head.uri[..], slot.req_head.headers, empty_arena) {
+        reset_core_decision(dec);
+        emit_html_error_decision(
+            dec, status_code, snap.maintenance_html[..], false, via_name, 5, altsvc[..],
+        );
+        ok = slot.client_tx.try_append(dec.response_wire[..]);
+    } else {
+        ok = queue_local_error_wire(status_code, message, dec, via_name, slot.client_tx, altsvc[..]);
+    }
     if ok {
         slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
     }
@@ -1443,6 +1477,7 @@ fn open_server_tls_for_slot(
         min_version:            tls::TlsMinVersion.Tls13,
         is_server:              true,
         defer_sni_credentials:  true,
+        require_alpn_match:     true,
         use_system_roots:       false,
         enable_session_tickets: false,
         ..
@@ -1873,6 +1908,169 @@ fn select_retry_upstream_target(
     return true;
 }
 
+inline fn try_push_be_u16(out: u8[..16384]&, val: u16) -> bool {
+    return out.try_push(((val >> 8) & 0xFF) as u8) && out.try_push((val & 0xFF) as u8);
+}
+
+// Appends a HAProxy PROXY Protocol v2 header (IPv4 TCP, IPv6 TCP, or LOCAL fallback) into `out`.
+// Rolls back `out.len` on capacity overflow.
+//
+// Example:
+//   client_ip = "203.0.113.10", dst_port = 1080
+//   returns: true (appends 28-byte IPv4 PROXY v2 header to `out`)
+fn encode_proxy_protocol_v2(client_ip: const u8[:], dst_port: u16, out: u8[..16384]&) -> bool {
+    let saved_len = out.len;
+    var committed = false;
+    defer if !committed { out.resize(saved_len); };
+
+    guard out.try_append(PROXY_V2_SIG[..]) else { return false; }
+    let ip, ok_ip = core::parse_ip_addr(client_ip);
+    if ok_ip && ip.family == core::IpFamily.V4 {
+        let local4: u8[4] = [127, 0, 0, 1];
+        guard out.try_push(0x21) && out.try_push(0x11) && try_push_be_u16(out, 12) &&
+            out.try_append(ip.bytes[..4]) && out.try_append(local4[..]) &&
+            try_push_be_u16(out, 0) && try_push_be_u16(out, dst_port) else {
+            return false;
+        }
+        committed = true;
+        return true;
+    }
+    if ok_ip && ip.family == core::IpFamily.V6 {
+        let local6: u8[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        guard out.try_push(0x21) && out.try_push(0x21) && try_push_be_u16(out, 36) &&
+            out.try_append(ip.bytes[..16]) && out.try_append(local6[..]) &&
+            try_push_be_u16(out, 0) && try_push_be_u16(out, dst_port) else {
+            return false;
+        }
+        committed = true;
+        return true;
+    }
+    guard out.try_push(0x20) && out.try_push(0x00) && try_push_be_u16(out, 0) else {
+        return false;
+    }
+    committed = true;
+    return true;
+}
+
+fn init_tcp_stream_accept_slot(
+    snap:         const state::RuntimeSnapshot&,
+    slot:         ConnSlot&,
+    listener_idx: i32,
+    now_ns:       u64,
+) -> bool {
+    guard !snap.is_draining && listener_idx >= 0 && listener_idx < snap.listeners.len else {
+        return false;
+    }
+    let lcfg .= snap.listeners[listener_idx];
+    let p_idx = state::find_snapshot_pool_index(snap, lcfg.tcp_pool[..]);
+    guard p_idx >= 0 && p_idx < snap.pools.len else { return false; }
+    let pool .= snap.pools[p_idx];
+    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
+    guard has_selectable_target(pool.cluster, worker_cap) else { return false; }
+
+    slot.is_tcp_stream = true;
+    slot.send_proxy_v2 = lcfg.proxy_protocol_v2;
+    slot.tcp_dst_port = lcfg.bind_port;
+    slot.pool_idx = p_idx;
+    slot.target_idx = -1;
+    slot.route_idx = -1;
+    slot.indices_orphaned = false;
+    let _ = slot.pool_name.try_set(pool.name[..]);
+    let _ = slot.req_head.method.try_set("TCP");
+    slot.upstream_keep_alive = false;
+    slot.client_keep_alive = false;
+    slot.allow_retry_connect = true;
+    slot.max_retries = 1;
+    slot.req_start_ns = now_ns;
+    let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, PoolTimeoutKind.Connect);
+    slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
+    slot.stage = ConnStage.ConnectUpstream;
+    return true;
+}
+
+fn select_tcp_stream_target(
+    w:      WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    slot:   ConnSlot&,
+    now_ns: u64,
+) -> bool {
+    guard !slot.indices_orphaned && slot.pool_idx >= 0 && slot.pool_idx < snap.pools.len else {
+        return false;
+    }
+    let pool_cfg .= snap.pools[slot.pool_idx];
+    let worker_cap = calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
+    var sel_cluster = proxy::UpstreamCluster { .. };
+    guard init_masked_retry_cluster(
+        pool_cfg, slot.tried_target_mask, worker_cap, sel_cluster,
+    ) else {
+        return false;
+    }
+
+    var hash_key: u8[..64] = [];
+    if sel_cluster.policy == proxy::LbPolicy.ConsistentHash {
+        let key_in: const u8[:] = if slot.client_ip.len > 0 { slot.client_ip[..] } else { "unknown" };
+        let _ = hash_key.try_set(key_in);
+    }
+    let chosen, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
+    guard ok_sel && chosen >= 0 && chosen < pool_cfg.cluster.targets.len
+        && chosen < pool_cfg.target_ids.len else {
+        return false;
+    }
+
+    sync_selected_cluster_state(snap.pools[slot.pool_idx].cluster, sel_cluster, chosen);
+    slot.target_idx = chosen;
+    let _ = slot.target_id.try_set(pool_cfg.target_ids[chosen][..]);
+    slot.counted_target_active = true;
+    slot.tried_target_mask |= core::shl_sat_u64(1, chosen as u32) as u16;
+    if slot.pool_idx < TARGET_INDEX_CAP && chosen < TARGET_INDEX_CAP {
+        let cur = w.target_active_conns[slot.pool_idx][chosen];
+        let nxt = core::add_sat_i64(cur, 1) as i32;
+        w.target_active_conns[slot.pool_idx][chosen] = nxt;
+        sync_pool_target_active_count(snap, slot.pool_idx, chosen, nxt);
+        emit_slot_telemetry(
+            w, slot.pool_idx, chosen, slot.req_start_ns, 0,
+            TelemetryOutcomeFlag.Normal, nxt, now_ns,
+        );
+    }
+    return true;
+}
+
+fn enter_tcp_stream_tunnel(
+    w:      WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    slot:   ConnSlot&,
+    now_ns: u64,
+) {
+    slot.upstream_keep_alive = false;
+    slot.client_keep_alive = false;
+    if slot.send_proxy_v2 {
+        guard encode_proxy_protocol_v2(slot.client_ip[..], slot.tcp_dst_port, slot.upstream_tx) else {
+            emit_h1_slot_access_log(w, snap, slot, 502, "proxy_v2_overflow", now_ns);
+            close_slot_upstream(w, snap, slot, UpstreamEndMode.AbortFailure, now_ns);
+            enter_closing_stage(slot, now_ns);
+            return;
+        }
+    }
+    slot.resp_head_parsed = true;
+    slot.resp_head_sent = true;
+    slot.last_resp_status = 200;
+    slot.relay = proxy::relay_init(
+        proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
+    );
+    if !slot.indices_orphaned && slot.pool_idx >= 0 && slot.pool_idx < snap.pools.len &&
+       slot.target_idx >= 0 && slot.target_idx < snap.pools[slot.pool_idx].cluster.targets.len {
+        proxy::record_upstream_success(snap.pools[slot.pool_idx].cluster, slot.target_idx);
+        let live = worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
+        emit_slot_telemetry(
+            w, slot.pool_idx, slot.target_idx, slot.req_start_ns, 200,
+            TelemetryOutcomeFlag.Normal, live, now_ns,
+        );
+    }
+    slot.stage = ConnStage.WsTunnel;
+    let idle_ms = resolve_pool_timeout_ms(snap, slot, PoolTimeoutKind.Idle);
+    slot.deadline_ns = calc_deadline_ns(now_ns, idle_ms);
+}
+
 fn handle_upstream_connect_failure(
     w:      WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -1900,7 +2098,14 @@ fn handle_upstream_connect_failure(
             TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
         );
         slot.retry_count = core::add_sat_u64(slot.retry_count, 1) as u8;
-        if select_retry_upstream_target(w, snap, slot, now_ns) {
+        let retry_ok = if slot.is_tcp_stream {
+            slot.upstream_tx.clear();
+            slot.target_idx = -1;
+            select_tcp_stream_target(w, snap, slot, now_ns)
+        } else {
+            select_retry_upstream_target(w, snap, slot, now_ns)
+        };
+        if retry_ok {
             let c_ms = resolve_pool_timeout_ms(snap, slot, PoolTimeoutKind.Connect);
             slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
             slot.stage = ConnStage.ConnectUpstream;
@@ -1914,9 +2119,11 @@ fn handle_upstream_connect_failure(
             TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
         );
     }
-    let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
     emit_h1_slot_access_log(w, snap, slot, 502, "upstream_connect_fail", now_ns);
-    slot.close_after_client_tx = true;
+    if !slot.is_tcp_stream {
+        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        slot.close_after_client_tx = true;
+    }
     enter_closing_stage(slot, now_ns);
 }
 
@@ -1963,6 +2170,10 @@ fn finish_upstream_tcp_connect(
     now_ns:   u64,
 ) {
     slot.upstream_writable = false;
+    if slot.is_tcp_stream {
+        enter_tcp_stream_tunnel(w, snap, slot, now_ns);
+        return;
+    }
     if target.use_tls {
         let ep, ok_tls = open_client_tls_for_target(w, target);
         if !ok_tls {
@@ -1989,15 +2200,17 @@ fn begin_fresh_upstream_dial(
     write_ms: u64,
     now_ns:   u64,
 ) {
-    let pooled_fd, pooled_cid, pool_hit = try_acquire_pooled_upstream(w, target, now_ns);
-    if pool_hit {
-        slot.upstream_fd = pooled_fd;
-        slot.upstream_pool_conn_id = pooled_cid;
-        slot.stage = ConnStage.SendUpstreamHead;
-        slot.deadline_ns = calc_deadline_ns(
-            now_ns, if write_ms > 0 { write_ms } else { CONN_DEFAULT_WRITE_MS },
-        );
-        return;
+    if !slot.is_tcp_stream {
+        let pooled_fd, pooled_cid, pool_hit = try_acquire_pooled_upstream(w, target, now_ns);
+        if pool_hit {
+            slot.upstream_fd = pooled_fd;
+            slot.upstream_pool_conn_id = pooled_cid;
+            slot.stage = ConnStage.SendUpstreamHead;
+            slot.deadline_ns = calc_deadline_ns(
+                now_ns, if write_ms > 0 { write_ms } else { CONN_DEFAULT_WRITE_MS },
+            );
+            return;
+        }
     }
     var cstate: i32 = 0;
     let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
@@ -2024,6 +2237,13 @@ fn step_stage_connect_upstream(
     guard !slot.indices_orphaned && slot.pool_idx >= 0 && slot.pool_idx < snap.pools.len else {
         handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
         return;
+    }
+    if slot.is_tcp_stream && slot.target_idx < 0 {
+        guard select_tcp_stream_target(w, snap, slot, now_ns) else {
+            emit_h1_slot_access_log(w, snap, slot, 503, "no_target", now_ns);
+            enter_closing_stage(slot, now_ns);
+            return;
+        }
     }
     let pool_cfg .= snap.pools[slot.pool_idx];
     guard slot.target_idx >= 0 && slot.target_idx < pool_cfg.cluster.targets.len else {
@@ -2764,8 +2984,10 @@ fn close_ws_tunnel_and_sync(
     let p_idx = slot.pool_idx;
     let t_idx = slot.target_idx;
     let orphaned = slot.indices_orphaned;
-    let ws_sc = if slot.last_resp_status > 0 { slot.last_resp_status } else { 101 };
-    let ws_ec: const u8[:] = if mode == UpstreamEndMode.AbortFailure { "ws_abort" } else { "" };
+    let fallback_sc: i32 = if slot.is_tcp_stream { 200 } else { 101 };
+    let ws_sc = if slot.last_resp_status > 0 { slot.last_resp_status } else { fallback_sc };
+    let abort_code: const u8[:] = if slot.is_tcp_stream { "tcp_abort" } else { "ws_abort" };
+    let ws_ec:      const u8[:] = if mode == UpstreamEndMode.AbortFailure { abort_code } else { "" };
     emit_h1_slot_access_log(w, snap, slot, ws_sc, ws_ec, now_ns);
     close_slot_upstream(w, snap, slot, mode, now_ns);
     if !orphaned {
@@ -2777,9 +2999,25 @@ fn close_ws_tunnel_and_sync(
     enter_closing_stage(slot, now_ns);
 }
 
+inline fn maybe_shutdown_tcp_half_close(slot: ConnSlot&, u_empty: bool, c_empty: bool) {
+    guard slot.is_tcp_stream else { return; }
+    if slot.client_eof && u_empty && !slot.tcp_upstream_shutwr && slot.upstream_fd >= 0 {
+        let _ = net::tcp_shutdown(slot.upstream_fd, net::SHUT_WR);
+        slot.tcp_upstream_shutwr = true;
+    }
+    if slot.upstream_eof && c_empty && !slot.tcp_client_shutwr && slot.client_fd >= 0 {
+        let _ = net::tcp_shutdown(slot.client_fd, net::SHUT_WR);
+        slot.tcp_client_shutwr = true;
+    }
+}
+
 inline fn is_ws_tunnel_eof(slot: ConnSlot&) -> bool {
     let u_empty = !slot_has_upstream_tx_pending(slot) && proxy::relay_drain_to_upstream(slot.relay).len == 0;
     let c_empty = !slot_has_client_tx_pending(slot) && proxy::relay_drain_to_client(slot.relay).len == 0;
+    maybe_shutdown_tcp_half_close(slot, u_empty, c_empty);
+    if slot.is_tcp_stream {
+        return slot.upstream_eof && c_empty && slot.client_eof && u_empty;
+    }
     return (slot.upstream_eof && c_empty) || (slot.client_eof && u_empty);
 }
 

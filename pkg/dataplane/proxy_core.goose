@@ -3,19 +3,11 @@
 // Protocol-neutral edge request policy, routing, rate limiting, and upstream head preparation.
 namespace dataplane;
 
-fn is_valid_request_uri(uri: const u8[:]) -> bool {
-    guard uri.len > 0 && uri[0] == '/' else { return false; }
-    for b in uri {
-        guard core::is_ascii_vchar(b) && b != '#' else { return false; }
-    }
-    return true;
-}
-
 fn build_https_redirect_location(norm_host: const u8[:], uri: const u8[:], out_loc: u8[..2400]&) -> bool {
     var committed = false;
     defer if !committed { out_loc.clear(); };
     out_loc.clear();
-    guard norm_host.len > 0 && is_valid_request_uri(uri) else { return false; }
+    guard norm_host.len > 0 && router::is_valid_match_uri(uri) else { return false; }
     guard out_loc.try_append("https://") else { return false; }
     if norm_host.contains_byte(':') {
         guard out_loc.try_push('[') else { return false; }
@@ -86,6 +78,66 @@ fn emit_error_decision(
         res.body.append(message);
     }
     finalize_local_response(res, CoreAction.RespondError, keep_alive, via_name, out_dec, altsvc_val);
+}
+
+fn wants_html_error_page(
+    uri:   const u8[:],
+    hdrs:  const http::HeaderMap&,
+    arena: const http::OverflowArena&,
+) -> bool {
+    let path, _, _ = uri.partition_byte('?');
+    if path.starts_with("/v1/") || path == "/v1" || path.starts_with("/webhook/") || path == "/healthz" {
+        return false;
+    }
+    let acc = http::get_header_spill(hdrs, arena, "accept");
+    return acc.contains_fold("text/html");
+}
+
+fn emit_html_error_decision(
+    out_dec:         CoreDecision&,
+    status_code:     i32,
+    html_body:       const u8[:],
+    keep_alive:      bool,
+    via_name:        const u8[:],
+    retry_after_sec: u64,
+    altsvc_val:      const u8[:] = "",
+) {
+    var res = http::Response { status_code: status_code, .. };
+    http::set_header(res.headers, "Content-Type", "text/html; charset=utf-8");
+    http::set_header(res.headers, "Cache-Control", "no-store");
+    if retry_after_sec > 0 {
+        var ra_buf: u8[..24] = [];
+        retry_after_sec.format_u64_dec(ra_buf);
+        http::set_header(res.headers, "Retry-After", ra_buf[..]);
+    }
+    if html_body.len > 0 {
+        res.body.append(html_body);
+    }
+    finalize_local_response(res, CoreAction.RespondError, keep_alive, via_name, out_dec, altsvc_val);
+}
+
+fn emit_gateway_error_decision(
+    snap:        const state::RuntimeSnapshot&,
+    head:        const ProxyRequestHead&,
+    req_arena:   const http::OverflowArena&,
+    out_dec:     CoreDecision&,
+    status_code: i32,
+    message:     const u8[:],
+    keep_alive:  bool,
+    via_name:    const u8[:],
+    altsvc_val:  const u8[:] = "",
+) {
+    let is_maint = status_code == rfc::STATUS_SERVICE_UNAVAILABLE ||
+        status_code == rfc::STATUS_BAD_GATEWAY ||
+        status_code == rfc::STATUS_GATEWAY_TIMEOUT;
+    if is_maint && snap.maintenance_html.len > 0 &&
+        wants_html_error_page(head.uri[..], head.headers, req_arena) {
+        emit_html_error_decision(
+            out_dec, status_code, snap.maintenance_html[..], keep_alive, via_name, 5, altsvc_val,
+        );
+        return;
+    }
+    emit_error_decision(out_dec, status_code, message, keep_alive, via_name, 0, altsvc_val);
 }
 
 fn emit_acme_decision(
@@ -412,6 +464,34 @@ fn prepare_route_upstream(
     return -1, rfc::STATUS_BAD_GATEWAY;
 }
 
+fn try_match_acme_http01(
+    snap:     const state::RuntimeSnapshot&,
+    head:     const ProxyRequestHead&,
+    via_name: const u8[:],
+    out_dec:  CoreDecision&,
+) -> bool {
+    guard head.method[..].eq_ascii_fold("GET") else { return false; }
+    let path_only, _, _ = head.uri[..].partition_byte('?');
+    if snap.acme_challenges.len > 0 {
+        var key_auth: u8[..256] = [];
+        if auth::find_acme_challenge(snap.acme_challenges[..], path_only, key_auth) {
+            emit_acme_decision(out_dec, key_auth[..], head.keep_alive, via_name);
+            return true;
+        }
+    }
+    if snap.acme_storage_dir.len > 0 {
+        let tok, is_acme = path_only.strip_prefix(rfc::ACME_HTTP01_PREFIX[..]);
+        if is_acme && acme_mgr::is_valid_acme_challenge_token(tok) {
+            var file_key_auth: u8[..512] = [];
+            if acme_mgr::load_http01_challenge_file(snap.acme_storage_dir[..], tok, file_key_auth) {
+                emit_acme_decision(out_dec, file_key_auth[..], head.keep_alive, via_name);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn try_handle_pre_route_policy(
     snap:         const state::RuntimeSnapshot&,
     listener_cfg: const config::ListenerConfig&,
@@ -421,13 +501,8 @@ fn try_handle_pre_route_policy(
     out_dec:      CoreDecision&,
 ) -> bool {
     guard listener_cfg.protocol == config::ListenerProtocol.Http else { return false; }
-    if head.method[..].eq_ascii_fold("GET") && snap.acme_challenges.len > 0 {
-        let path_only, _, _ = head.uri[..].partition_byte('?');
-        var key_auth: u8[..256] = [];
-        if auth::find_acme_challenge(snap.acme_challenges[..], path_only, key_auth) {
-            emit_acme_decision(out_dec, key_auth[..], head.keep_alive, via_name);
-            return true;
-        }
+    if try_match_acme_http01(snap, head, via_name, out_dec) {
+        return true;
     }
     guard listener_cfg.redirect_to_https else { return false; }
     var loc_buf: u8[..2400] = [];
@@ -519,7 +594,9 @@ fn dispatch_matched_route(
         } else {
             "upstream request preparation failed"
         };
-        emit_error_decision(out_dec, err_st, msg, false, via_name, 0, altsvc_val);
+        emit_gateway_error_decision(
+            snap, head, req_arena, out_dec, err_st, msg, false, via_name, altsvc_val,
+        );
         return true;
     }
 
@@ -570,7 +647,7 @@ fn evaluate_request_core_spill(
         return true;
     }
     guard head.method.len > 0 &&
-          is_valid_request_uri(head.uri[..]) &&
+          router::is_valid_match_uri(head.uri[..]) &&
           router::normalize_host_header(head.host[..], norm_host) else {
         emit_error_decision(
             out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0, altsvc,
@@ -592,9 +669,9 @@ fn evaluate_request_core_spill(
 
     let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, snap.routes[r_match.route_idx].pool[..]);
     guard pool_idx >= 0 && pool_idx < snap.pools.len else {
-        emit_error_decision(
-            out_dec, rfc::STATUS_SERVICE_UNAVAILABLE, "upstream pool unavailable", false, via_name, 0,
-            altsvc,
+        emit_gateway_error_decision(
+            snap, head, req_arena, out_dec, rfc::STATUS_SERVICE_UNAVAILABLE,
+            "upstream pool unavailable", false, via_name, altsvc,
         );
         return true;
     }

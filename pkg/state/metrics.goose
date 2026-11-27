@@ -78,7 +78,11 @@ fn append_status_listeners_json(st: const CoordinatorState&, out: u8[>..]&) {
     out.push('[');
     for &l, i in st.listeners {
         if i > 0 { out.push(','); }
-        let proto = if l.protocol == config::ListenerProtocol.Https { "https" } else { "http" };
+        let proto: const u8[:] = match l.protocol {
+            Http => "http",
+            Https => "https",
+            Tcp => "tcp",
+        };
         out.push('{');
         append_json_kv_str(out, "name", l.name[..], false);
         append_json_kv_str(out, "bind_host", l.bind_host[..], true);
@@ -166,7 +170,8 @@ fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) 
     out.clear();
     let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
     out.push('{');
-    append_json_kv_u64(out, "config_version", st.config_version, false);
+    append_json_kv_str(out, "node_id", st.node_id[..], false);
+    append_json_kv_u64(out, "config_version", st.config_version, true);
     append_json_kv_i64(out, "uptime_sec", uptime_sec, true);
     append_json_kv_bool(out, "draining", st.is_draining, JsonFieldSep.Next);
     out.push(',');
@@ -421,6 +426,13 @@ fn append_prom_target_gauge_metrics(st: const CoordinatorState&, out: u8[>..]&) 
 fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
     let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
+
+    append_prom_header(
+        out, "edge_node_info", "gauge", "Static node identity label for this goose-edge instance.",
+    );
+    out.append("edge_node_info{node_id=\"");
+    append_prom_label_val(st.node_id[..], out);
+    out.append("\"} 1\n");
 
     append_prom_header(out, "edge_config_version", "gauge", "Monotonic coordinator configuration version.");
     out.append("edge_config_version ");

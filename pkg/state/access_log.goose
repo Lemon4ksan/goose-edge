@@ -12,6 +12,7 @@ enum AccessLogProto {
     Http1,
     Http2,
     Http3,
+    Tcp,
 }
 
 // Fixed-size access-log record safe for cross-thread MPSC queue transport (`qput`/`qpoll`).
@@ -66,6 +67,7 @@ inline fn access_log_proto_name(p: AccessLogProto) -> const u8[:] {
         Http1 => "h1",
         Http2 => "h2",
         Http3 => "h3",
+        Tcp => "tcp",
     };
 }
 

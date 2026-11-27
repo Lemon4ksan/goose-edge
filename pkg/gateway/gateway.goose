@@ -67,6 +67,7 @@ struct ControlThreadArgs {
 
 struct AcmeThreadArgs {
     acme_cfg:  config::AcmeConfig = config::AcmeConfig { .. },
+    node_id:   u8[..64]           = [],
     stop_ring: core::SpscRing     = core::SpscRing { .. },
     ack_ring:  core::SpscRing     = core::SpscRing { .. },
 }
@@ -95,7 +96,8 @@ struct GatewayControlExec {
 }
 
 struct GatewayAcmeBridge {
-    ack_ring: core::SpscRing = core::SpscRing { .. },
+    ack_ring:         core::SpscRing = core::SpscRing { .. },
+    acme_storage_dir: u8[..256]      = [],
 }
 
 struct GatewayHandles {
@@ -386,14 +388,30 @@ fn client::acme_publish_http01(
     token:    const u8[:],
     key_auth: const u8[:],
 ) -> bool {
+    var saved_file = false;
+    var committed = false;
+    defer if !committed && saved_file {
+        let _ = acme_mgr::delete_http01_challenge_file(b.acme_storage_dir[..], token);
+    };
+    if b.acme_storage_dir.len > 0 {
+        guard acme_mgr::save_http01_challenge_file(b.acme_storage_dir[..], token, key_auth) else {
+            return false;
+        }
+        saved_file = true;
+    }
     var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.PublishHttp01, .. };
     defer state::zeroize_acme_event(ev);
     guard ev.token.try_set(token) && ev.key_auth.try_set(key_auth) else { return false; }
     guard qput(ev) else { return false; }
-    return gateway::wait_acme_coord_ack(b.ack_ring);
+    guard gateway::wait_acme_coord_ack(b.ack_ring) else { return false; }
+    committed = true;
+    return true;
 }
 
 fn client::acme_clear_http01(b: gateway::GatewayAcmeBridge&, token: const u8[:]) {
+    if b.acme_storage_dir.len > 0 {
+        let _ = acme_mgr::delete_http01_challenge_file(b.acme_storage_dir[..], token);
+    }
     var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.ClearHttp01, .. };
     defer state::zeroize_acme_event(ev);
     guard ev.token.try_set(token) else { return; }
@@ -420,8 +438,13 @@ thread_fn acme_manager_thread(args: AcmeThreadArgs) {
     g_acme_stop_ring = args.stop_ring;
     var sess = client::new_session(client::Config { timeout_ms: DEFAULT_ACME_TIMEOUT_MS, .. });
     defer sess.close();
-    var bridge = GatewayAcmeBridge { ack_ring: args.ack_ring };
-    let _ = acme_mgr::run_acme_renewal_loop(args.acme_cfg, sess, bridge, gateway_acme_should_stop);
+    var bridge = GatewayAcmeBridge {
+        ack_ring:         args.ack_ring,
+        acme_storage_dir: args.acme_cfg.storage_dir,
+    };
+    let _ = acme_mgr::run_acme_renewal_loop(
+        args.acme_cfg, sess, bridge, args.node_id[..], gateway_acme_should_stop,
+    );
 }
 
 // ---- Background DNS A/AAAA Target Discovery Thread -------------------------
@@ -1568,8 +1591,9 @@ fn spawn_acceptor_threads(gw: GatewayHandles&) {
 }
 
 fn spawn_gateway_workers_and_acceptors(
-    cfg: const config::EdgeConfig&,
-    gw:  GatewayHandles&,
+    cfg:     const config::EdgeConfig&,
+    node_id: u8[..64],
+    gw:      GatewayHandles&,
 ) {
     spawn_dataplane_workers(gw);
     spawn_acceptor_threads(gw);
@@ -1584,6 +1608,7 @@ fn spawn_gateway_workers_and_acceptors(
     if cfg.acme.enabled {
         gw.acme_tid = thread_spawn(acme_manager_thread, AcmeThreadArgs {
             acme_cfg:  cfg.acme,
+            node_id:   node_id,
             stop_ring: gw.acme_stop_ring,
             ack_ring:  gw.acme_ack_ring,
         });
@@ -1625,7 +1650,7 @@ fn boot_gateway(
     guard broadcast_snapshot_to_workers(st, snap, gw) else { return false; }
     drain_leftover_dns_queues();
     let _ = qput(build_dns_discovery_sync(st));
-    spawn_gateway_workers_and_acceptors(cfg, gw);
+    spawn_gateway_workers_and_acceptors(cfg, st.node_id, gw);
     return true;
 }
 

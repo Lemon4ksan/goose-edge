@@ -7,11 +7,14 @@ import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 
-const MAX_STORAGE_DIR_LEN:   i64 = 256;
-const MAX_DOMAIN_NAME_LEN:   i64 = 253;
-const MAX_STORAGE_PATH_LEN:  i64 = 600;
-const MAX_KEY_PEM_DISK_LEN:  i64 = 8192;
-const MAX_CERT_PEM_DISK_LEN: i64 = 16384;
+const MAX_STORAGE_DIR_LEN:        i64 = 256;
+const MAX_DOMAIN_NAME_LEN:        i64 = 253;
+const MAX_STORAGE_PATH_LEN:       i64 = 600;
+const MAX_KEY_PEM_DISK_LEN:       i64 = 8192;
+const MAX_CERT_PEM_DISK_LEN:      i64 = 16384;
+const MAX_CHALLENGE_TOKEN_LEN:    i64 = 128;
+const MAX_CHALLENGE_KEY_AUTH_LEN: i64 = 512;
+const MAX_LEADER_NODE_ID_LEN:     i64 = 64;
 
 const P256_PKCS8_PREFIX: const u8[36] = [
     0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86,
@@ -381,4 +384,209 @@ fn load_cached_domain_cert(
     guard validate_cert_and_key_pair(out_cert[..], out_key[..]) else { return false; }
     committed = true;
     return true;
+}
+
+// Validates an ACME HTTP-01 challenge token against path traversal (`[A-Za-z0-9_-]`, 1..128 bytes).
+//
+// Example:
+//   tok = "LoqXcYV8q5ONbJQxbmR7SC" -> returns true
+//   tok = "../evil"                -> returns false
+fn is_valid_acme_challenge_token(tok: const u8[:]) -> bool {
+    guard tok.len >= 1 && tok.len <= MAX_CHALLENGE_TOKEN_LEN else { return false; }
+    for b in tok {
+        guard core::is_ascii_alphanumeric(b) || b == '_' || b == '-' else { return false; }
+    }
+    return true;
+}
+
+inline fn is_valid_http01_key_auth(key_auth: const u8[:]) -> bool {
+    guard key_auth.len >= 1 && key_auth.len <= MAX_CHALLENGE_KEY_AUTH_LEN else { return false; }
+    for b in key_auth {
+        guard core::is_ascii_printable(b) else { return false; }
+    }
+    return true;
+}
+
+inline fn is_valid_acme_leader_node_id(node_id: const u8[:]) -> bool {
+    guard node_id.len >= 1 && node_id.len <= MAX_LEADER_NODE_ID_LEN else { return false; }
+    for b in node_id {
+        guard core::is_ascii_vchar(b) else { return false; }
+    }
+    return true;
+}
+
+fn build_http01_challenge_paths(
+    storage_dir: const u8[:],
+    token:       const u8[:],
+    out_dir:     u8[..600]&,
+    out_file:    u8[..600]&,
+) -> bool {
+    out_dir.clear();
+    out_file.clear();
+    guard is_valid_storage_path_chars(storage_dir, MAX_STORAGE_DIR_LEN) &&
+        is_valid_acme_challenge_token(token) else {
+        return false;
+    }
+    var committed = false;
+    defer if !committed {
+        out_dir.clear();
+        out_file.clear();
+    };
+    guard out_dir.try_append(storage_dir) else { return false; }
+    let tail = storage_dir[storage_dir.len - 1];
+    if tail != '/' && tail != '\\' {
+        guard out_dir.try_push('/') else { return false; }
+    }
+    guard out_dir.try_append("challenges") else { return false; }
+    guard out_file.try_set(out_dir[..]) &&
+        out_file.try_push('/') &&
+        out_file.try_append(token) &&
+        out_file.try_append(".txt") else {
+        return false;
+    }
+    committed = true;
+    return true;
+}
+
+// Persists an ACME HTTP-01 challenge key authorization to `<storage_dir>/challenges/<token>.txt`
+// atomically after validating `token` and `key_auth`.
+//
+// Example:
+//   save_http01_challenge_file("/var/lib/acme", "tok123", "tok123.thumb") -> true
+fn save_http01_challenge_file(
+    storage_dir: const u8[:],
+    token:       const u8[:],
+    key_auth:    const u8[:],
+) -> bool {
+    guard is_valid_http01_key_auth(key_auth) else { return false; }
+    var chall_dir:  u8[..600] = [];
+    var chall_file: u8[..600] = [];
+    guard build_http01_challenge_paths(storage_dir, token, chall_dir, chall_file) else {
+        return false;
+    }
+    guard ensure_dir_recursive(chall_dir[..]) else { return false; }
+    guard !is_dir(chall_file[..]) else { return false; }
+    return write_file_atomic(chall_file[..], key_auth);
+}
+
+// Loads an ACME HTTP-01 challenge key authorization from `<storage_dir>/challenges/<token>.txt`.
+// Clears `out_key_auth` on entry and on any validation or I/O error.
+//
+// Example:
+//   load_http01_challenge_file("/var/lib/acme", "tok123", buf) -> true, buf = "tok123.thumb"
+fn load_http01_challenge_file(
+    storage_dir:  const u8[:],
+    token:        const u8[:],
+    out_key_auth: u8[..512]&,
+) -> bool {
+    out_key_auth.clear();
+    var committed = false;
+    defer if !committed { out_key_auth.clear(); };
+
+    var chall_dir:  u8[..600] = [];
+    var chall_file: u8[..600] = [];
+    guard build_http01_challenge_paths(storage_dir, token, chall_dir, chall_file) else {
+        return false;
+    }
+    guard file_exists(chall_file[..]) && !is_dir(chall_file[..]) else { return false; }
+
+    var raw: u8[>..] = [];
+    defer raw.clear();
+    guard read_file(chall_file[..], raw) else { return false; }
+    guard is_valid_http01_key_auth(raw[..]) && out_key_auth.try_set(raw[..]) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Idempotently removes `<storage_dir>/challenges/<token>.txt` after validating `token`.
+//
+// Example:
+//   delete_http01_challenge_file("/var/lib/acme", "tok123") -> true
+fn delete_http01_challenge_file(storage_dir: const u8[:], token: const u8[:]) -> bool {
+    var chall_dir:  u8[..600] = [];
+    var chall_file: u8[..600] = [];
+    guard build_http01_challenge_paths(storage_dir, token, chall_dir, chall_file) else {
+        return false;
+    }
+    if !file_exists(chall_file[..]) { return true; }
+    guard !is_dir(chall_file[..]) else { return false; }
+    return delete_file(chall_file[..]);
+}
+
+// Parses `<node_id>\n<expires_unix>\n` from an ACME leader lockfile payload.
+//
+// Example:
+//   raw = "edge-1\n1700000300\n" -> returns ("edge-1", 1700000300, true)
+fn parse_acme_leader_lock_payload(raw: const u8[:]) -> const u8[:], i64, bool {
+    let line1, rest, has_nl = raw.split_once_byte('\n');
+    guard has_nl else { return raw[..0], 0, false; }
+    let holder = line1.trim_end_byte('\r');
+    let line2, _, _ = rest.partition_byte('\n');
+    let exp_str = line2.trim_end_byte('\r');
+    let exp_unix, ok_exp = exp_str.parse_i64_dec();
+    guard is_valid_acme_leader_node_id(holder) && ok_exp else { return raw[..0], 0, false; }
+    return holder, exp_unix, true;
+}
+
+// Attempts to acquire or renew `<storage_dir>/acme.leader.lock` for `node_id` until `now_unix + ttl_sec`.
+// Returns `false` if another node currently holds an unexpired lock.
+//
+// Example:
+//   try_acquire_acme_leader_lock("/var/lib/acme", "node-a", 1000, 300) -> true
+fn try_acquire_acme_leader_lock(
+    storage_dir: const u8[:],
+    node_id:     const u8[:],
+    now_unix:    i64,
+    ttl_sec:     i64,
+) -> bool {
+    guard is_valid_storage_path_chars(storage_dir, MAX_STORAGE_DIR_LEN) &&
+        is_valid_acme_leader_node_id(node_id) &&
+        ttl_sec > 0 else {
+        return false;
+    }
+    let lock_path, ok_lp = build_domain_pem_path(storage_dir, "acme.leader", ".lock");
+    guard ok_lp && !is_dir(lock_path[..]) else { return false; }
+
+    if file_exists(lock_path[..]) {
+        var existing: u8[>..] = [];
+        defer existing.clear();
+        if read_file(lock_path[..], existing) {
+            let holder, exp_unix, ok_lock = parse_acme_leader_lock_payload(existing[..]);
+            if ok_lock && exp_unix > now_unix && holder != node_id {
+                return false;
+            }
+        }
+    }
+
+    guard ensure_dir_recursive(storage_dir) else { return false; }
+    var payload: u8[..128] = [];
+    let expires_unix = core::add_sat_i64(now_unix, ttl_sec);
+    guard payload.try_append(node_id) && payload.try_push('\n') else { return false; }
+    expires_unix.format_i64_dec(payload);
+    guard payload.try_push('\n') else { return false; }
+    return write_file_atomic(lock_path[..], payload[..]);
+}
+
+// Releases `<storage_dir>/acme.leader.lock` if owned by `node_id` or already absent.
+//
+// Example:
+//   release_acme_leader_lock("/var/lib/acme", "node-a") -> true
+fn release_acme_leader_lock(storage_dir: const u8[:], node_id: const u8[:]) -> bool {
+    guard is_valid_storage_path_chars(storage_dir, MAX_STORAGE_DIR_LEN) &&
+        is_valid_acme_leader_node_id(node_id) else {
+        return false;
+    }
+    let lock_path, ok_lp = build_domain_pem_path(storage_dir, "acme.leader", ".lock");
+    guard ok_lp else { return false; }
+    if !file_exists(lock_path[..]) { return true; }
+    guard !is_dir(lock_path[..]) else { return false; }
+
+    var existing: u8[>..] = [];
+    defer existing.clear();
+    if !read_file(lock_path[..], existing) {
+        return !file_exists(lock_path[..]);
+    }
+    let holder, _, ok_lock = parse_acme_leader_lock_payload(existing[..]);
+    guard ok_lock && holder == node_id else { return false; }
+    return delete_file(lock_path[..]);
 }

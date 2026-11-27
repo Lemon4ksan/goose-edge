@@ -155,6 +155,19 @@ fn test_route_matching_negative(routes: const config::RouteConfig[:]) {
 
     assert(!router::match_route(routes, "api.example.com", "/bad path", m));
     assert(!router::match_route(routes, "api.example.com", "/api#frag", m));
+    assert(!router::match_route(routes, "api.example.com", "/a%00b", m));
+    assert(!router::match_route(routes, "api.example.com", "/../../etc/passwd", m));
+    assert(!router::match_route(routes, "api.example.com", "/%2e%2e/etc/passwd", m));
+    assert(!router::match_route(routes, "api.example.com", "/a/%2E/b", m));
+    assert(!router::match_route(routes, "api.example.com", "/a/..", m));
+    assert(!router::match_route(routes, "api.example.com", "/a%5cb", m));
+    assert(!router::match_route(routes, "api.example.com", "/a%2fb", m));
+    assert(!router::match_route(routes, "api.example.com", "/a\\b", m));
+    assert(!router::match_route(routes, "api.example.com", "/bad%2", m));
+    assert(!router::match_route(routes, "api.example.com", "/a?x=%00", m));
+    assert(router::match_route(routes, "api.example.com", "/v1.2/foo..bar/baz?b=hello%20world", m));
+    assert(m.route_idx == 0 && m.rewritten_uri[..] == "/v1.2/foo..bar/baz?b=hello%20world");
+    router::reset_route_match(m);
     assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
 
     // No match when no catch-all exists

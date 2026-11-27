@@ -10,6 +10,8 @@ import pkg.config.config;
 import .storage;
 
 const ACME_RENEWAL_INTERVAL_SEC: i64 = 21600;
+const ACME_STANDBY_POLL_SEC:     i64 = 30;
+const ACME_LEADER_LOCK_TTL_SEC:  i64 = 300;
 const ACME_LOOP_POLL_MS:         i64 = 250;
 const SECONDS_PER_DAY:           i64 = 86400;
 const MAX_ACME_CONTACT_LEN:      i64 = 128;
@@ -120,19 +122,65 @@ fn obtain_and_save_domain_cert<Bridge>(
     );
 }
 
+fn install_valid_cached_fallback<Bridge>(
+    install_cache: AcmeInstallCache&,
+    slot:          i64,
+    dom:           const u8[:],
+    now_unix:      i64,
+    has_cached:    bool,
+    scratch:       const AcmeScratchBuffers&,
+    bridge:        Bridge&,
+) {
+    if has_cached && !tls::cert_expires_within_sec(scratch.cert_pem[..], now_unix, 0) {
+        let _ = install_sni_if_changed(
+            install_cache, slot, dom, scratch.cert_pem[..], scratch.key_pem[..], bridge,
+        );
+    }
+}
+
+fn ensure_acme_leader_and_account(
+    cfg:               const config::AcmeConfig&,
+    node_id:           const u8[:],
+    now_unix:          i64,
+    lock_held:         bool&,
+    has_acct_key:      bool&,
+    acct_priv:         u8[32]&,
+    did_follower_skip: bool&,
+) -> bool {
+    if node_id.len > 0 && !lock_held {
+        if !try_acquire_acme_leader_lock(
+            cfg.storage_dir[..], node_id, now_unix, ACME_LEADER_LOCK_TTL_SEC,
+        ) {
+            did_follower_skip = true;
+            return false;
+        }
+        lock_held = true;
+    }
+    if !has_acct_key {
+        let acct_path, ok_ap = build_domain_pem_path(cfg.storage_dir[..], "account", ".key.pem");
+        guard ok_ap && load_or_create_p256_key(acct_path[..], acct_priv) else { return false; }
+        has_acct_key = true;
+    }
+    return true;
+}
+
 fn reconcile_single_domain<Bridge>(
-    cfg:              const config::AcmeConfig&,
-    sess:             client::Session&,
-    acme:             client::AcmeSession&,
-    acct_priv:        const u8[32]&,
-    acme_cfg:         const client::AcmeClientConfig&,
-    slot:             i64,
-    dom:              const u8[:],
-    now_unix:         i64,
-    renew_before_sec: i64,
-    scratch:          AcmeScratchBuffers&,
-    install_cache:    AcmeInstallCache&,
-    bridge:           Bridge&,
+    cfg:               const config::AcmeConfig&,
+    sess:              client::Session&,
+    acme:              client::AcmeSession&,
+    acct_priv:         u8[32]&,
+    has_acct_key:      bool&,
+    acme_cfg:          const client::AcmeClientConfig&,
+    slot:              i64,
+    dom:               const u8[:],
+    now_unix:          i64,
+    renew_before_sec:  i64,
+    node_id:           const u8[:],
+    lock_held:         bool&,
+    did_follower_skip: bool&,
+    scratch:           AcmeScratchBuffers&,
+    install_cache:     AcmeInstallCache&,
+    bridge:            Bridge&,
 ) -> i32 {
     defer zeroize_acme_scratch(scratch);
     zeroize_acme_scratch(scratch);
@@ -141,7 +189,7 @@ fn reconcile_single_domain<Bridge>(
         return -1;
     }
 
-    let has_cached = load_cached_domain_cert(
+    var has_cached = load_cached_domain_cert(
         cfg.storage_dir[..], dom, scratch.cert_pem, scratch.key_pem,
     );
     if has_cached && !tls::cert_expires_within_sec(scratch.cert_pem[..], now_unix, renew_before_sec) {
@@ -153,12 +201,31 @@ fn reconcile_single_domain<Bridge>(
         return 0;
     }
 
-    if !obtain_and_save_domain_cert(cfg, sess, acme, acct_priv, acme_cfg, dom, scratch, bridge) {
-        if has_cached && !tls::cert_expires_within_sec(scratch.cert_pem[..], now_unix, 0) {
-            let _ = install_sni_if_changed(
+    let was_holding_lock = lock_held;
+    guard ensure_acme_leader_and_account(
+        cfg, node_id, now_unix, lock_held, has_acct_key, acct_priv, did_follower_skip,
+    ) else {
+        install_valid_cached_fallback(install_cache, slot, dom, now_unix, has_cached, scratch, bridge);
+        return if did_follower_skip && !lock_held { 0 } else { -1 };
+    }
+
+    if node_id.len > 0 && !was_holding_lock {
+        has_cached = load_cached_domain_cert(
+            cfg.storage_dir[..], dom, scratch.cert_pem, scratch.key_pem,
+        );
+        if has_cached &&
+           !tls::cert_expires_within_sec(scratch.cert_pem[..], now_unix, renew_before_sec) {
+            guard install_sni_if_changed(
                 install_cache, slot, dom, scratch.cert_pem[..], scratch.key_pem[..], bridge,
-            );
+            ) else {
+                return -1;
+            }
+            return 0;
         }
+    }
+
+    if !obtain_and_save_domain_cert(cfg, sess, acme, acct_priv, acme_cfg, dom, scratch, bridge) {
+        install_valid_cached_fallback(install_cache, slot, dom, now_unix, has_cached, scratch, bridge);
         return -1;
     }
     guard install_sni_if_changed(
@@ -169,23 +236,30 @@ fn reconcile_single_domain<Bridge>(
     return 1;
 }
 
-fn reconcile_acme_domains_cached<Bridge>(
-    cfg:           const config::AcmeConfig&,
-    sess:          client::Session&,
-    now_unix:      i64,
-    install_cache: AcmeInstallCache&,
-    bridge:        Bridge&,
+fn reconcile_acme_domains_internal<Bridge>(
+    cfg:                   const config::AcmeConfig&,
+    sess:                  client::Session&,
+    now_unix:              i64,
+    install_cache:         AcmeInstallCache&,
+    bridge:                Bridge&,
+    node_id:               const u8[:],
+    out_did_follower_skip: bool&,
 ) -> i32 {
+    out_did_follower_skip = false;
     guard cfg.enabled else { return 0; }
     guard cfg.domains.len > 0 && cfg.storage_dir.len > 0 else { return -1; }
     let acme_cfg, ok_cfg = build_acme_client_config(cfg);
     guard ok_cfg else { return -1; }
 
-    let acct_path, ok_ap = build_domain_pem_path(cfg.storage_dir[..], "account", ".key.pem");
-    guard ok_ap else { return -1; }
-    var acct_priv: u8[32] = [0; 32];
-    defer core::secure_zeroize_32(acct_priv);
-    guard load_or_create_p256_key(acct_path[..], acct_priv) else { return -1; }
+    var acct_priv:    u8[32] = [0; 32];
+    var has_acct_key: bool   = false;
+    var lock_held:    bool   = false;
+    defer {
+        core::secure_zeroize_32(acct_priv);
+        if lock_held && node_id.len > 0 {
+            let _ = release_acme_leader_lock(cfg.storage_dir[..], node_id);
+        }
+    };
 
     var acme_sess = client::AcmeSession { .. };
     var scratch = AcmeScratchBuffers { .. };
@@ -196,20 +270,28 @@ fn reconcile_acme_domains_cached<Bridge>(
     var had_failure = false;
 
     for i in cfg.domains.len {
+        var step_skip = false;
         let res = reconcile_single_domain(
             cfg,
             sess,
             acme_sess,
             acct_priv,
+            has_acct_key,
             acme_cfg,
             i,
             cfg.domains[i][..],
             now_unix,
             renew_before_sec,
+            node_id,
+            lock_held,
+            step_skip,
             scratch,
             install_cache,
             bridge,
         );
+        if step_skip {
+            out_did_follower_skip = true;
+        }
         if res < 0 {
             had_failure = true;
         } else if res > 0 {
@@ -218,6 +300,20 @@ fn reconcile_acme_domains_cached<Bridge>(
     }
     if had_failure { return -1; }
     return renewed_count;
+}
+
+fn reconcile_acme_domains_cached<Bridge>(
+    cfg:           const config::AcmeConfig&,
+    sess:          client::Session&,
+    now_unix:      i64,
+    install_cache: AcmeInstallCache&,
+    bridge:        Bridge&,
+    node_id:       const u8[:] = "",
+) -> i32 {
+    var did_skip = false;
+    return reconcile_acme_domains_internal(
+        cfg, sess, now_unix, install_cache, bridge, node_id, did_skip,
+    );
 }
 
 // Reconciles all configured ACME domains against cached certificates and `now_unix`.
@@ -229,31 +325,41 @@ fn reconcile_acme_domains<Bridge>(
     sess:     client::Session&,
     now_unix: i64,
     bridge:   Bridge&,
+    node_id:  const u8[:] = "",
 ) -> i32 {
     var install_cache = AcmeInstallCache { .. };
-    return reconcile_acme_domains_cached(cfg, sess, now_unix, install_cache, bridge);
+    return reconcile_acme_domains_cached(cfg, sess, now_unix, install_cache, bridge, node_id);
 }
 
-// Runs initial ACME certificate reconciliation and repeats every 6 hours until `StopFn()` returns true.
+// Runs initial ACME certificate reconciliation and repeats every 6 hours (or 30 seconds when
+// awaiting leader issuance) until `StopFn()` returns true.
 fn run_acme_renewal_loop<Bridge, StopFn: fn() -> bool>(
-    cfg:    const config::AcmeConfig&,
-    sess:   client::Session&,
-    bridge: Bridge&,
+    cfg:     const config::AcmeConfig&,
+    sess:    client::Session&,
+    bridge:  Bridge&,
+    node_id: const u8[:] = "",
 ) -> bool {
     guard cfg.enabled else { return true; }
     var install_cache = AcmeInstallCache { .. };
-    let _ = reconcile_acme_domains_cached(cfg, sess, core::now().unix(), install_cache, bridge);
+    var did_skip = false;
+    let init_res = reconcile_acme_domains_internal(
+        cfg, sess, core::now().unix(), install_cache, bridge, node_id, did_skip,
+    );
 
-    let interval_ns = core::mul_sat_i64(ACME_RENEWAL_INTERVAL_SEC, 1000000000);
+    let full_ns = core::mul_sat_i64(ACME_RENEWAL_INTERVAL_SEC, 1000000000);
+    let standby_ns = core::mul_sat_i64(ACME_STANDBY_POLL_SEC, 1000000000);
+    var interval_ns = if did_skip || init_res < 0 { standby_ns } else { full_ns };
     var sw = core::stopwatch();
     while !StopFn() {
         sleep_ms(ACME_LOOP_POLL_MS);
         if StopFn() { break; }
         if sw.elapsed().nanos >= interval_ns {
             sw.restart();
-            let _ = reconcile_acme_domains_cached(
-                cfg, sess, core::now().unix(), install_cache, bridge,
+            var step_skip = false;
+            let step_res = reconcile_acme_domains_internal(
+                cfg, sess, core::now().unix(), install_cache, bridge, node_id, step_skip,
             );
+            interval_ns = if step_skip || step_res < 0 { standby_ns } else { full_ns };
         }
     }
     return true;

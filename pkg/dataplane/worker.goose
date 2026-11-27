@@ -294,7 +294,12 @@ fn worker_accept_conn(
         slot.client_ip.clear();
     }
 
-    if snap.listeners[listener_idx].protocol == config::ListenerProtocol.Https {
+    if snap.listeners[listener_idx].protocol == config::ListenerProtocol.Tcp {
+        if !init_tcp_stream_accept_slot(snap, slot, listener_idx, now_ns) {
+            release_aborted_accept_slot(w, conn_idx);
+            return false;
+        }
+    } else if snap.listeners[listener_idx].protocol == config::ListenerProtocol.Https {
         let ep, ok_tls = open_server_tls_for_slot(snap, listener_idx);
         if !ok_tls {
             release_aborted_accept_slot(w, conn_idx);
@@ -303,10 +308,11 @@ fn worker_accept_conn(
         slot.has_client_tls = true;
         slot.client_tls = ep;
         slot.stage = ConnStage.TlsHandshake;
+        slot.deadline_ns = calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
     } else {
         slot.stage = ConnStage.ReadClientHead;
+        slot.deadline_ns = calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
     }
-    slot.deadline_ns = calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
     let ok_c, _ = sync_conn_poll_interests(w, conn_idx, slot);
     if !ok_c {
         release_aborted_accept_slot(w, conn_idx);

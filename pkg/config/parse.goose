@@ -8,7 +8,7 @@ import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
 import .types;
 
-// Parses a listener protocol string (`"http"` or `"https"`).
+// Parses a listener protocol string (`"http"`, `"https"`, or `"tcp"`).
 //
 // Example:
 //   raw = "https"
@@ -16,7 +16,19 @@ import .types;
 fn parse_listener_protocol(raw: const u8[:]) -> ListenerProtocol, bool {
     if raw.eq_ascii_fold("http") { return ListenerProtocol.Http, true; }
     if raw.eq_ascii_fold("https") { return ListenerProtocol.Https, true; }
+    if raw.eq_ascii_fold("tcp") { return ListenerProtocol.Tcp, true; }
     return ListenerProtocol.Http, false;
+}
+
+// Parses a health-check probe mode (`"http"` or `"tcp"`).
+//
+// Example:
+//   raw = "tcp"
+//   returns: HealthCheckMode.Tcp, true
+fn parse_health_check_mode(raw: const u8[:]) -> HealthCheckMode, bool {
+    if raw.eq_ascii_fold("http") { return HealthCheckMode.Http, true; }
+    if raw.eq_ascii_fold("tcp") { return HealthCheckMode.Tcp, true; }
+    return HealthCheckMode.Http, false;
 }
 
 // Parses a load-balancing policy name into `proxy::LbPolicy`.
@@ -242,6 +254,10 @@ inline fn parse_listener_member(
         l.enable_h3 = read_json_bool_val(r, had_err);
     } else if key == "alpn_protocols" {
         parse_alpn_arr(r, l, had_err);
+    } else if key == "tcp_pool" {
+        read_json_str(r, l.tcp_pool, had_err);
+    } else if key == "proxy_protocol_v2" {
+        l.proxy_protocol_v2 = read_json_bool_val(r, had_err);
     } else {
         json::skip(r);
     }
@@ -309,6 +325,8 @@ inline fn parse_control_obj(r: json::Reader&, ctrl: ControlConfig&, had_err: boo
             ctrl.bind_port = read_json_i64_bounded(r, 0, 65535, had_err) as! u16;
         } else if key == "bearer_token" {
             read_json_str(r, ctrl.bearer_token, had_err);
+        } else if key == "allow_insecure_http" {
+            ctrl.allow_insecure_http = read_json_bool_val(r, had_err);
         } else if key == "tls" {
             parse_tls_obj(r, ctrl.tls, had_err);
         } else if key == "tls_cert" || key == "cert_file" {
@@ -412,6 +430,11 @@ inline fn parse_health_check(r: json::Reader&, hc: HealthCheckConfig&, had_err: 
     json::each_member(r) { key =>
         if key == "enabled" {
             hc.enabled = read_json_bool_val(r, had_err);
+        } else if key == "mode" {
+            var m_buf: u8[..16] = [];
+            read_json_str(r, m_buf, had_err);
+            let m, ok_m = parse_health_check_mode(m_buf[..]);
+            if ok_m { hc.mode = m; } else { had_err = true; }
         } else if key == "path" {
             read_json_str(r, hc.path, had_err);
         } else if key == "interval_ms" {
@@ -562,6 +585,8 @@ inline fn parse_pool_member(
         parse_health_check(r, pool.health_check, had_err);
     } else if key == "discovery" {
         parse_dns_discovery(r, pool.discovery, had_err);
+    } else if key == "dynamic_targets" {
+        pool.dynamic_targets = read_json_bool_val(r, had_err);
     } else if key == "targets" {
         parse_targets_arr(r, pool, had_err);
     } else {
@@ -728,7 +753,9 @@ inline fn parse_runtime_obj(r: json::Reader&, rt: RuntimeConfig&, had_err: bool&
         return;
     }
     json::each_member(r) { key =>
-        if key == "workers" {
+        if key == "node_id" {
+            read_json_str(r, rt.node_id, had_err);
+        } else if key == "workers" {
             rt.workers = read_json_i64_bounded(r, 0, 1024, had_err) as! i32;
         } else if key == "max_conns_per_worker" {
             rt.max_conns_per_worker = read_json_i64_bounded(r, 0, 1000000, had_err) as! i32;
@@ -744,6 +771,8 @@ inline fn parse_runtime_obj(r: json::Reader&, rt: RuntimeConfig&, had_err: bool&
             read_json_str(r, rt.log_level, had_err);
         } else if key == "log_path" {
             read_json_str(r, rt.log_path, had_err);
+        } else if key == "maintenance_html_file" {
+            read_json_str(r, rt.maintenance_html_file, had_err);
         } else {
             json::skip(r);
         }
