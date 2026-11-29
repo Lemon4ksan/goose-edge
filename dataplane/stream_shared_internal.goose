@@ -217,9 +217,8 @@ fn select_slab_retry_target_common<S>(
     let worker_cap = dataplane_internal::calc_worker_target_cap(
         pool_cfg.max_conns_per_target, snap.runtime.workers,
     );
-    var sel_cluster = proxy::UpstreamCluster { .. };
-    guard dataplane_internal::init_masked_retry_cluster(
-        pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
+    guard dataplane_internal::has_selectable_target_masked(
+        pool_cfg.cluster, stream.tried_target_mask, worker_cap,
     ) else {
         return false;
     }
@@ -241,9 +240,15 @@ fn select_slab_retry_target_common<S>(
         return false;
     }
     var hash_key: u8[..256] = [];
-    dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip, uri_buf[..], hdrs, arena, hash_key);
+    let spill = dataplane_internal::SpillSliceView {
+        entries: arena.spill_entries[..],
+        raw:     arena.spill_raw[..],
+    };
+    dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip, uri_buf[..], hdrs, spill, hash_key);
 
-    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
+    let new_idx, ok_sel = dataplane_internal::select_masked_cluster_target(
+        pool_cfg.cluster, stream.tried_target_mask, worker_cap, hash_key[..],
+    );
     let ni = new_idx as i64;
     guard ok_sel && ni >= 0 && ni < pool_cfg.cluster.targets.len && ni < pool_cfg.target_ids.len else {
         return false;
@@ -253,13 +258,12 @@ fn select_slab_retry_target_common<S>(
         m_buf[..], uri_buf[..], hdrs, arena,
         stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
     ) else {
-        proxy::release_upstream_connection(sel_cluster, new_idx);
+        proxy::release_upstream_connection(pool_cfg.cluster, new_idx);
         return false;
     }
     guard pi >= 0 && pi < snap.pools.len else { return false; }
     let pool_dst .= snap.pools[pi];
     guard ni < pool_dst.target_ids.len else { return false; }
-    dataplane_internal::sync_selected_cluster_state(pool_dst.cluster, sel_cluster, new_idx);
     stream.target_idx = new_idx;
     let tid .= pool_dst.target_ids[ni];
     let _ = stream.target_id.try_set(tid[..]);

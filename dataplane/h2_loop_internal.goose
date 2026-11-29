@@ -155,8 +155,12 @@ fn eval_and_init_h2_stream(
         );
         return -1, ok_dr;
     }
-    let _ = dataplane_internal::evaluate_request_core_spill(
-        snap, w.limiters, snap.listeners[li], req_head, req_arena, now_ns, dec,
+    let spill = dataplane_internal::SpillSliceView {
+        entries: req_arena.spill_entries[..],
+        raw:     req_arena.spill_raw[..],
+    };
+    let _ = dataplane_internal::evaluate_request_core_slices(
+        snap, w.limiters, snap.listeners[li], req_head, spill, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         let ok_dr = send_and_log_h2_local_decision(

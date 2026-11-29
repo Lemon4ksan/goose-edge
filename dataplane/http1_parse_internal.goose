@@ -15,28 +15,23 @@ struct H1RequestLineTmp {
     is_http10: bool       = false,
 }
 
-struct H1ExpectPolicy {
-    ok:           bool = true,
-    continue_100: bool = false,
-}
-
-const PROTECTED_CONN_HEADERS: const u8[:][4] = [
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "max-forwards",
-];
+const CONN_FLAG_PROTECTED:  u8 = 1;
+const CONN_FLAG_CLOSE:      u8 = 2;
+const CONN_FLAG_KEEP_ALIVE: u8 = 4;
+const CONN_FLAG_UPGRADE:    u8 = 8;
 
 fn has_bare_lf_or_cr(s: const u8[:]) -> bool {
-    var prev_cr = false;
-    for b in s {
-        if b == '\n' {
-            if !prev_cr { return true; }
-            prev_cr = false;
-            continue;
-        }
-        if prev_cr { return true; }
-        prev_cr = (b == '\r');
+    var rem = s;
+    while rem.len > 0 {
+        let cr = rem.index_of_byte('\r');
+        if cr < 0 { return rem.contains_byte('\n'); }
+        guard cr < rem.len else { return true; }
+        if rem[..cr].contains_byte('\n') { return true; }
+        let nxt = cr + 1;
+        if nxt == rem.len { return false; }
+        guard nxt < rem.len else { return true; }
+        if rem[nxt] != '\n' { return true; }
+        rem = rem[(nxt + 1)..];
     }
     return false;
 }
@@ -85,133 +80,143 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
 // Extracts and validates the single `Host` header value from `headers` (RFC 9112 Section 3.2).
 //
 // Example:
-//   headers = [Host: Example.COM:8080], mask = HDR_PRESENCE_HOST, is_http10 = false
+//   headers = [Host: Example.COM:8080], tracker.host_idx = 0, is_http10 = false
 //   returns: true, out_host = "Example.COM:8080"
 fn extract_validated_h1_host(
     headers:   const http::HeaderMap&,
-    mask:      u32,
+    tracker:   const http::HeaderPresenceTracker&,
     is_http10: bool,
     out_host:  u8[..264]&,
 ) -> bool {
     out_host.clear();
-    if (mask & http::HDR_PRESENCE_HOST) == 0 {
+    if (tracker.mask & http::HDR_PRESENCE_HOST) == 0 {
         return is_http10;
     }
-    for &entry in headers.entries {
-        if !http::entry_name(headers, entry).eq_ascii_fold("host") {
-            continue;
-        }
-        let raw_host = http::entry_value(headers, entry).trim_lws();
-        var norm_chk: u8[..255] = [];
-        guard raw_host.len > 0 && raw_host.len <= out_host.cap &&
-            server::validate_host_header_structure(raw_host) &&
-            router::normalize_host_header(raw_host, norm_chk) &&
-            out_host.try_set(raw_host) else {
-            return false;
-        }
-        return true;
+    let hi = tracker.host_idx as i64;
+    guard hi >= 0 && hi < headers.entries.len else { return false; }
+    let raw_host = http::entry_value(headers, headers.entries[hi]).trim_lws();
+    var norm_chk: u8[..255] = [];
+    guard raw_host.len > 0 && raw_host.len <= out_host.cap &&
+        server::validate_host_header_structure(raw_host) &&
+        router::normalize_host_header(raw_host, norm_chk) &&
+        out_host.try_set(raw_host) else {
+        return false;
     }
-    return false;
+    return true;
+}
+
+inline fn classify_h1_conn_token(tok: const u8[:]) -> u8 {
+    if tok.len == 5 && tok.eq_ascii_fold("close") { return CONN_FLAG_CLOSE; }
+    if tok.len == 10 && tok.eq_ascii_fold("keep-alive") { return CONN_FLAG_KEEP_ALIVE; }
+    if tok.len == 7 && tok.eq_ascii_fold("upgrade") { return CONN_FLAG_UPGRADE; }
+    if (tok.len == 4 && tok.eq_ascii_fold("host")) ||
+        (tok.len == 12 && tok.eq_ascii_fold("max-forwards")) ||
+        (tok.len == 14 && tok.eq_ascii_fold("content-length")) ||
+        (tok.len == 17 && tok.eq_ascii_fold("transfer-encoding")) {
+        return CONN_FLAG_PROTECTED;
+    }
+    return 0;
+}
+
+// Scans all `Connection` headers in one pass and returns `CONN_FLAG_*` bitmask.
+//
+// Example:
+//   headers = [Connection: keep-alive], mask = HDR_PRESENCE_CONNECTION -> CONN_FLAG_KEEP_ALIVE
+fn scan_h1_connection_flags(headers: const http::HeaderMap&, mask: u32) -> u8 {
+    var flags: u8 = 0;
+    guard (mask & http::HDR_PRESENCE_CONNECTION) != 0 else { return 0; }
+    for &entry in headers.entries {
+        let name = http::entry_name(headers, entry);
+        if name.len != 10 || !name.eq_ascii_fold("connection") { continue; }
+        var tok = core::make_byte_tokenizer(http::entry_value(headers, entry), ',');
+        while true {
+            let item, more = core::token_next(tok);
+            if !more { break; }
+            flags |= classify_h1_conn_token(item.trim_lws());
+        }
+    }
+    return flags;
 }
 
 fn validate_h1_expect_headers(
     headers:   const http::HeaderMap&,
     mask:      u32,
     is_http10: bool,
-) -> H1ExpectPolicy {
-    if (mask & http::HDR_PRESENCE_EXPECT) == 0 {
-        return H1ExpectPolicy { ok: true, continue_100: false };
-    }
+) -> bool, bool {
+    guard (mask & http::HDR_PRESENCE_EXPECT) != 0 else { return true, false; }
     for &entry in headers.entries {
-        if !http::entry_name(headers, entry).eq_ascii_fold("expect") {
-            continue;
-        }
-        let val = http::entry_value(headers, entry).trim_lws();
-        guard val.eq_ascii_fold("100-continue") else {
-            return H1ExpectPolicy { ok: false, continue_100: false };
+        if !http::entry_name(headers, entry).eq_ascii_fold("expect") { continue; }
+        guard http::entry_value(headers, entry).trim_lws().eq_ascii_fold("100-continue") else {
+            return false, false;
         }
     }
-    return H1ExpectPolicy { ok: true, continue_100: !is_http10 };
-}
-
-fn has_valid_chunked_te_header(headers: const http::HeaderMap&) -> bool {
-    var te_cnt: i64 = 0;
-    for &entry in headers.entries {
-        if !http::entry_name(headers, entry).eq_ascii_fold("transfer-encoding") {
-            continue;
-        }
-        te_cnt += 1;
-        let te_val = http::entry_value(headers, entry).trim_lws();
-        guard te_cnt == 1 && te_val.eq_ascii_fold("chunked") else { return false; }
-    }
-    return te_cnt == 1;
+    return true, !is_http10;
 }
 
 fn validate_h1_framing_headers(
-    headers:   const http::HeaderMap&,
-    mask:      u32,
-    is_http10: bool,
-    parsed_cl: i64,
+    headers:    const http::HeaderMap&,
+    tracker:    const http::HeaderPresenceTracker&,
+    conn_flags: u8,
+    is_http10:  bool,
 ) -> bool, proxy::StreamBodyMode, i64 {
-    let has_te = (mask & http::HDR_PRESENCE_TRANSFER_ENCODING) != 0;
-    let has_cl = (mask & http::HDR_PRESENCE_CONTENT_LENGTH) != 0;
-    guard !(has_te && has_cl) && !(has_te && is_http10) else {
+    let has_te = (tracker.mask & http::HDR_PRESENCE_TRANSFER_ENCODING) != 0;
+    let has_cl = (tracker.mask & http::HDR_PRESENCE_CONTENT_LENGTH) != 0;
+    guard (conn_flags & CONN_FLAG_PROTECTED) == 0 && !(has_te && has_cl) && !(has_te && is_http10) else {
         return false, proxy::StreamBodyMode.FixedLength, 0;
     }
-    for hdr_name in PROTECTED_CONN_HEADERS {
-        guard !http::is_token_in_connection_header_map(headers, hdr_name) else {
-            return false, proxy::StreamBodyMode.FixedLength, 0;
-        }
-    }
     if has_te {
-        guard has_valid_chunked_te_header(headers) else {
+        let ti = tracker.te_idx as i64;
+        guard !tracker.has_duplicate_te && ti >= 0 && ti < headers.entries.len &&
+            http::entry_value(headers, headers.entries[ti]).trim_lws().eq_ascii_fold("chunked") else {
             return false, proxy::StreamBodyMode.FixedLength, 0;
         }
         return true, proxy::StreamBodyMode.Chunked, 0;
     }
     if has_cl {
-        guard parsed_cl >= 0 else { return false, proxy::StreamBodyMode.FixedLength, 0; }
-        return true, proxy::StreamBodyMode.FixedLength, parsed_cl;
+        guard tracker.parsed_cl >= 0 else { return false, proxy::StreamBodyMode.FixedLength, 0; }
+        return true, proxy::StreamBodyMode.FixedLength, tracker.parsed_cl;
     }
     return true, proxy::StreamBodyMode.FixedLength, 0;
 }
 
-fn has_ws_upgrade_token(headers: const http::HeaderMap&) -> bool {
-    for &entry in headers.entries {
-        if !http::entry_name(headers, entry).eq_ascii_fold("upgrade") {
-            continue;
-        }
-        var tok = core::make_byte_tokenizer(http::entry_value(headers, entry), ',');
-        while true {
-            let item, more = core::token_next(tok);
-            if !more { break; }
-            if item.trim_lws().eq_ascii_fold("websocket") {
-                return true;
-            }
-        }
+inline fn header_val_has_ws_token(val: const u8[:]) -> bool {
+    var tok = core::make_byte_tokenizer(val, ',');
+    while true {
+        let item, more = core::token_next(tok);
+        if !more { break; }
+        if item.trim_lws().eq_ascii_fold("websocket") { return true; }
     }
     return false;
 }
 
 fn is_h1_websocket_upgrade(
     headers:        const http::HeaderMap&,
+    mask:           u32,
+    conn_flags:     u8,
     method:         const u8[:],
     is_http10:      bool,
     body_mode:      proxy::StreamBodyMode,
     content_length: i64,
 ) -> bool {
-    guard !is_http10 && method.eq_ascii_fold("GET") else { return false; }
-    guard body_mode == proxy::StreamBodyMode.FixedLength && content_length == 0 else { return false; }
-    guard http::is_token_in_connection_header_map(headers, "upgrade") else { return false; }
-    guard has_ws_upgrade_token(headers) else { return false; }
+    guard !is_http10 && (conn_flags & CONN_FLAG_UPGRADE) != 0 &&
+        (mask & http::HDR_PRESENCE_UPGRADE) != 0 &&
+        (mask & http::HDR_PRESENCE_SEC_WEBSOCKET_KEY) != 0 &&
+        body_mode == proxy::StreamBodyMode.FixedLength &&
+        content_length == 0 &&
+        method.eq_ascii_fold("GET") else {
+        return false;
+    }
 
-    var key_cnt: i64  = 0;
-    var ver_cnt: i64  = 0;
-    var key_ok:  bool = false;
-    var ver_ok:  bool = false;
+    var has_ws = false;
+    var key_cnt = 0;
+    var ver_cnt = 0;
+    var key_ok = false;
+    var ver_ok = false;
     for &entry in headers.entries {
         let name = http::entry_name(headers, entry);
-        if name.eq_ascii_fold("sec-websocket-key") {
+        if name.eq_ascii_fold("upgrade") {
+            if header_val_has_ws_token(http::entry_value(headers, entry)) { has_ws = true; }
+        } else if name.eq_ascii_fold("sec-websocket-key") {
             key_cnt += 1;
             let k = http::entry_value(headers, entry).trim_lws();
             var decoded: u8[..24] = [];
@@ -223,7 +228,7 @@ fn is_h1_websocket_upgrade(
             ver_ok = http::entry_value(headers, entry).trim_lws() == "13";
         }
     }
-    return key_cnt == 1 && ver_cnt == 1 && key_ok && ver_ok;
+    return has_ws && key_cnt == 1 && ver_cnt == 1 && key_ok && ver_ok;
 }
 
 // Parses the request line into `tmp` and headers directly into `out_head` without copying HeaderMap.
@@ -240,11 +245,9 @@ fn parse_h1_head_into(
 ) -> bool {
     let line_end = core::find_crlf(head_block);
     guard line_end > 0 && line_end <= head_block.len - 2 else { return false; }
-    let req_line = head_block[..line_end];
-    guard !req_line.contains_byte('\n') && !req_line.contains_byte('\r') else { return false; }
-    guard server::parse_http1_request_line(req_line, tmp, server::RequestTargetMode.OriginOnly) else {
-        return false;
-    }
+    guard server::parse_http1_request_line(
+        head_block[..line_end], tmp, server::RequestTargetMode.OriginOnly,
+    ) else { return false; }
     guard !tmp.method[..].eq_ascii_fold("CONNECT") &&
         router::is_valid_match_uri(tmp.url[..]) else {
         return false;
@@ -257,6 +260,8 @@ fn parse_h1_head_into(
 
 fn commit_parsed_h1_head(
     tmp:             const H1RequestLineTmp&,
+    mask:            u32,
+    conn_flags:      u8,
     body_mode:       proxy::StreamBodyMode,
     content_length:  i64,
     continue_100:    bool,
@@ -276,15 +281,16 @@ fn commit_parsed_h1_head(
         return dataplane::H1_PARSE_ERROR;
     }
 
-    let has_close = http::is_token_in_connection_header_map(out_head.headers, "close");
-    let has_ka = http::is_token_in_connection_header_map(out_head.headers, "keep-alive");
+    let has_close = (conn_flags & CONN_FLAG_CLOSE) != 0;
+    let has_ka = (conn_flags & CONN_FLAG_KEEP_ALIVE) != 0;
     out_head.body_mode = body_mode;
     out_head.content_length = content_length;
     out_head.is_http10 = tmp.is_http10;
     out_head.keep_alive = if tmp.is_http10 { !has_close && has_ka } else { !has_close };
     out_head.expect_continue = continue_100;
     out_head.is_ws_upgrade = is_h1_websocket_upgrade(
-        out_head.headers, out_head.method[..], tmp.is_http10, body_mode, content_length,
+        out_head.headers, mask, conn_flags, out_head.method[..],
+        tmp.is_http10, body_mode, content_length,
     );
     out_body_offset = head_end;
     return dataplane::H1_PARSE_OK;

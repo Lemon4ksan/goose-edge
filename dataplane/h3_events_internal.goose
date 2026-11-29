@@ -162,8 +162,12 @@ fn handle_h3_req_head_event(
 
     guard li >= 0 && li < snap.listeners.len else { return true; }
     let lcfg .= snap.listeners[li];
-    let _ = dataplane_internal::evaluate_request_core_spill(
-        snap, w.limiters, lcfg, req_head, req_arena, now_ns, dec,
+    let spill = dataplane_internal::SpillSliceView {
+        entries: req_arena.spill_entries[..],
+        raw:     req_arena.spill_raw[..],
+    };
+    let _ = dataplane_internal::evaluate_request_core_slices(
+        snap, w.limiters, lcfg, req_head, spill, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         send_and_log_h3_local_decision(

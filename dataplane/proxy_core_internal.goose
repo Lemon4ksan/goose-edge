@@ -13,6 +13,11 @@ import .types;
 
 const H3_ALTSVC_MAX_AGE_SEC: u32 = 86400;
 
+struct SpillSliceView {
+    entries: const http::HeaderEntry[:] = http::EMPTY_HEADER_ENTRY_ARR[..0],
+    raw:     const u8[:]                = "",
+}
+
 struct UpstreamSpillHeadMeta {
     status_code: i32                         = 0,
     consumed:    i64                         = 0,
@@ -28,22 +33,19 @@ fn build_https_redirect_location(
     uri:       const u8[:],
     out_loc:   u8[..2400]&,
 ) -> bool {
-    var committed = false;
-    defer if !committed { out_loc.clear(); };
     out_loc.clear();
     guard norm_host.len > 0 && router::is_valid_match_uri(uri) else { return false; }
-    guard out_loc.try_append("https://") else { return false; }
-    if norm_host.contains_byte(':') {
-        guard out_loc.try_push('[') &&
-            out_loc.try_append(norm_host) &&
-            out_loc.try_push(']') else {
-            return false;
-        }
+    let ok = if norm_host.contains_byte(':') {
+        out_loc.try_append("https://[") && out_loc.try_append(norm_host) &&
+            out_loc.try_push(']') && out_loc.try_append(uri)
     } else {
-        guard out_loc.try_append(norm_host) else { return false; }
+        out_loc.try_append("https://") && out_loc.try_append(norm_host) &&
+            out_loc.try_append(uri)
+    };
+    guard ok else {
+        out_loc.clear();
+        return false;
     }
-    guard out_loc.try_append(uri) else { return false; }
-    committed = true;
     return true;
 }
 
@@ -67,49 +69,45 @@ fn finalize_local_response(
     out_dec.action = action;
     out_dec.status_code = status_code;
     if altsvc_val.len > 0 && !http::has_header(out_dec.response_headers, "alt-svc") {
-        http::set_header(out_dec.response_headers, "Alt-Svc", altsvc_val);
+        let _ = http::append_header(out_dec.response_headers, "Alt-Svc", altsvc_val);
     }
     out_dec.response_body.clear();
     if body.len > 0 {
         out_dec.response_body.append(body);
     }
-    out_dec.response_wire.clear();
+    let w .= out_dec.response_wire;
+    w.clear();
     let status_line = rfc::status_line_h1(status_code);
     if status_line.len > 0 {
-        out_dec.response_wire.append(status_line);
+        w.append(status_line);
     } else {
-        out_dec.response_wire.append("HTTP/1.1 ");
-        (status_code as u64).format_u64_dec(out_dec.response_wire);
-        out_dec.response_wire.push(' ');
-        out_dec.response_wire.append(rfc::status_phrase(status_code));
-        out_dec.response_wire.append("\r\n");
+        w.append("HTTP/1.1 ");
+        (status_code as u64).format_u64_dec(w);
+        w.push(' ');
+        w.append(rfc::status_phrase(status_code));
+        w.append("\r\n");
     }
     if via_name.len > 0 {
-        out_dec.response_wire.append("Server: ");
-        out_dec.response_wire.append(via_name);
-        out_dec.response_wire.append("\r\n");
+        w.append("Server: ");
+        w.append(via_name);
+        w.append("\r\n");
     }
-    out_dec.response_wire.append(server::get_cached_http_date_header(0));
+    w.append(server::get_cached_http_date_header(0));
     let is_empty_status = rfc::is_empty_body_status(status_code);
     if !is_empty_status {
-        out_dec.response_wire.append("Content-Length: ");
-        (out_dec.response_body.len as u64).format_u64_dec(out_dec.response_wire);
-        out_dec.response_wire.append("\r\n");
+        w.append("Content-Length: ");
+        (out_dec.response_body.len as u64).format_u64_dec(w);
+        w.append("\r\n");
     }
     for &e in out_dec.response_headers.entries {
-        out_dec.response_wire.append(http::entry_name(out_dec.response_headers, e));
-        out_dec.response_wire.append(": ");
-        out_dec.response_wire.append(http::entry_value(out_dec.response_headers, e));
-        out_dec.response_wire.append("\r\n");
+        w.append(http::entry_name(out_dec.response_headers, e));
+        w.append(": ");
+        w.append(http::entry_value(out_dec.response_headers, e));
+        w.append("\r\n");
     }
-    let conn_tail: const u8[:] = if keep_alive {
-        rfc::HTTP1_CONN_KEEP_ALIVE
-    } else {
-        "Connection: close\r\n\r\n"
-    };
-    out_dec.response_wire.append(conn_tail);
+    w.append(if keep_alive { rfc::HTTP1_CONN_KEEP_ALIVE } else { "Connection: close\r\n\r\n" });
     if out_dec.response_body.len > 0 && !is_empty_status {
-        out_dec.response_wire.append(out_dec.response_body[..]);
+        w.append(out_dec.response_body[..]);
     }
 }
 
@@ -127,12 +125,12 @@ fn emit_local_body_decision(
     if out_dec.response_headers.entries.len > 0 {
         http::reset_for_keep_alive(out_dec.response_headers);
     }
-    http::set_header(out_dec.response_headers, "Content-Type", content_type);
-    http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
+    let _ = http::append_header(out_dec.response_headers, "Content-Type", content_type);
+    let _ = http::append_header(out_dec.response_headers, "Cache-Control", "no-store");
     if retry_after_sec > 0 {
         var ra_buf: u8[..24] = [];
         retry_after_sec.format_u64_dec(ra_buf);
-        http::set_header(out_dec.response_headers, "Retry-After", ra_buf[..]);
+        let _ = http::append_header(out_dec.response_headers, "Retry-After", ra_buf[..]);
     }
     finalize_local_response(status_code, action, body, keep_alive, via_name, out_dec, altsvc_val);
 }
@@ -155,20 +153,20 @@ fn emit_error_decision(
 fn wants_html_error_page(
     uri:   const u8[:],
     hdrs:  const http::HeaderMap&,
-    arena: const http::OverflowArena&,
+    spill: const SpillSliceView&,
 ) -> bool {
     let path, _, _ = uri.partition_byte('?');
     if path.starts_with("/v1/") || path == "/v1" || path.starts_with("/webhook/") || path == "/healthz" {
         return false;
     }
-    let acc = http::get_header_spill(hdrs, arena, "accept");
+    let acc = http::get_header_slices(hdrs, spill.entries, spill.raw, "accept");
     return acc.contains_fold("text/html");
 }
 
 fn emit_gateway_error_decision(
     snap:        const state::RuntimeSnapshot&,
     head:        const dataplane::ProxyRequestHead&,
-    req_arena:   const http::OverflowArena&,
+    spill:       const SpillSliceView&,
     out_dec:     dataplane::CoreDecision&,
     status_code: i32,
     message:     const u8[:],
@@ -180,7 +178,7 @@ fn emit_gateway_error_decision(
         status_code == rfc::STATUS_BAD_GATEWAY ||
         status_code == rfc::STATUS_GATEWAY_TIMEOUT;
     if is_maint && snap.maintenance_html.len > 0 &&
-        wants_html_error_page(head.uri[..], head.headers, req_arena) {
+        wants_html_error_page(head.uri[..], head.headers, spill) {
         emit_local_body_decision(
             out_dec, dataplane::CoreAction.RespondError, status_code, "text/html; charset=utf-8",
             snap.maintenance_html[..], keep_alive, via_name, 5, altsvc_val,
@@ -200,8 +198,8 @@ fn emit_redirect_decision(
     if out_dec.response_headers.entries.len > 0 {
         http::reset_for_keep_alive(out_dec.response_headers);
     }
-    http::set_header(out_dec.response_headers, "Location", location);
-    http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
+    let _ = http::append_header(out_dec.response_headers, "Location", location);
+    let _ = http::append_header(out_dec.response_headers, "Cache-Control", "no-store");
     finalize_local_response(
         rfc::STATUS_PERMANENT_REDIRECT, dataplane::CoreAction.RedirectHttps, "",
         keep_alive, via_name, out_dec, altsvc_val,
@@ -231,8 +229,7 @@ fn ensure_route_rate_limiter(
     guard route_idx >= 0 else { return false; }
     let idx = route_idx as i64;
     while limiters.len <= idx {
-        let empty = security::EdgeRateLimiter { .. };
-        limiters.push(empty);
+        limiters.push(security::EdgeRateLimiter { .. });
     }
     guard idx >= 0 && idx < limiters.len else { return false; }
     let rl .= limiters[idx];
@@ -254,52 +251,51 @@ fn calc_ceil_div_u64(n: u64, d: u64) -> u64 {
 }
 
 fn calc_worker_target_cap(max_conns_per_target: i32, workers: i32) -> i32 {
-    if max_conns_per_target <= 0 {
-        return 0;
-    }
-    if workers <= 1 {
-        return max_conns_per_target;
-    }
-    let q = calc_ceil_div_u64(max_conns_per_target as u64, workers as u64);
-    return q as i32;
+    guard max_conns_per_target > 0 else { return 0; }
+    if workers <= 1 { return max_conns_per_target; }
+    return calc_ceil_div_u64(max_conns_per_target as u64, workers as u64) as i32;
 }
 
-fn has_selectable_target(cluster: const proxy::UpstreamCluster&, worker_cap: i32) -> bool {
+fn has_selectable_target_masked(
+    cluster:    const proxy::UpstreamCluster&,
+    tried_mask: u16,
+    worker_cap: i32,
+) -> bool {
     guard cluster.targets.len > 0 && !cluster.circuit_open else { return false; }
-    for &t in cluster.targets {
-        if t.is_healthy && !t.draining && (worker_cap <= 0 || t.active_conns < worker_cap) {
+    for &t, i in cluster.targets {
+        let bit = core::shl_sat_u64(1, i as u32) as u16;
+        if (tried_mask & bit) == 0 && t.is_healthy && !t.draining &&
+            (worker_cap <= 0 || t.active_conns < worker_cap) {
             return true;
         }
     }
     return false;
 }
 
-fn mask_saturated_targets(cluster: proxy::UpstreamCluster&, worker_cap: i32) {
-    guard worker_cap > 0 else { return; }
-    for &t in cluster.targets {
-        if t.active_conns >= worker_cap {
+fn select_masked_cluster_target(
+    cluster:    proxy::UpstreamCluster&,
+    tried_mask: u16,
+    worker_cap: i32,
+    hash_key:   const u8[:],
+) -> i32, bool {
+    guard cluster.targets.len > 0 && !cluster.circuit_open else { return -1, false; }
+    var masked: u16 = 0;
+    for &t, i in cluster.targets {
+        let bit = core::shl_sat_u64(1, i as u32) as u16;
+        let blocked = ((tried_mask & bit) != 0) || (worker_cap > 0 && t.active_conns >= worker_cap);
+        if !t.draining && blocked {
             t.draining = true;
+            masked |= bit;
         }
     }
-}
-
-fn sync_selected_cluster_state(
-    dst:   proxy::UpstreamCluster&,
-    src:   const proxy::UpstreamCluster&,
-    t_idx: i32,
-) {
-    dst.rr_index = src.rr_index;
-    dst.rng_state = src.rng_state;
-    for &t, i in dst.targets {
-        if i < src.targets.len {
-            t.wrr_current_weight = src.targets[i].wrr_current_weight;
+    defer if masked != 0 {
+        for &t, i in cluster.targets {
+            if (masked & (core::shl_sat_u64(1, i as u32) as u16)) != 0 {
+                t.draining = false;
+            }
         }
-    }
-    let ti = t_idx as i64;
-    if ti >= 0 && ti < dst.targets.len && ti < src.targets.len {
-        dst.targets[ti].active_conns = src.targets[ti].active_conns;
-        dst.targets[ti].total_requests = src.targets[ti].total_requests;
-    }
+    };
+    return proxy::select_upstream_with_key(cluster, hash_key);
 }
 
 fn build_route_proxy_config(
@@ -325,55 +321,22 @@ fn build_route_proxy_config(
     return cfg;
 }
 
-fn build_forwarded_input_headers(
-    head:        const dataplane::ProxyRequestHead&,
-    fwd_headers: http::HeaderMap&,
-    fwd_arena:   http::OverflowArena&,
-) -> bool {
-    if !http::has_header_spill(fwd_headers, fwd_arena, "Host") && head.host.len > 0 {
-        guard http::append_header_spill(fwd_headers, fwd_arena, "Host", head.host[..]) else {
-            return false;
-        }
-    }
-    guard head.body_mode == proxy::StreamBodyMode.Chunked else { return true; }
-    let has_te = http::has_header_spill(fwd_headers, fwd_arena, "transfer-encoding");
-    let has_cl = http::has_header_spill(fwd_headers, fwd_arena, "content-length");
-    guard !has_te && !has_cl else { return true; }
-    return http::append_header_spill(fwd_headers, fwd_arena, "Transfer-Encoding", "chunked");
-}
+const SYNTH_HDR_HOST:    u8 = 1;
+const SYNTH_HDR_CHUNKED: u8 = 2;
 
-fn clone_spill_header_map(
-    src_hdrs:  const http::HeaderMap&,
-    src_arena: const http::OverflowArena&,
+inline fn append_entries_into_spill(
+    entries:   const http::HeaderEntry[:],
+    stack_raw: const u8[:],
+    spill_raw: const u8[:],
     dst_hdrs:  http::HeaderMap&,
     dst_arena: http::OverflowArena&,
 ) -> bool {
-    let total = http::header_count_spill(src_hdrs, src_arena);
-    for idx in total {
-        let ent, ok_e = http::header_entry_at_spill(src_hdrs, src_arena, idx);
-        guard ok_e else { return false; }
-        let sn = http::entry_name_spill(src_hdrs, src_arena, ent);
-        let sv = http::entry_value_spill(src_hdrs, src_arena, ent);
+    for &ent in entries {
+        let sn = http::resolve_entry_name_buf(stack_raw, spill_raw, ent);
+        let sv = http::resolve_entry_value_buf(stack_raw, spill_raw, ent);
         guard http::append_header_spill(dst_hdrs, dst_arena, sn, sv) else { return false; }
     }
     return true;
-}
-
-fn init_masked_retry_cluster(
-    pool_cfg:          const state::SnapshotPool&,
-    tried_target_mask: u16,
-    worker_cap:        i32,
-    out_cluster:       proxy::UpstreamCluster&,
-) -> bool {
-    out_cluster = pool_cfg.cluster;
-    for i in out_cluster.targets.len {
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
-        if (tried_target_mask & bit) != 0 {
-            out_cluster.targets[i].is_healthy = false;
-        }
-    }
-    mask_saturated_targets(out_cluster, worker_cap);
-    return has_selectable_target(out_cluster, worker_cap);
 }
 
 fn build_retry_hash_key(
@@ -381,114 +344,153 @@ fn build_retry_hash_key(
     peer_ip:  const u8[:],
     uri:      const u8[:],
     hdrs:     const http::HeaderMap&,
-    arena:    const http::OverflowArena&,
+    spill:    const SpillSliceView&,
     out_key:  u8[..256]&,
 ) {
     out_key.clear();
     guard pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
     let _ = router::extract_hash_key(pool_cfg.hash_key, peer_ip, uri, hdrs, out_key);
-    let has_spill = arena.spill_raw.len > 0 || arena.spill_entries.len > 0;
+    let has_spill = spill.raw.len > 0 || spill.entries.len > 0;
     if out_key.len == 0 && has_spill && pool_cfg.hash_key.kind == config::HashKeyKind.Header {
-        let hv = http::get_header_spill(hdrs, arena, pool_cfg.hash_key.param[..]);
+        let hv = http::get_header_slices(hdrs, spill.entries, spill.raw, pool_cfg.hash_key.param[..]);
         let _ = out_key.try_set(hv);
     }
 }
 
-fn needs_forwarded_header_synthesis(
-    head:      const dataplane::ProxyRequestHead&,
-    req_arena: const http::OverflowArena&,
-) -> bool {
-    if !http::has_header_spill(head.headers, req_arena, "Host") && head.host.len > 0 {
-        return true;
+fn calc_forwarded_header_synth_mask(
+    head:  const dataplane::ProxyRequestHead&,
+    spill: const SpillSliceView&,
+) -> u8 {
+    var mask: u8 = 0;
+    if head.host.len > 0 && !http::has_header_slices(head.headers, spill.entries, spill.raw, "Host") {
+        mask |= SYNTH_HDR_HOST;
     }
-    guard head.body_mode == proxy::StreamBodyMode.Chunked else { return false; }
-    return !http::has_header_spill(head.headers, req_arena, "transfer-encoding") &&
-        !http::has_header_spill(head.headers, req_arena, "content-length");
+    if head.body_mode == proxy::StreamBodyMode.Chunked &&
+        !http::has_header_slices(head.headers, spill.entries, spill.raw, "transfer-encoding") &&
+        !http::has_header_slices(head.headers, spill.entries, spill.raw, "content-length") {
+        mask |= SYNTH_HDR_CHUNKED;
+    }
+    return mask;
 }
 
-fn prepare_proxy_head_with_synth_headers(
-    rp:            proxy::ReverseProxy&,
-    head:          const dataplane::ProxyRequestHead&,
-    req_arena:     const http::OverflowArena&,
+fn serialize_upstream_head_direct(
+    cfg:           const proxy::Config&,
+    target:        const proxy::UpstreamTarget&,
+    method:        const u8[:],
     rewritten_uri: const u8[:],
+    in_headers:    const http::HeaderMap&,
+    spill:         const SpillSliceView&,
+    client_ip:     const u8[:],
     eff_scheme:    const u8[:],
-    hash_key:      const u8[:],
-    eff_now:       u64,
-    out_dec:       dataplane::CoreDecision&,
-) -> i32, i32 {
+    out_wire:      u8[>..]&,
+) -> bool {
+    var forward_headers = http::HeaderMap { .. };
+    var forward_arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(forward_arena);
+    var host_buf: u8[..160] = [];
+    guard proxy_internal::format_upstream_authority(
+        target.host[..], target.port, cfg.preserve_host, host_buf,
+    ) else { return false; }
+    guard proxy::filter_and_forward_headers_status_impl(
+        in_headers, spill.entries, spill.raw, forward_headers, forward_arena,
+        client_ip, eff_scheme, host_buf[..], cfg, method,
+    ) == proxy::ProxyPrepareStatus.Ok &&
+        proxy_internal::apply_max_forwards_policy_spill(
+            method, forward_headers, forward_arena,
+        ) == proxy::ProxyPrepareStatus.Ok &&
+        proxy_internal::ensure_forwarded_head_framing_spill(
+            in_headers, spill.entries, spill.raw, forward_headers, forward_arena,
+            method, cfg.http_version[..],
+        ) else { return false; }
+    return proxy::serialize_upstream_request_spill(
+        method, rewritten_uri, forward_headers, forward_arena, "", out_wire, cfg.http_version[..],
+    );
+}
+
+fn serialize_upstream_head_with_synth(
+    cfg:           const proxy::Config&,
+    target:        const proxy::UpstreamTarget&,
+    head:          const dataplane::ProxyRequestHead&,
+    spill:         const SpillSliceView&,
+    synth_mask:    u8,
+    rewritten_uri: const u8[:],
+    client_ip:     const u8[:],
+    eff_scheme:    const u8[:],
+    out_wire:      u8[>..]&,
+) -> i32 {
     var fwd_headers = http::HeaderMap { .. };
     var fwd_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(fwd_arena);
-    if req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0 {
-        guard clone_spill_header_map(head.headers, req_arena, fwd_headers, fwd_arena) else {
-            return -1, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
-        }
+    if spill.raw.len > 0 || spill.entries.len > 0 {
+        guard append_entries_into_spill(
+            head.headers.entries[..], head.headers.raw_buf[..], spill.raw, fwd_headers, fwd_arena,
+        ) && append_entries_into_spill(
+            spill.entries, head.headers.raw_buf[..], spill.raw, fwd_headers, fwd_arena,
+        ) else { return rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE; }
     } else {
         fwd_headers = head.headers;
     }
-    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
-        return -1, rfc::STATUS_BAD_REQUEST;
+    if (synth_mask & SYNTH_HDR_HOST) != 0 {
+        guard http::append_header_spill(fwd_headers, fwd_arena, "Host", head.host[..]) else {
+            return rfc::STATUS_BAD_REQUEST;
+        }
     }
-    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
-        rp, head.method[..], rewritten_uri, fwd_headers, fwd_arena,
-        head.client_ip[..], eff_scheme, hash_key, out_dec.upstream_head, eff_now,
-    );
-    return if ok_prep && t_idx >= 0 { t_idx } else { -1 }, 0;
+    if (synth_mask & SYNTH_HDR_CHUNKED) != 0 {
+        guard http::append_header_spill(
+            fwd_headers, fwd_arena, "Transfer-Encoding", "chunked",
+        ) else { return rfc::STATUS_BAD_REQUEST; }
+    }
+    let fwd_spill = SpillSliceView {
+        entries: fwd_arena.spill_entries[..],
+        raw:     fwd_arena.spill_raw[..],
+    };
+    return if serialize_upstream_head_direct(
+        cfg, target, head.method[..], rewritten_uri, fwd_headers, fwd_spill,
+        client_ip, eff_scheme, out_wire,
+    ) { rfc::STATUS_OK } else { rfc::STATUS_BAD_GATEWAY };
 }
 
-fn prepare_route_upstream(
-    snap:          state::RuntimeSnapshot&,
-    pool_idx:      i32,
-    rt:            const config::RouteConfig&,
-    rewritten_uri: const u8[:],
+fn select_and_serialize_upstream_head(
+    cluster:       proxy::UpstreamCluster&,
+    cfg:           const proxy::Config&,
+    tried_mask:    u16,
+    worker_cap:    i32,
     head:          const dataplane::ProxyRequestHead&,
-    req_arena:     const http::OverflowArena&,
+    spill:         const SpillSliceView&,
+    rewritten_uri: const u8[:],
+    client_ip:     const u8[:],
     eff_scheme:    const u8[:],
-    via_name:      const u8[:],
-    eff_now:       u64,
-    out_dec:       dataplane::CoreDecision&,
+    hash_key:      const u8[:],
+    out_wire:      u8[>..]&,
 ) -> i32, i32 {
-    let pi = pool_idx as i64;
-    guard pi >= 0 && pi < snap.pools.len else { return -1, rfc::STATUS_SERVICE_UNAVAILABLE; }
-    let pool .= snap.pools[pi];
-    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target(pool.cluster, worker_cap) else {
+    let t_idx, ok_sel = select_masked_cluster_target(cluster, tried_mask, worker_cap, hash_key);
+    let ti = t_idx as i64;
+    guard ok_sel && ti >= 0 && ti < cluster.targets.len else {
         return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
     }
-
-    var hash_key: u8[..256] = [];
-    build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, req_arena, hash_key);
-
-    let allow_ws = rt.allow_websocket && head.is_ws_upgrade;
-    var rp = proxy::ReverseProxy {
-        cluster: pool.cluster,
-        config:  build_route_proxy_config(snap.runtime, pool, rt, allow_ws, via_name),
-        ..
+    var committed = false;
+    defer if !committed {
+        proxy::release_upstream_connection(cluster, t_idx);
+        out_wire.clear();
     };
-    mask_saturated_targets(rp.cluster, worker_cap);
-    var chosen: i32 = -1;
-    if needs_forwarded_header_synthesis(head, req_arena) {
-        let s_idx, prep_err = prepare_proxy_head_with_synth_headers(
-            rp, head, req_arena, rewritten_uri, eff_scheme, hash_key[..], eff_now, out_dec,
+    let target .= cluster.targets[ti];
+    guard !proxy_internal::is_target_concurrency_saturated(
+        target, cfg.max_active_conns_per_target,
+    ) else { return -1, rfc::STATUS_SERVICE_UNAVAILABLE; }
+    let synth_mask = calc_forwarded_header_synth_mask(head, spill);
+    if synth_mask != 0 {
+        let st = serialize_upstream_head_with_synth(
+            cfg, target, head, spill, synth_mask, rewritten_uri, client_ip, eff_scheme, out_wire,
         );
-        guard prep_err == 0 else { return -1, prep_err; }
-        chosen = s_idx;
+        guard st == rfc::STATUS_OK else { return -1, st; }
     } else {
-        let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
-            rp, head.method[..], rewritten_uri, head.headers, req_arena,
-            head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head, eff_now,
-        );
-        chosen = if ok_prep && t_idx >= 0 { t_idx } else { -1 };
+        guard serialize_upstream_head_direct(
+            cfg, target, head.method[..], rewritten_uri, head.headers, spill,
+            client_ip, eff_scheme, out_wire,
+        ) else { return -1, rfc::STATUS_BAD_GATEWAY; }
     }
-    sync_selected_cluster_state(pool.cluster, rp.cluster, chosen);
-
-    if chosen >= 0 {
-        return chosen, rfc::STATUS_OK;
-    }
-    if rp.total_overloaded > 0 || !has_selectable_target(pool.cluster, worker_cap) {
-        return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
-    }
-    return -1, rfc::STATUS_BAD_GATEWAY;
+    committed = true;
+    return t_idx, rfc::STATUS_OK;
 }
 
 fn try_match_acme_http01(
@@ -499,30 +501,26 @@ fn try_match_acme_http01(
 ) -> bool {
     guard head.method[..].eq_ascii_fold("GET") else { return false; }
     let path_only, _, _ = head.uri[..].partition_byte('?');
+    var key_auth: u8[..512] = [];
+    var matched = false;
     if snap.acme_challenges.len > 0 {
-        var key_auth: u8[..256] = [];
-        if auth::find_acme_challenge(snap.acme_challenges[..], path_only, key_auth) {
-            emit_local_body_decision(
-                out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
-                key_auth[..], head.keep_alive, via_name, 0,
-            );
-            return true;
+        var mem_auth: u8[..256] = [];
+        if auth::find_acme_challenge(snap.acme_challenges[..], path_only, mem_auth) {
+            matched = key_auth.try_set(mem_auth[..]);
         }
     }
-    if snap.acme_storage_dir.len > 0 {
+    if !matched && snap.acme_storage_dir.len > 0 {
         let tok, is_acme = path_only.strip_prefix(rfc::ACME_HTTP01_PREFIX[..]);
         if is_acme && acme_mgr::is_valid_acme_challenge_token(tok) {
-            var file_key_auth: u8[..512] = [];
-            if acme_mgr::load_http01_challenge_file(snap.acme_storage_dir[..], tok, file_key_auth) {
-                emit_local_body_decision(
-                    out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
-                    file_key_auth[..], head.keep_alive, via_name, 0,
-                );
-                return true;
-            }
+            matched = acme_mgr::load_http01_challenge_file(snap.acme_storage_dir[..], tok, key_auth);
         }
     }
-    return false;
+    guard matched else { return false; }
+    emit_local_body_decision(
+        out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
+        key_auth[..], head.keep_alive, via_name, 0,
+    );
+    return true;
 }
 
 fn try_handle_pre_route_policy(
@@ -534,9 +532,7 @@ fn try_handle_pre_route_policy(
     out_dec:      dataplane::CoreDecision&,
 ) -> bool {
     guard listener_cfg.protocol == config::ListenerProtocol.Http else { return false; }
-    if try_match_acme_http01(snap, head, via_name, out_dec) {
-        return true;
-    }
+    if try_match_acme_http01(snap, head, via_name, out_dec) { return true; }
     guard listener_cfg.redirect_to_https else { return false; }
     var loc_buf: u8[..2400] = [];
     guard build_https_redirect_location(norm_host, head.uri[..], loc_buf) else {
@@ -571,9 +567,7 @@ fn check_route_rate_limit_allowed(
     }
     let rl_key: const u8[:] = if head.client_ip.len > 0 { head.client_ip[..] } else { "unknown" };
     let rl_dec = security::check_edge_rate_limit(limiters[ri], rl_key, 1, eff_now);
-    if rl_dec.allowed {
-        return true;
-    }
+    guard !rl_dec.allowed else { return true; }
     let retry_sec = max(
         calc_ceil_div_u64(rl_dec.retry_after_ns, dataplane::NS_PER_SECOND),
         dataplane::DEFAULT_RETRY_AFTER_SEC,
@@ -593,25 +587,23 @@ fn dispatch_matched_route(
     pool_idx:      i32,
     rewritten_uri: const u8[:],
     head:          const dataplane::ProxyRequestHead&,
-    req_arena:     const http::OverflowArena&,
+    spill:         const SpillSliceView&,
     via_name:      const u8[:],
     altsvc_val:    const u8[:],
     eff_now:       u64,
     out_dec:       dataplane::CoreDecision&,
 ) -> bool {
     let ri = route_idx as i64;
-    guard ri >= 0 && ri < snap.routes.len else { return false; }
+    let pi = pool_idx as i64;
+    guard ri >= 0 && ri < snap.routes.len && pi >= 0 && pi < snap.pools.len else { return false; }
     let rt .= snap.routes[ri];
+    let pool .= snap.pools[pi];
+    out_dec.route_idx = route_idx;
+    out_dec.pool_idx = pool_idx;
     guard check_route_rate_limit_allowed(
         limiters, route_idx, rt.rate_limit, head, eff_now, via_name, altsvc_val, out_dec,
-    ) else {
-        out_dec.route_idx = route_idx;
-        out_dec.pool_idx = pool_idx;
-        return true;
-    }
+    ) else { return true; }
     if rt.max_body_bytes > 0 && head.content_length > rt.max_body_bytes {
-        out_dec.route_idx = route_idx;
-        out_dec.pool_idx = pool_idx;
         emit_error_decision(
             out_dec, rfc::STATUS_CONTENT_TOO_LARGE, "request entity too large", false, via_name, 0,
             altsvc_val,
@@ -619,34 +611,41 @@ fn dispatch_matched_route(
         return true;
     }
 
-    let fallback_scheme: const u8[:] = if listener_cfg.protocol == config::ListenerProtocol.Https {
-        "https"
-    } else {
-        "http"
-    };
-    let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fallback_scheme };
-    let target_idx, err_st = prepare_route_upstream(
-        snap, pool_idx, rt, rewritten_uri, head, req_arena, eff_scheme, via_name, eff_now, out_dec,
-    );
+    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
+    var target_idx: i32 = -1;
+    var err_st:     i32 = rfc::STATUS_SERVICE_UNAVAILABLE;
+    if has_selectable_target_masked(pool.cluster, 0, worker_cap) {
+        let fb: const u8[:] = if listener_cfg.protocol == config::ListenerProtocol.Https {
+            "https"
+        } else {
+            "http"
+        };
+        let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fb };
+        var hash_key: u8[..256] = [];
+        build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, spill, hash_key);
+        let pcfg = build_route_proxy_config(
+            snap.runtime, pool, rt, rt.allow_websocket && head.is_ws_upgrade, via_name,
+        );
+        target_idx, err_st = select_and_serialize_upstream_head(
+            pool.cluster, pcfg, 0, worker_cap, head, spill, rewritten_uri,
+            head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head,
+        );
+    }
     guard target_idx >= 0 else {
-        out_dec.route_idx = route_idx;
-        out_dec.pool_idx = pool_idx;
         let msg: const u8[:] = if err_st == rfc::STATUS_SERVICE_UNAVAILABLE {
             "no healthy upstream targets"
         } else {
             "upstream request preparation failed"
         };
         emit_gateway_error_decision(
-            snap, head, req_arena, out_dec, err_st, msg, false, via_name, altsvc_val,
+            snap, head, spill, out_dec, err_st, msg, false, via_name, altsvc_val,
         );
         return true;
     }
 
     out_dec.action = dataplane::CoreAction.ForwardUpstream;
     out_dec.status_code = rfc::STATUS_OK;
-    out_dec.pool_idx = pool_idx;
     out_dec.target_idx = target_idx;
-    out_dec.route_idx = route_idx;
     out_dec.disable_buffering = rt.disable_response_buffering;
     out_dec.is_ws_upgrade = rt.allow_websocket && head.is_ws_upgrade;
     out_dec.allow_retry_connect = (rt.retry_idempotent_on_connect_fail > 0) &&
@@ -655,17 +654,17 @@ fn dispatch_matched_route(
 }
 
 // Evaluates policy, routing, rate limits, body limits, and upstream target selection on a
-// protocol-neutral `ProxyRequestHead` and overflow header arena, populating `out_dec`.
+// protocol-neutral `ProxyRequestHead` and spill slice view, populating `out_dec`.
 //
 // Example:
 //   listener_cfg = { protocol: Http, redirect_to_https: true }, head = { method: "GET", uri: "/app", host: "a.test" }
 //   returns: true, out_dec.action = CoreAction.RedirectHttps, out_dec.status_code = 308
-fn evaluate_request_core_spill(
+fn evaluate_request_core_slices(
     snap:         state::RuntimeSnapshot&,
     limiters:     security::EdgeRateLimiter[>..]&,
     listener_cfg: const config::ListenerConfig&,
     head:         const dataplane::ProxyRequestHead&,
-    req_arena:    const http::OverflowArena&,
+    spill:        const SpillSliceView&,
     now_ns:       u64,
     out_dec:      dataplane::CoreDecision&,
 ) -> bool {
@@ -718,14 +717,14 @@ fn evaluate_request_core_spill(
     let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, rcfg.pool[..]);
     guard pool_idx >= 0 && pool_idx < snap.pools.len else {
         emit_gateway_error_decision(
-            snap, head, req_arena, out_dec, rfc::STATUS_SERVICE_UNAVAILABLE,
+            snap, head, spill, out_dec, rfc::STATUS_SERVICE_UNAVAILABLE,
             "upstream pool unavailable", false, via_name, altsvc,
         );
         return true;
     }
     return dispatch_matched_route(
         snap, limiters, listener_cfg, r_match.route_idx, pool_idx, r_match.rewritten_uri[..], head,
-        req_arena, via_name, altsvc, eff_now, out_dec,
+        spill, via_name, altsvc, eff_now, out_dec,
     );
 }
 
@@ -761,21 +760,6 @@ fn has_rogue_empty_status_framing_spill(
     return !ok_cl || cl_val > 0;
 }
 
-fn resolve_upstream_head_cl_spill(
-    raw_hdrs:  const http::HeaderMap&,
-    raw_arena: const http::OverflowArena&,
-    sc:        i32,
-    out_meta:  UpstreamSpillHeadMeta&,
-) -> bool {
-    let cl_raw = http::get_header_spill(raw_hdrs, raw_arena, "content-length");
-    let cl_val, ok_cl = http::validate_content_length_value(cl_raw);
-    guard ok_cl && cl_val >= 0 else { return false; }
-    out_meta.content_len = cl_val;
-    out_meta.is_chunked = false;
-    out_meta.keep_alive = compute_upstream_keep_alive_spill(raw_hdrs, raw_arena, sc);
-    return true;
-}
-
 fn resolve_upstream_head_framing_spill(
     raw_hdrs:  const http::HeaderMap&,
     raw_arena: const http::OverflowArena&,
@@ -785,15 +769,12 @@ fn resolve_upstream_head_framing_spill(
 ) -> bool {
     let has_te = http::has_header_spill(raw_hdrs, raw_arena, "transfer-encoding");
     let has_cl = http::has_header_spill(raw_hdrs, raw_arena, "content-length");
-    // RFC 9112 Section 6.3: Message Body Length - reject co-present Transfer-Encoding and Content-Length.
-    guard !(has_te && has_cl) else { return false; }
     let is_h10 = raw_hdrs.http_major == 1 && raw_hdrs.http_minor == 0;
-    // RFC 9112 Section 6.1: Transfer-Encoding - reject Transfer-Encoding on HTTP/1.0 responses.
-    guard !(is_h10 && has_te) else { return false; }
     let is_1xx = sc >= rfc::STATUS_CONTINUE && sc < rfc::STATUS_OK;
-    // RFC 9112 Section 6.1: Transfer-Encoding - 1xx responses MUST NOT carry TE or CL.
-    guard !(is_1xx && (has_te || has_cl)) else { return false; }
-
+    // RFC 9112 Section 6.1 & 6.3: reject TE+CL, HTTP/1.0 TE, and 1xx TE/CL framing.
+    guard !(has_te && has_cl) && !(is_h10 && has_te) && !(is_1xx && (has_te || has_cl)) else {
+        return false;
+    }
     if method.eq_ascii_fold("HEAD") || rfc::is_empty_body_status(sc) {
         out_meta.content_len = 0;
         out_meta.is_chunked = false;
@@ -808,7 +789,14 @@ fn resolve_upstream_head_framing_spill(
         return true;
     }
     if has_cl {
-        return resolve_upstream_head_cl_spill(raw_hdrs, raw_arena, sc, out_meta);
+        let cl_val, ok_cl = http::validate_content_length_value(
+            http::get_header_spill(raw_hdrs, raw_arena, "content-length"),
+        );
+        guard ok_cl && cl_val >= 0 else { return false; }
+        out_meta.content_len = cl_val;
+        out_meta.is_chunked = false;
+        out_meta.keep_alive = compute_upstream_keep_alive_spill(raw_hdrs, raw_arena, sc);
+        return true;
     }
     out_meta.content_len = -1;
     out_meta.is_chunked = false;
@@ -816,27 +804,15 @@ fn resolve_upstream_head_framing_spill(
     return true;
 }
 
-fn append_filtered_location_spill(
-    raw_hdrs:     const http::HeaderMap&,
-    raw_arena:    const http::OverflowArena&,
-    entry_idx:    i64,
-    name:         const u8[:],
-    val:          const u8[:],
-    out_hdrs:     http::HeaderMap&,
-    out_arena:    http::OverflowArena&,
-    first_loc_at: i64&,
+inline fn append_rewritten_url_header_spill(
+    name:      const u8[:],
+    clean_url: const u8[:],
+    out_hdrs:  http::HeaderMap&,
+    out_arena: http::OverflowArena&,
 ) -> bool {
-    let clean_loc = val.trim_lws();
-    if first_loc_at >= 0 {
-        let prev_ent, ok_p = http::header_entry_at_spill(raw_hdrs, raw_arena, first_loc_at);
-        guard ok_p else { return false; }
-        let prev_loc = http::entry_value_spill(raw_hdrs, raw_arena, prev_ent).trim_lws();
-        return clean_loc == prev_loc;
-    }
-    first_loc_at = entry_idx;
-    var loc_buf: u8[..2048] = [];
-    let rewritten, ok_loc = proxy::try_rewrite_upstream_url(clean_loc, "", "", loc_buf);
-    guard ok_loc else { return false; }
+    var url_buf: u8[..2048] = [];
+    let rewritten, ok_url = proxy::try_rewrite_upstream_url(clean_url, "", "", url_buf);
+    guard ok_url else { return false; }
     return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
 }
 
@@ -857,15 +833,17 @@ fn append_filtered_special_resp_header_spill(
         );
     }
     if name.eq_ascii_fold("location") {
-        return append_filtered_location_spill(
-            raw_hdrs, raw_arena, entry_idx, name, val, out_hdrs, out_arena, first_loc_at,
-        );
+        let clean_loc = val.trim_lws();
+        if first_loc_at >= 0 {
+            let prev_ent, ok_p = http::header_entry_at_spill(raw_hdrs, raw_arena, first_loc_at);
+            guard ok_p else { return false; }
+            return clean_loc == http::entry_value_spill(raw_hdrs, raw_arena, prev_ent).trim_lws();
+        }
+        first_loc_at = entry_idx;
+        return append_rewritten_url_header_spill(name, clean_loc, out_hdrs, out_arena);
     }
     if name.eq_ascii_fold("content-location") {
-        var cloc_buf: u8[..2048] = [];
-        let rewritten, ok_cl = proxy::try_rewrite_upstream_url(val.trim_lws(), "", "", cloc_buf);
-        guard ok_cl else { return false; }
-        return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
+        return append_rewritten_url_header_spill(name, val.trim_lws(), out_hdrs, out_arena);
     }
     return http::append_header_spill(out_hdrs, out_arena, name, val);
 }

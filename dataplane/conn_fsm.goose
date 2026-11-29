@@ -20,6 +20,7 @@ fn select_retry_upstream_target(
     slot:   ConnSlot&,
     now_ns: u64,
 ) -> bool {
+    let _ = now_ns;
     let pi = slot.pool_idx as i64;
     let ri = slot.route_idx as i64;
     guard !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len &&
@@ -31,28 +32,16 @@ fn select_retry_upstream_target(
     let worker_cap = dataplane_internal::calc_worker_target_cap(
         pool_cfg.max_conns_per_target, snap.runtime.workers,
     );
-
-    var rp = proxy::ReverseProxy { .. };
-    guard dataplane_internal::prepare_masked_retry_proxy(
-        snap, slot, pool_cfg, route_cfg, worker_cap, rp,
-    ) else {
-        return false;
-    }
+    guard dataplane_internal::has_selectable_target_masked(
+        pool_cfg.cluster, slot.tried_target_mask, worker_cap,
+    ) else { return false; }
 
     let raw_path, raw_query, has_q = slot.req_head.uri[..].split_once_byte('?');
     var rewritten_uri: u8[..2048] = [];
     guard router::rewrite_route_uri(
         raw_path, raw_query, has_q, route_cfg.strip_prefix[..], rewritten_uri,
-    ) else {
-        return false;
-    }
+    ) else { return false; }
 
-    var fwd_in = slot.req_head.headers;
-    var fwd_arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(fwd_arena);
-    guard dataplane_internal::build_forwarded_input_headers(slot.req_head, fwd_in, fwd_arena) else {
-        return false;
-    }
     var hash_key: u8[..256] = [];
     if pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash {
         let _ = router::extract_hash_key(
@@ -67,18 +56,26 @@ fn select_retry_upstream_target(
     } else {
         fallback_scheme
     };
+    let pcfg = dataplane_internal::build_route_proxy_config(
+        snap.runtime, pool_cfg, route_cfg, slot.is_ws_upgrade,
+        dataplane_internal::resolve_via_name(snap),
+    );
     var new_head: u8[>..] = [];
-    let new_idx, ok = proxy::prepare_proxy_head_with_key_at_spill(
-        rp, slot.req_head.method[..], rewritten_uri[..], fwd_in, fwd_arena,
-        slot.client_ip[..], eff_scheme, hash_key[..], new_head, now_ns,
+    let empty_spill = dataplane_internal::SpillSliceView { .. };
+    let new_idx, prep_st = dataplane_internal::select_and_serialize_upstream_head(
+        pool_cfg.cluster, pcfg, slot.tried_target_mask, worker_cap,
+        slot.req_head, empty_spill, rewritten_uri[..],
+        slot.client_ip[..], eff_scheme, hash_key[..], new_head,
     );
     let new_idx_i: i64 = new_idx;
-    guard ok && new_idx_i >= 0 && new_idx_i < pool_cfg.target_ids.len else { return false; };
-    guard slot.upstream_tx.try_set(new_head[..]) else {
-        proxy::release_upstream_connection(rp.cluster, new_idx);
+    guard prep_st == rfc::STATUS_OK && new_idx_i >= 0 && new_idx_i < pool_cfg.target_ids.len else {
         return false;
     }
-    dataplane_internal::commit_retry_upstream_target(w, snap, pool_cfg, rp, slot, new_idx);
+    guard slot.upstream_tx.try_set(new_head[..]) else {
+        proxy::release_upstream_connection(pool_cfg.cluster, new_idx);
+        return false;
+    }
+    dataplane_internal::commit_retry_upstream_target(w, pool_cfg, slot, new_idx);
     return true;
 }
 

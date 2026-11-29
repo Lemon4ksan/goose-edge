@@ -19,8 +19,8 @@ fn evaluate_request_core(
     now_ns:       u64,
     out_dec:      CoreDecision&,
 ) -> bool {
-    var empty_arena = http::OverflowArena { .. };
-    return dataplane_internal::evaluate_request_core_spill(
-        snap, limiters, listener_cfg, head, empty_arena, now_ns, out_dec,
+    let empty_spill = dataplane_internal::SpillSliceView { .. };
+    return dataplane_internal::evaluate_request_core_slices(
+        snap, limiters, listener_cfg, head, empty_spill, now_ns, out_dec,
     );
 }

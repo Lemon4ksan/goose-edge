@@ -331,7 +331,7 @@ fn init_tcp_stream_accept_slot(
     guard pi >= 0 && pi < snap.pools.len else { return false; }
     let pool .= snap.pools[pi];
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target(pool.cluster, worker_cap) else { return false; }
+    guard has_selectable_target_masked(pool.cluster, 0, worker_cap) else { return false; }
 
     slot.is_tcp_stream = true;
     slot.send_proxy_v2 = lcfg.proxy_protocol_v2;
@@ -365,26 +365,20 @@ fn select_tcp_stream_target(
     }
     let pool_cfg .= snap.pools[pi];
     let worker_cap = calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
-    var sel_cluster = proxy::UpstreamCluster { .. };
-    guard init_masked_retry_cluster(
-        pool_cfg, slot.tried_target_mask, worker_cap, sel_cluster,
-    ) else {
-        return false;
-    }
-
     var hash_key: u8[..64] = [];
-    if sel_cluster.policy == proxy::LbPolicy.ConsistentHash {
+    if pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash {
         let key_in: const u8[:] = if slot.client_ip.len > 0 { slot.client_ip[..] } else { "unknown" };
         let _ = hash_key.try_set(key_in);
     }
-    let chosen, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
+    let chosen, ok_sel = select_masked_cluster_target(
+        pool_cfg.cluster, slot.tried_target_mask, worker_cap, hash_key[..],
+    );
     let ti = chosen as i64;
     guard ok_sel && ti >= 0 && ti < pool_cfg.cluster.targets.len &&
         ti < pool_cfg.target_ids.len else {
         return false;
     }
 
-    sync_selected_cluster_state(pool_cfg.cluster, sel_cluster, chosen);
     slot.target_idx = chosen;
     let tid .= pool_cfg.target_ids[ti];
     let _ = slot.target_id.try_set(tid[..]);

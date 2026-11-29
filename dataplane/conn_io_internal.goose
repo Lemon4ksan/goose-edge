@@ -38,9 +38,9 @@ fn queue_slot_local_error(
         status_code == rfc::STATUS_BAD_GATEWAY ||
         status_code == rfc::STATUS_GATEWAY_TIMEOUT;
     if is_maint && snap.maintenance_html.len > 0 {
-        var empty_arena = http::OverflowArena { .. };
+        let empty_spill = SpillSliceView { .. };
         emit_gateway_error_decision(
-            snap, slot.req_head, empty_arena, dec, status_code, message, false, via_name, altsvc[..],
+            snap, slot.req_head, empty_spill, dec, status_code, message, false, via_name, altsvc[..],
         );
     } else {
         emit_error_decision(dec, status_code, message, false, via_name, 0, altsvc[..]);
@@ -686,44 +686,17 @@ inline fn try_push_be_u16(out: u8[..16384]&, val: u16) -> bool {
     return out.try_push(((val >> 8) & 0xFF) as u8) && out.try_push((val & 0xFF) as u8);
 }
 
-fn prepare_masked_retry_proxy(
-    snap:       const state::RuntimeSnapshot&,
-    slot:       const dataplane::ConnSlot&,
-    pool_cfg:   const state::SnapshotPool&,
-    route_cfg:  const config::RouteConfig&,
-    worker_cap: i32,
-    out_rp:     proxy::ReverseProxy&,
-) -> bool {
-    out_rp = proxy::new_reverse_proxy(pool_cfg.cluster.policy);
-    out_rp.config = build_route_proxy_config(
-        snap.runtime, pool_cfg, route_cfg, slot.is_ws_upgrade, resolve_via_name(snap),
-    );
-    out_rp.cluster = pool_cfg.cluster;
-    for i in out_rp.cluster.targets.len {
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
-        if (slot.tried_target_mask & bit) != 0 {
-            out_rp.cluster.targets[i].is_healthy = false;
-        }
-    }
-    mask_saturated_targets(out_rp.cluster, worker_cap);
-    return has_selectable_target(out_rp.cluster, worker_cap);
-}
-
 fn commit_retry_upstream_target(
     w:        dataplane::WorkerRuntime&,
-    snap:     state::RuntimeSnapshot&,
     pool_cfg: const state::SnapshotPool&,
-    rp:       const proxy::ReverseProxy&,
     slot:     dataplane::ConnSlot&,
     new_idx:  i32,
 ) {
     let pi = slot.pool_idx as i64;
     let ni = new_idx as i64;
-    guard pi >= 0 && pi < snap.pools.len &&
-        ni >= 0 && ni < pool_cfg.target_ids.len else {
+    guard pi >= 0 && ni >= 0 && ni < pool_cfg.target_ids.len else {
         return;
     }
-    sync_selected_cluster_state(snap.pools[pi].cluster, rp.cluster, new_idx);
     slot.target_idx = new_idx;
     let tid .= pool_cfg.target_ids[ni];
     let _ = slot.target_id.try_set(tid[..]);
