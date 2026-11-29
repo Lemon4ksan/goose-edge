@@ -147,11 +147,7 @@ fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
     out.push(']');
 }
 
-fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
-    if core::find_byteset(val, "\\\"\n") < 0 {
-        out.append(val);
-        return;
-    }
+fn append_prom_label_val_escaped(val: const u8[:], out: u8[>..]&) {
     for b in val {
         if b == '\\' {
             out.append("\\\\");
@@ -163,6 +159,16 @@ fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
             out.push(b);
         }
     }
+}
+
+inline fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
+    for b in val {
+        if b == '\\' || b == '"' || b == '\n' {
+            append_prom_label_val_escaped(val, out);
+            return;
+        }
+    }
+    out.append(val);
 }
 
 inline fn append_prom_pool_u64(
@@ -261,7 +267,7 @@ inline fn each_pool_target_stat<F>(st: const state::CoordinatorState&) {
         for j in cnt {
             guard j < p.target_ids.len && j < p.target_stats.len else { break; }
             let tid .= p.target_ids[j];
-            F(p.name[..], tid[..], p.target_stats[j]);
+            F(p.name[..], tid[..], &p.target_stats[j]);
         }
     }
 }
@@ -272,7 +278,7 @@ inline fn each_pool_cluster_target<F>(st: const state::CoordinatorState&) {
         for j in cnt {
             guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
             let tid .= p.target_ids[j];
-            F(p.name[..], tid[..], p.cluster.targets[j]);
+            F(p.name[..], tid[..], &p.cluster.targets[j]);
         }
     }
 }
