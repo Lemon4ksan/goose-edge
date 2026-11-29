@@ -17,23 +17,21 @@ struct CheckedAcmeEnv {
     domains:     u8[..255][..32] = [],
 }
 
-fn read_checked_acme_env(email_cap: i64) -> CheckedAcmeEnv, bool {
+fn read_checked_acme_env(email_cap: i64, scratch: u8[>..]&) -> CheckedAcmeEnv, bool {
     var parsed = CheckedAcmeEnv { .. };
-    var env_email: u8[>..] = [];
-    defer env_email.clear();
-    if env("EDGE_ACME_EMAIL", env_email) && env_email.len > 0 {
-        guard env_email.len <= email_cap &&
-            config::is_valid_acme_email(env_email[..]) &&
-            parsed.email.try_set(env_email[..]) else {
+    scratch.clear();
+    if env("EDGE_ACME_EMAIL", scratch) && scratch.len > 0 {
+        guard scratch.len <= email_cap &&
+            config::is_valid_acme_email(scratch[..]) &&
+            parsed.email.try_set(scratch[..]) else {
             return CheckedAcmeEnv { .. }, false;
         }
         parsed.has_email = true;
     }
 
-    var env_domains: u8[>..] = [];
-    defer env_domains.clear();
-    if env("EDGE_ACME_DOMAINS", env_domains) && env_domains.len > 0 {
-        guard config::parse_acme_domains_csv(env_domains[..], parsed.domains) else {
+    scratch.clear();
+    if env("EDGE_ACME_DOMAINS", scratch) && scratch.len > 0 {
+        guard config::parse_acme_domains_csv(scratch[..], parsed.domains) else {
             return CheckedAcmeEnv { .. }, false;
         }
         parsed.has_domains = true;

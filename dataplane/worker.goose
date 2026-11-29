@@ -44,11 +44,7 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.limiters.clear();
     w.telem_queue.clear();
     w.access_log_queue.clear();
-    for pi in TARGET_INDEX_CAP {
-        for ti in TARGET_INDEX_CAP {
-            w.target_active_conns[pi][ti] = 0;
-        }
-    }
+    w.target_active_conns = [[0; 16]; 16];
 
     w.upstream_pool = net::new_stream_pool(
         WORKER_UPSTREAM_POOL_MAX_PER_HOST,
@@ -83,11 +79,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         security::release_edge_rate_limiter(lim);
     }
     w.limiters.clear();
-    for pi in TARGET_INDEX_CAP {
-        for ti in TARGET_INDEX_CAP {
-            w.target_active_conns[pi][ti] = 0;
-        }
-    }
+    w.target_active_conns = [[0; 16]; 16];
     for &slot in w.conns {
         if slot.in_use {
             dataplane_internal::remap_slot_snapshot_indices(w, snap, slot);
@@ -101,10 +93,10 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     w.last_snapshot_gen = snap.config_version;
 }
 
-// Closes all live connections, releases rate limiters, drains pooled sockets, and closes `Poller`.
-fn worker_close(w: WorkerRuntime&) {
-    var empty_snap = state::RuntimeSnapshot { .. };
+// Closes all live connections using caller-owned zeroized `empty_snap` to avoid extra stack reservation.
+fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&) {
     for i in w.conns.len {
+        guard i < w.conns.len else { break; }
         if w.conns[i].in_use {
             if w.conns[i].stage == ConnStage.H2Multiplex {
                 dataplane_internal::close_h2_conn_and_streams(w, empty_snap, i as i32, 0);
@@ -114,11 +106,12 @@ fn worker_close(w: WorkerRuntime&) {
         }
     }
     for si in w.h2_streams.len {
+        guard si < w.h2_streams.len else { break; }
         if w.h2_streams[si].in_use {
             dataplane_internal::close_h2_stream_slot(w, empty_snap, si as i32, UpstreamEndMode.CloseSocket, 0);
         }
     }
-    dataplane_internal::h3_close_all_listeners(w);
+    dataplane_internal::h3_close_all_listeners(w, empty_snap);
     for &lim in w.limiters {
         security::release_edge_rate_limiter(lim);
     }
@@ -141,6 +134,12 @@ fn worker_close(w: WorkerRuntime&) {
     w.active_conn_count = 0;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
+}
+
+// Closes all live connections, releases rate limiters, drains pooled sockets, and closes `Poller`.
+fn worker_close(w: WorkerRuntime&) {
+    var empty_snap = state::RuntimeSnapshot { .. };
+    worker_close_with_snap(w, empty_snap);
 }
 
 // Registers a newly accepted client TCP socket with the worker's non-blocking state machine.
@@ -250,8 +249,6 @@ fn worker_step_once(
     stepped = core::add_sat_i64(stepped, dataplane_internal::h3_step_listeners(w, snap, dec, now_ns));
     return stepped as i32;
 }
-
-// Returns current worker-local live connection count for `(pool_idx, target_idx)`.
 
 // Drains queued telemetry batches into caller's sink buffer and returns the drained count.
 fn worker_drain_telemetry(

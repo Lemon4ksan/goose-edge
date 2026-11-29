@@ -21,17 +21,26 @@ import .workers_internal;
 import .coordinator_internal;
 import .lifecycle_internal;
 
+fn boot_gateway_from_file(
+    config_path: const u8[:],
+    st:          state::CoordinatorState&,
+    snap:        state::RuntimeSnapshot&,
+    gw:          gateway_internal::GatewayHandles&,
+) -> bool {
+    var cfg = config::EdgeConfig { .. };
+    defer config::reset_edge_config(cfg);
+    guard gateway_internal::load_validated_config(config_path, cfg) else { return false; }
+    if !gateway_internal::boot_gateway(cfg, config_path, st, snap, gw) {
+        gateway_internal::shutdown_gateway_immediate(st, snap, gw);
+        return false;
+    }
+    return true;
+}
+
 // Runs the full gateway server from `config_path` until shutdown.
 // Boots the gateway from `config_path`, pushes `1` (or `0` on failure) to `ready_ring` if open,
 // runs until `net::shutdown_requested()`, drains in-flight connections, and zeroizes secrets.
 fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -> bool {
-    var cfg = config::EdgeConfig { .. };
-    defer config::reset_edge_config(cfg);
-    guard gateway_internal::load_validated_config(config_path, cfg) else {
-        if ready_ring.is_open { let _ = core::spsc_push(ready_ring, 0); }
-        return false;
-    }
-
     var st = state::CoordinatorState { .. };
     var snap = state::RuntimeSnapshot { .. };
     var gw = gateway_internal::GatewayHandles { .. };
@@ -40,8 +49,7 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     var log_sink = gateway_internal::CoordinatorLogSink { .. };
     defer log_sink.buf.clear();
 
-    if !gateway_internal::boot_gateway(cfg, config_path, st, snap, gw) {
-        gateway_internal::shutdown_gateway_immediate(st, snap, gw);
+    if !boot_gateway_from_file(config_path, st, snap, gw) {
         if ready_ring.is_open { let _ = core::spsc_push(ready_ring, 0); }
         return false;
     }

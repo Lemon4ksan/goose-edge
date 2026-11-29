@@ -56,29 +56,83 @@ fn format_listener_altsvc_value(listener_cfg: const config::ListenerConfig&, out
 }
 
 fn finalize_local_response(
-    res:        http::Response&,
-    action:     dataplane::CoreAction,
-    keep_alive: bool,
-    via_name:   const u8[:],
-    out_dec:    dataplane::CoreDecision&,
-    altsvc_val: const u8[:] = "",
+    status_code: i32,
+    action:      dataplane::CoreAction,
+    body:        const u8[:],
+    keep_alive:  bool,
+    via_name:    const u8[:],
+    out_dec:     dataplane::CoreDecision&,
+    altsvc_val:  const u8[:] = "",
 ) {
     out_dec.action = action;
-    out_dec.status_code = res.status_code;
-    if altsvc_val.len > 0 && !http::has_header(res.headers, "alt-svc") {
-        http::set_header(res.headers, "Alt-Svc", altsvc_val);
+    out_dec.status_code = status_code;
+    if altsvc_val.len > 0 && !http::has_header(out_dec.response_headers, "alt-svc") {
+        http::set_header(out_dec.response_headers, "Alt-Svc", altsvc_val);
     }
-    // Preserve protocol-neutral headers for H2/H3 frontends before adding H1 Connection: close.
-    out_dec.response_headers = res.headers;
     out_dec.response_body.clear();
-    if res.body.len > 0 {
-        out_dec.response_body.append(res.body[..]);
-    }
-    if !keep_alive {
-        http::set_header(res.headers, "Connection", "close");
+    if body.len > 0 {
+        out_dec.response_body.append(body);
     }
     out_dec.response_wire.clear();
-    server::serialize_http1_response(res, via_name, out_dec.response_wire);
+    let status_line = rfc::status_line_h1(status_code);
+    if status_line.len > 0 {
+        out_dec.response_wire.append(status_line);
+    } else {
+        out_dec.response_wire.append("HTTP/1.1 ");
+        (status_code as u64).format_u64_dec(out_dec.response_wire);
+        out_dec.response_wire.push(' ');
+        out_dec.response_wire.append(rfc::status_phrase(status_code));
+        out_dec.response_wire.append("\r\n");
+    }
+    if via_name.len > 0 {
+        out_dec.response_wire.append("Server: ");
+        out_dec.response_wire.append(via_name);
+        out_dec.response_wire.append("\r\n");
+    }
+    out_dec.response_wire.append(server::get_cached_http_date_header(0));
+    let is_empty_status = rfc::is_empty_body_status(status_code);
+    if !is_empty_status {
+        out_dec.response_wire.append("Content-Length: ");
+        (out_dec.response_body.len as u64).format_u64_dec(out_dec.response_wire);
+        out_dec.response_wire.append("\r\n");
+    }
+    for &e in out_dec.response_headers.entries {
+        out_dec.response_wire.append(http::entry_name(out_dec.response_headers, e));
+        out_dec.response_wire.append(": ");
+        out_dec.response_wire.append(http::entry_value(out_dec.response_headers, e));
+        out_dec.response_wire.append("\r\n");
+    }
+    let conn_tail: const u8[:] = if keep_alive {
+        rfc::HTTP1_CONN_KEEP_ALIVE
+    } else {
+        "Connection: close\r\n\r\n"
+    };
+    out_dec.response_wire.append(conn_tail);
+    if out_dec.response_body.len > 0 && !is_empty_status {
+        out_dec.response_wire.append(out_dec.response_body[..]);
+    }
+}
+
+fn emit_local_body_decision(
+    out_dec:         dataplane::CoreDecision&,
+    action:          dataplane::CoreAction,
+    status_code:     i32,
+    content_type:    const u8[:],
+    body:            const u8[:],
+    keep_alive:      bool,
+    via_name:        const u8[:],
+    retry_after_sec: u64,
+    altsvc_val:      const u8[:] = "",
+) {
+    http::reset_for_keep_alive(out_dec.response_headers);
+    http::set_header(out_dec.response_headers, "Content-Type", content_type);
+    http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
+    if retry_after_sec > 0 {
+        var ra_buf: u8[..24] = [];
+        retry_after_sec.format_u64_dec(ra_buf);
+        http::set_header(out_dec.response_headers, "Retry-After", ra_buf[..]);
+    }
+    finalize_local_response(status_code, action, body, keep_alive, via_name, out_dec, altsvc_val);
 }
 
 fn emit_error_decision(
@@ -90,19 +144,9 @@ fn emit_error_decision(
     retry_after_sec: u64,
     altsvc_val:      const u8[:] = "",
 ) {
-    var res = http::Response { status_code: status_code, .. };
-    http::set_header(res.headers, "Content-Type", "text/plain");
-    http::set_header(res.headers, "Cache-Control", "no-store");
-    if retry_after_sec > 0 {
-        var ra_buf: u8[..24] = [];
-        retry_after_sec.format_u64_dec(ra_buf);
-        http::set_header(res.headers, "Retry-After", ra_buf[..]);
-    }
-    if message.len > 0 {
-        res.body.append(message);
-    }
-    finalize_local_response(
-        res, dataplane::CoreAction.RespondError, keep_alive, via_name, out_dec, altsvc_val,
+    emit_local_body_decision(
+        out_dec, dataplane::CoreAction.RespondError, status_code, "text/plain",
+        message, keep_alive, via_name, retry_after_sec, altsvc_val,
     );
 }
 
@@ -117,31 +161,6 @@ fn wants_html_error_page(
     }
     let acc = http::get_header_spill(hdrs, arena, "accept");
     return acc.contains_fold("text/html");
-}
-
-fn emit_html_error_decision(
-    out_dec:         dataplane::CoreDecision&,
-    status_code:     i32,
-    html_body:       const u8[:],
-    keep_alive:      bool,
-    via_name:        const u8[:],
-    retry_after_sec: u64,
-    altsvc_val:      const u8[:] = "",
-) {
-    var res = http::Response { status_code: status_code, .. };
-    http::set_header(res.headers, "Content-Type", "text/html; charset=utf-8");
-    http::set_header(res.headers, "Cache-Control", "no-store");
-    if retry_after_sec > 0 {
-        var ra_buf: u8[..24] = [];
-        retry_after_sec.format_u64_dec(ra_buf);
-        http::set_header(res.headers, "Retry-After", ra_buf[..]);
-    }
-    if html_body.len > 0 {
-        res.body.append(html_body);
-    }
-    finalize_local_response(
-        res, dataplane::CoreAction.RespondError, keep_alive, via_name, out_dec, altsvc_val,
-    );
 }
 
 fn emit_gateway_error_decision(
@@ -160,8 +179,9 @@ fn emit_gateway_error_decision(
         status_code == rfc::STATUS_GATEWAY_TIMEOUT;
     if is_maint && snap.maintenance_html.len > 0 &&
         wants_html_error_page(head.uri[..], head.headers, req_arena) {
-        emit_html_error_decision(
-            out_dec, status_code, snap.maintenance_html[..], keep_alive, via_name, 5, altsvc_val,
+        emit_local_body_decision(
+            out_dec, dataplane::CoreAction.RespondError, status_code, "text/html; charset=utf-8",
+            snap.maintenance_html[..], keep_alive, via_name, 5, altsvc_val,
         );
         return;
     }
@@ -175,14 +195,9 @@ fn emit_acme_decision(
     via_name:   const u8[:],
     altsvc_val: const u8[:] = "",
 ) {
-    var res = http::Response { status_code: rfc::STATUS_OK, .. };
-    http::set_header(res.headers, "Content-Type", "text/plain");
-    http::set_header(res.headers, "Cache-Control", "no-store");
-    if key_auth.len > 0 {
-        res.body.append(key_auth);
-    }
-    finalize_local_response(
-        res, dataplane::CoreAction.ServeAcme, keep_alive, via_name, out_dec, altsvc_val,
+    emit_local_body_decision(
+        out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
+        key_auth, keep_alive, via_name, 0, altsvc_val,
     );
 }
 
@@ -193,11 +208,12 @@ fn emit_redirect_decision(
     via_name:   const u8[:],
     altsvc_val: const u8[:] = "",
 ) {
-    var res = http::Response { status_code: rfc::STATUS_PERMANENT_REDIRECT, .. };
-    http::set_header(res.headers, "Location", location);
-    http::set_header(res.headers, "Cache-Control", "no-store");
+    http::reset_for_keep_alive(out_dec.response_headers);
+    http::set_header(out_dec.response_headers, "Location", location);
+    http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
     finalize_local_response(
-        res, dataplane::CoreAction.RedirectHttps, keep_alive, via_name, out_dec, altsvc_val,
+        rfc::STATUS_PERMANENT_REDIRECT, dataplane::CoreAction.RedirectHttps, "",
+        keep_alive, via_name, out_dec, altsvc_val,
     );
 }
 
@@ -208,10 +224,9 @@ fn resolve_snapshot_pool_idx(
 ) -> i32 {
     let ri = route_idx as i64;
     if ri >= 0 && ri < snap.route_pool_indices.len {
-        let cached = snap.route_pool_indices[ri];
-        let cached_i: i64 = cached;
-        if cached_i >= 0 && cached_i < snap.pools.len {
-            return cached;
+        let cached: i64 = snap.route_pool_indices[ri];
+        if cached >= 0 && cached < snap.pools.len {
+            return cached as i32;
         }
     }
     return state::find_snapshot_pool_index(snap, pool_name);
@@ -243,28 +258,8 @@ fn ensure_route_rate_limiter(
 }
 
 fn calc_ceil_div_u64(n: u64, d: u64) -> u64 {
-    if d == 0 || n == 0 {
-        return 0;
-    }
-    let num = core::add_sat_u64(n, core::sub_sat_u64(d, 1));
-    var cur_d = d;
-    var cur_q: u64 = 1;
-    let half_n = num >> 1;
-    while cur_d <= half_n {
-        cur_d = core::add_sat_u64(cur_d, cur_d);
-        cur_q = core::add_sat_u64(cur_q, cur_q);
-    }
-    var rem = num;
-    var q: u64 = 0;
-    while cur_q > 0 {
-        if rem >= cur_d {
-            rem = core::sub_sat_u64(rem, cur_d);
-            q = q | cur_q;
-        }
-        cur_d = cur_d >> 1;
-        cur_q = cur_q >> 1;
-    }
-    return q;
+    guard d > 0 && n > 0 else { return 0; }
+    return ((n - 1) / d) + 1;
 }
 
 fn calc_worker_target_cap(max_conns_per_target: i32, workers: i32) -> i32 {
@@ -475,14 +470,13 @@ fn prepare_route_upstream(
         return -1, prep_err;
     }
 
-    var sel_cluster = pool.cluster;
-    mask_saturated_targets(sel_cluster, worker_cap);
     let allow_ws = rt.allow_websocket && head.is_ws_upgrade;
     var rp = proxy::ReverseProxy {
-        cluster: sel_cluster,
+        cluster: pool.cluster,
         config:  build_route_proxy_config(snap.runtime, pool, rt, allow_ws, via_name),
         ..
     };
+    mask_saturated_targets(rp.cluster, worker_cap);
     let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
         rp,
         head.method[..],

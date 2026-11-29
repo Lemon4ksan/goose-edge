@@ -46,21 +46,19 @@ fn queue_slot_local_error(
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
     let via_name = resolve_via_name(snap);
-    var empty_arena = http::OverflowArena { .. };
+    dataplane::reset_core_decision(dec);
     let is_maint = status_code == rfc::STATUS_SERVICE_UNAVAILABLE ||
         status_code == rfc::STATUS_BAD_GATEWAY ||
         status_code == rfc::STATUS_GATEWAY_TIMEOUT;
-    var ok = false;
-    if is_maint && snap.maintenance_html.len > 0 &&
-        wants_html_error_page(slot.req_head.uri[..], slot.req_head.headers, empty_arena) {
-        dataplane::reset_core_decision(dec);
-        emit_html_error_decision(
-            dec, status_code, snap.maintenance_html[..], false, via_name, 5, altsvc[..],
+    if is_maint && snap.maintenance_html.len > 0 {
+        var empty_arena = http::OverflowArena { .. };
+        emit_gateway_error_decision(
+            snap, slot.req_head, empty_arena, dec, status_code, message, false, via_name, altsvc[..],
         );
-        ok = slot.client_tx.try_append(dec.response_wire[..]);
     } else {
-        ok = queue_local_error_wire(status_code, message, dec, via_name, slot.client_tx, altsvc[..]);
+        emit_error_decision(dec, status_code, message, false, via_name, 0, altsvc[..]);
     }
+    let ok = slot.client_tx.try_append(dec.response_wire[..]);
     if ok {
         slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
     }

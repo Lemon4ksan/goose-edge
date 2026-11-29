@@ -512,14 +512,15 @@ fn close_h3_listener_slot(
     l = dataplane::H3ListenerSlot { .. };
 }
 
-fn h3_close_all_listeners(w: dataplane::WorkerRuntime&) {
-    var empty_snap = state::RuntimeSnapshot { .. };
+fn h3_close_all_listeners(w: dataplane::WorkerRuntime&, empty_snap: state::RuntimeSnapshot&) {
     for ei in w.h3_listeners.len {
+        guard ei < w.h3_listeners.len else { break; }
         if w.h3_listeners[ei].in_use {
             close_h3_listener_slot(w, empty_snap, ei as i32, rfc::H3_ERR_NO_ERROR, "shutdown");
         }
     }
     for si in w.h3_streams.len {
+        guard si < w.h3_streams.len else { break; }
         if w.h3_streams[si].in_use {
             close_h3_stream_slot(w, empty_snap, si as i32, dataplane::UpstreamEndMode.CloseSocket, 0);
         }

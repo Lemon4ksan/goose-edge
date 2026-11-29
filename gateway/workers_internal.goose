@@ -272,7 +272,8 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
         drain_unused_accept_rings(local_args);
         drain_unused_h3_udp_fds(local_args);
         state::spsc_discard_framed_rx(local_args.coord_ring);
-        dataplane::worker_close(w);
+        state::zeroize_runtime_snapshot(snap);
+        dataplane::worker_close_with_snap(w, snap);
     };
     w.upstream_insecure_skip_verify = local_args.upstream_insecure;
 

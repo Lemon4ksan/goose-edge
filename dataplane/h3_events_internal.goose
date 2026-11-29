@@ -444,11 +444,13 @@ fn open_h3_conn_on_handshake(
     conn.h3_opened = true;
 
     let h3_settings = fingerprint::H3Settings { .. };
-    let h3_proto = http3::new_server_connection(h3_settings);
     var p_ctrl: u8[..128] = [];
     var p_qenc: u8[..16]  = [];
     var p_qdec: u8[..16]  = [];
-    guard http3::encode_server_preambles(h3_proto, p_ctrl, p_qenc, p_qdec)
+    guard quic::encode_varint(rfc::H3_STREAM_CONTROL, p_ctrl)
+        && http3::encode_settings_frame(p_ctrl, h3_settings)
+        && quic::encode_varint(rfc::H3_STREAM_QPACK_ENCODER, p_qenc)
+        && quic::encode_varint(rfc::H3_STREAM_QPACK_DECODER, p_qdec)
         && conn.ctrl_tx.try_set(p_ctrl[..])
         && conn.qenc_tx.try_set(p_qenc[..])
         && conn.qdec_tx.try_set(p_qdec[..]) else {
