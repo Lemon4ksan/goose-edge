@@ -190,19 +190,6 @@ fn emit_gateway_error_decision(
     emit_error_decision(out_dec, status_code, message, keep_alive, via_name, 0, altsvc_val);
 }
 
-fn emit_acme_decision(
-    out_dec:    dataplane::CoreDecision&,
-    key_auth:   const u8[:],
-    keep_alive: bool,
-    via_name:   const u8[:],
-    altsvc_val: const u8[:] = "",
-) {
-    emit_local_body_decision(
-        out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
-        key_auth, keep_alive, via_name, 0, altsvc_val,
-    );
-}
-
 fn emit_redirect_decision(
     out_dec:    dataplane::CoreDecision&,
     location:   const u8[:],
@@ -419,25 +406,6 @@ fn needs_forwarded_header_synthesis(
         !http::has_header_spill(head.headers, req_arena, "content-length");
 }
 
-fn prepare_forwarded_headers(
-    head:        const dataplane::ProxyRequestHead&,
-    req_arena:   const http::OverflowArena&,
-    fwd_headers: http::HeaderMap&,
-    fwd_arena:   http::OverflowArena&,
-) -> i32 {
-    if req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0 {
-        guard clone_spill_header_map(head.headers, req_arena, fwd_headers, fwd_arena) else {
-            return rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
-        }
-    } else {
-        fwd_headers = head.headers;
-    }
-    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
-        return rfc::STATUS_BAD_REQUEST;
-    }
-    return 0;
-}
-
 fn prepare_proxy_head_with_synth_headers(
     rp:            proxy::ReverseProxy&,
     head:          const dataplane::ProxyRequestHead&,
@@ -451,8 +419,16 @@ fn prepare_proxy_head_with_synth_headers(
     var fwd_headers = http::HeaderMap { .. };
     var fwd_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(fwd_arena);
-    let prep_err = prepare_forwarded_headers(head, req_arena, fwd_headers, fwd_arena);
-    guard prep_err == 0 else { return -1, prep_err; }
+    if req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0 {
+        guard clone_spill_header_map(head.headers, req_arena, fwd_headers, fwd_arena) else {
+            return -1, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
+        }
+    } else {
+        fwd_headers = head.headers;
+    }
+    guard build_forwarded_input_headers(head, fwd_headers, fwd_arena) else {
+        return -1, rfc::STATUS_BAD_REQUEST;
+    }
     let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
         rp, head.method[..], rewritten_uri, fwd_headers, fwd_arena,
         head.client_ip[..], eff_scheme, hash_key, out_dec.upstream_head, eff_now,
@@ -526,7 +502,10 @@ fn try_match_acme_http01(
     if snap.acme_challenges.len > 0 {
         var key_auth: u8[..256] = [];
         if auth::find_acme_challenge(snap.acme_challenges[..], path_only, key_auth) {
-            emit_acme_decision(out_dec, key_auth[..], head.keep_alive, via_name);
+            emit_local_body_decision(
+                out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
+                key_auth[..], head.keep_alive, via_name, 0,
+            );
             return true;
         }
     }
@@ -535,7 +514,10 @@ fn try_match_acme_http01(
         if is_acme && acme_mgr::is_valid_acme_challenge_token(tok) {
             var file_key_auth: u8[..512] = [];
             if acme_mgr::load_http01_challenge_file(snap.acme_storage_dir[..], tok, file_key_auth) {
-                emit_acme_decision(out_dec, file_key_auth[..], head.keep_alive, via_name);
+                emit_local_body_decision(
+                    out_dec, dataplane::CoreAction.ServeAcme, rfc::STATUS_OK, "text/plain",
+                    file_key_auth[..], head.keep_alive, via_name, 0,
+                );
                 return true;
             }
         }
@@ -579,14 +561,8 @@ fn check_route_rate_limit_allowed(
 ) -> bool {
     guard rt_cfg.enabled else { return true; }
     let ri = route_idx as i64;
-    guard ensure_route_rate_limiter(limiters, route_idx, rt_cfg) else {
-        emit_error_decision(
-            out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false,
-            via_name, 0, altsvc_val,
-        );
-        return false;
-    }
-    guard ri >= 0 && ri < limiters.len else {
+    let ok_rl = ensure_route_rate_limiter(limiters, route_idx, rt_cfg);
+    guard ok_rl && ri >= 0 && ri < limiters.len else {
         emit_error_decision(
             out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false,
             via_name, 0, altsvc_val,

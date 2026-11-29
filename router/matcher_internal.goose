@@ -23,13 +23,8 @@ fn is_valid_port_str(port_str: const u8[:]) -> bool {
 }
 
 inline fn is_valid_domain_char(b: u8) -> bool {
-    if b < 64 {
-        return ((VALID_HOST_LO >> b) & 1) != 0;
-    }
-    if b < 128 {
-        return ((VALID_HOST_HI >> (b - 64)) & 1) != 0;
-    }
-    return false;
+    if b < 64 { return ((VALID_HOST_LO >> b) & 1) != 0; }
+    return b < 128 && ((VALID_HOST_HI >> (b - 64)) & 1) != 0;
 }
 
 fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
@@ -46,46 +41,26 @@ fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool
 }
 
 fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
-    if route_host == "*" {
-        return HOST_TIER_CATCHALL;
-    }
+    if route_host == "*" { return HOST_TIER_CATCHALL; }
     var pat = route_host.trim_end_byte('.');
     guard pat.len > 0 else { return HOST_TIER_NONE; }
     if pat.len > 2 && pat[0] == '*' && pat[1] == '.' {
         let suffix = pat[1..];
-        if norm_host.len > suffix.len && norm_host.ends_with_fold(suffix) {
-            return HOST_TIER_WILDCARD;
-        }
-        return HOST_TIER_NONE;
+        return if norm_host.len > suffix.len && norm_host.ends_with_fold(suffix) {
+            HOST_TIER_WILDCARD
+        } else {
+            HOST_TIER_NONE
+        };
     }
-    if pat.len >= 2 && pat[0] == '[' && pat[pat.len - 1] == ']' {
-        pat = pat[1..^1];
-    }
-    if norm_host.eq_ascii_fold(pat) {
-        return HOST_TIER_EXACT;
-    }
-    return HOST_TIER_NONE;
+    if pat.len >= 2 && pat[0] == '[' && pat[pat.len - 1] == ']' { pat = pat[1..^1]; }
+    return if norm_host.eq_ascii_fold(pat) { HOST_TIER_EXACT } else { HOST_TIER_NONE };
 }
 
 fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
     guard prefix.len > 0 && prefix[0] == '/' else { return false; }
-    if prefix.len == 1 {
-        return path.len > 0 && path[0] == '/';
-    }
+    if prefix.len == 1 { return path.len > 0 && path[0] == '/'; }
     guard path.len >= prefix.len && path.starts_with(prefix) else { return false; }
-    if prefix[prefix.len - 1] == '/' {
-        return true;
-    }
-    if path.len == prefix.len {
-        return true;
-    }
-    return path[prefix.len] == '/';
-}
-
-fn is_forbidden_encoded_byte(hi: i32, lo: i32, is_path: bool) -> bool {
-    let val = (hi << 4) | lo;
-    if val == 0x00 || val == 0x0A || val == 0x0D { return true; }
-    return is_path && (val == 0x2F || val == 0x5C);
+    return prefix[prefix.len - 1] == '/' || path.len == prefix.len || path[prefix.len] == '/';
 }
 
 inline fn is_pct_dot_at(seg: const u8[:], off: i64) -> bool {
@@ -108,7 +83,9 @@ fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
     guard i + 2 < s.len else { return false; }
     let hi = core::hex_digit_to_val(s[i + 1]);
     let lo = core::hex_digit_to_val(s[i + 2]);
-    return hi >= 0 && lo >= 0 && !is_forbidden_encoded_byte(hi, lo, is_path);
+    guard hi >= 0 && lo >= 0 else { return false; }
+    let val = (hi << 4) | lo;
+    return val != 0x00 && val != 0x0A && val != 0x0D && (!is_path || (val != 0x2F && val != 0x5C));
 }
 
 fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
@@ -176,8 +153,7 @@ fn select_best_route_idx(
 }
 
 fn copy_hash_key(val: const u8[:], out_key: u8[..256]&) -> bool {
-    guard val.len > 0 else { return false; }
-    guard out_key.try_set(val) else {
+    guard val.len > 0 && out_key.try_set(val) else {
         out_key.clear();
         return false;
     }

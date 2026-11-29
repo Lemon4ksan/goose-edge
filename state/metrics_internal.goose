@@ -38,75 +38,51 @@ inline fn cert_display_domain(
     return "default";
 }
 
-inline fn append_json_bool(out: u8[>..]&, val: bool) {
-    out.append(if val { "true" } else { "false" });
-}
-
-inline fn append_json_kv_str(out: u8[>..]&, key: const u8[:], val: const u8[:], comma: bool) {
-    if comma { out.push(','); }
-    core::format_json_key(out, key);
+inline fn append_json_kv_str(out: u8[>..]&, pre_key: const u8[:], val: const u8[:]) {
+    out.append(pre_key);
     core::format_json_string(out, val);
 }
 
-inline fn append_json_kv_u64(out: u8[>..]&, key: const u8[:], val: u64, comma: bool) {
-    if comma { out.push(','); }
-    core::format_json_key(out, key);
+inline fn append_json_kv_u64(out: u8[>..]&, pre_key: const u8[:], val: u64) {
+    out.append(pre_key);
     val.format_u64_dec(out);
 }
 
-inline fn append_json_kv_i64(out: u8[>..]&, key: const u8[:], val: i64, comma: bool) {
-    if comma { out.push(','); }
-    core::format_json_key(out, key);
+inline fn append_json_kv_i64(out: u8[>..]&, pre_key: const u8[:], val: i64) {
+    out.append(pre_key);
     val.format_i64_dec(out);
 }
 
-enum JsonFieldSep {
-    First,
-    Next,
-}
-
-inline fn append_json_kv_bool(
-    out: u8[>..]&,
-    key: const u8[:],
-    val: bool,
-    sep: JsonFieldSep,
-) {
-    if sep == JsonFieldSep.Next { out.push(','); }
-    core::format_json_key(out, key);
-    append_json_bool(out, val);
+inline fn append_json_kv_bool(out: u8[>..]&, pre_key: const u8[:], val: bool) {
+    out.append(pre_key);
+    out.append(if val { "true" } else { "false" });
 }
 
 fn append_status_listeners_json(st: const state::CoordinatorState&, out: u8[>..]&) {
-    core::format_json_key(out, "listeners");
-    out.push('[');
+    out.append(",\"listeners\":[");
     for &l, i in st.listeners {
         if i > 0 { out.push(','); }
         let proto: const u8[:] = match l.protocol {
-            Http => "http",
-            Https => "https",
-            Tcp => "tcp",
+            Http => ",\"protocol\":\"http\"}",
+            Https => ",\"protocol\":\"https\"}",
+            Tcp => ",\"protocol\":\"tcp\"}",
         };
-        out.push('{');
-        append_json_kv_str(out, "name", l.name[..], false);
-        append_json_kv_str(out, "bind_host", l.bind_host[..], true);
-        append_json_kv_u64(out, "bind_port", l.bind_port, true);
-        append_json_kv_str(out, "protocol", proto, true);
-        out.push('}');
+        append_json_kv_str(out, "{\"name\":", l.name[..]);
+        append_json_kv_str(out, ",\"bind_host\":", l.bind_host[..]);
+        append_json_kv_u64(out, ",\"bind_port\":", l.bind_port);
+        out.append(proto);
     }
     out.push(']');
 }
 
 fn append_status_certs_json(st: const state::CoordinatorState&, out: u8[>..]&) {
-    core::format_json_key(out, "certificates");
-    out.push('[');
+    out.append(",\"certificates\":[");
     for &meta, i in st.sni_certs {
         if i > 0 { out.push(','); }
-        let dom = cert_display_domain(st, meta);
-        out.push('{');
-        append_json_kv_str(out, "domain", dom, false);
-        append_json_kv_i64(out, "not_after_unix", meta.not_after_unix, true);
-        append_json_kv_bool(out, "is_default", meta.is_default, JsonFieldSep.Next);
-        append_json_kv_bool(out, "from_acme", meta.from_acme, JsonFieldSep.Next);
+        append_json_kv_str(out, "{\"domain\":", cert_display_domain(st, meta));
+        append_json_kv_i64(out, ",\"not_after_unix\":", meta.not_after_unix);
+        append_json_kv_bool(out, ",\"is_default\":", meta.is_default);
+        append_json_kv_bool(out, ",\"from_acme\":", meta.from_acme);
         out.push('}');
     }
     out.push(']');
@@ -118,43 +94,42 @@ fn append_status_target_json(
     stats: const state::TargetStats&,
     out:   u8[>..]&,
 ) {
-    out.push('{');
-    append_json_kv_str(out, "id", tid, false);
-    append_json_kv_str(out, "host", tgt.host[..], true);
-    append_json_kv_u64(out, "port", tgt.port, true);
-    append_json_kv_u64(out, "weight", tgt.weight, true);
-    append_json_kv_bool(out, "use_tls", tgt.use_tls, JsonFieldSep.Next);
-    append_json_kv_str(out, "health", health_state_to_name(tgt.health_state), true);
-    append_json_kv_bool(out, "healthy", tgt.is_healthy, JsonFieldSep.Next);
-    append_json_kv_bool(out, "draining", tgt.draining, JsonFieldSep.Next);
-    append_json_kv_i64(out, "active_conns", stats.active_conns, true);
-    append_json_kv_u64(out, "last_rtt_us", stats.last_rtt_us, true);
-    append_json_kv_u64(out, "requests_total", stats.requests_total, true);
-    append_json_kv_u64(out, "status_2xx", stats.status_2xx_total, true);
-    append_json_kv_u64(out, "status_4xx", stats.status_4xx_total, true);
-    append_json_kv_u64(out, "status_5xx", stats.status_5xx_total, true);
-    append_json_kv_u64(out, "rate_limited", stats.rate_limited_total, true);
+    append_json_kv_str(out, "{\"id\":", tid);
+    append_json_kv_str(out, ",\"host\":", tgt.host[..]);
+    append_json_kv_u64(out, ",\"port\":", tgt.port);
+    append_json_kv_u64(out, ",\"weight\":", tgt.weight);
+    append_json_kv_bool(out, ",\"use_tls\":", tgt.use_tls);
+    out.append(",\"health\":\"");
+    out.append(health_state_to_name(tgt.health_state));
+    out.push('"');
+    append_json_kv_bool(out, ",\"healthy\":", tgt.is_healthy);
+    append_json_kv_bool(out, ",\"draining\":", tgt.draining);
+    append_json_kv_i64(out, ",\"active_conns\":", stats.active_conns);
+    append_json_kv_u64(out, ",\"last_rtt_us\":", stats.last_rtt_us);
+    append_json_kv_u64(out, ",\"requests_total\":", stats.requests_total);
+    append_json_kv_u64(out, ",\"status_2xx\":", stats.status_2xx_total);
+    append_json_kv_u64(out, ",\"status_4xx\":", stats.status_4xx_total);
+    append_json_kv_u64(out, ",\"status_5xx\":", stats.status_5xx_total);
+    append_json_kv_u64(out, ",\"rate_limited\":", stats.rate_limited_total);
     out.push('}');
 }
 
 fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
-    core::format_json_key(out, "pools");
-    out.push('[');
+    out.append(",\"pools\":[");
     for &p, i in st.pools {
         if i > 0 { out.push(','); }
-        out.push('{');
-        append_json_kv_str(out, "name", p.name[..], false);
-        append_json_kv_str(out, "policy", policy_to_name(p.cluster.policy), true);
-        append_json_kv_bool(out, "circuit_open", p.cluster.circuit_open, JsonFieldSep.Next);
-        append_json_kv_u64(out, "requests_total", p.stats.requests_total, true);
-        append_json_kv_u64(out, "status_2xx", p.stats.status_2xx_total, true);
-        append_json_kv_u64(out, "status_4xx", p.stats.status_4xx_total, true);
-        append_json_kv_u64(out, "status_5xx", p.stats.status_5xx_total, true);
-        append_json_kv_u64(out, "rate_limited", p.stats.rate_limited_total, true);
-        append_json_kv_i64(out, "active_conns", p.stats.active_conns, true);
-        out.push(',');
-        core::format_json_key(out, "targets");
-        out.push('[');
+        append_json_kv_str(out, "{\"name\":", p.name[..]);
+        out.append(",\"policy\":\"");
+        out.append(policy_to_name(p.cluster.policy));
+        out.push('"');
+        append_json_kv_bool(out, ",\"circuit_open\":", p.cluster.circuit_open);
+        append_json_kv_u64(out, ",\"requests_total\":", p.stats.requests_total);
+        append_json_kv_u64(out, ",\"status_2xx\":", p.stats.status_2xx_total);
+        append_json_kv_u64(out, ",\"status_4xx\":", p.stats.status_4xx_total);
+        append_json_kv_u64(out, ",\"status_5xx\":", p.stats.status_5xx_total);
+        append_json_kv_u64(out, ",\"rate_limited\":", p.stats.rate_limited_total);
+        append_json_kv_i64(out, ",\"active_conns\":", p.stats.active_conns);
+        out.append(",\"targets\":[");
         let t_cnt = min(p.cluster.targets.len, min(p.target_ids.len, p.target_stats.len));
         for j in t_cnt {
             guard j < p.target_ids.len && j < p.cluster.targets.len &&
@@ -167,8 +142,7 @@ fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
                 tid[..], p.cluster.targets[j], p.target_stats[j], out,
             );
         }
-        out.push(']');
-        out.push('}');
+        out.append("]}");
     }
     out.push(']');
 }
@@ -192,13 +166,12 @@ fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
 }
 
 inline fn append_prom_pool_u64(
-    out:         u8[>..]&,
-    metric_name: const u8[:],
-    pool_name:   const u8[:],
-    val:         u64,
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    val:           u64,
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
+    out.append(metric_prefix);
     append_prom_label_val(pool_name, out);
     out.append("\"} ");
     val.format_u64_dec(out);
@@ -206,73 +179,78 @@ inline fn append_prom_pool_u64(
 }
 
 inline fn append_prom_pool_class_u64(
-    out:          u8[>..]&,
-    metric_name:  const u8[:],
-    pool_name:    const u8[:],
-    status_class: const u8[:],
-    val:          u64,
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    class_suffix:  const u8[:],
+    val:           u64,
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
+    out.append(metric_prefix);
     append_prom_label_val(pool_name, out);
-    out.append("\",status_class=\"");
-    out.append(status_class);
-    out.append("\"} ");
+    out.append(class_suffix);
     val.format_u64_dec(out);
     out.push('\n');
 }
 
 inline fn append_prom_target_prefix(
-    out:         u8[>..]&,
-    metric_name: const u8[:],
-    pool_name:   const u8[:],
-    target_id:   const u8[:],
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    target_id:     const u8[:],
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
+    out.append(metric_prefix);
     append_prom_label_val(pool_name, out);
     out.append("\",target=\"");
     append_prom_label_val(target_id, out);
 }
 
-inline fn append_prom_target_i64(
-    out:         u8[>..]&,
-    metric_name: const u8[:],
-    pool_name:   const u8[:],
-    target_id:   const u8[:],
-    val:         i64,
+inline fn append_prom_target_bool(
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    target_id:     const u8[:],
+    val:           bool,
 ) {
-    append_prom_target_prefix(out, metric_name, pool_name, target_id);
+    append_prom_target_prefix(out, metric_prefix, pool_name, target_id);
+    out.append(if val { "\"} 1\n" } else { "\"} 0\n" });
+}
+
+inline fn append_prom_target_i64(
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    target_id:     const u8[:],
+    val:           i64,
+) {
+    append_prom_target_prefix(out, metric_prefix, pool_name, target_id);
     out.append("\"} ");
     val.format_i64_dec(out);
     out.push('\n');
 }
 
 inline fn append_prom_target_u64(
-    out:         u8[>..]&,
-    metric_name: const u8[:],
-    pool_name:   const u8[:],
-    target_id:   const u8[:],
-    val:         u64,
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    target_id:     const u8[:],
+    val:           u64,
 ) {
-    append_prom_target_prefix(out, metric_name, pool_name, target_id);
+    append_prom_target_prefix(out, metric_prefix, pool_name, target_id);
     out.append("\"} ");
     val.format_u64_dec(out);
     out.push('\n');
 }
 
 inline fn append_prom_target_class_u64(
-    out:          u8[>..]&,
-    metric_name:  const u8[:],
-    pool_name:    const u8[:],
-    target_id:    const u8[:],
-    status_class: const u8[:],
-    val:          u64,
+    out:           u8[>..]&,
+    metric_prefix: const u8[:],
+    pool_name:     const u8[:],
+    target_id:     const u8[:],
+    class_suffix:  const u8[:],
+    val:           u64,
 ) {
-    append_prom_target_prefix(out, metric_name, pool_name, target_id);
-    out.append("\",status_class=\"");
-    out.append(status_class);
-    out.append("\"} ");
+    append_prom_target_prefix(out, metric_prefix, pool_name, target_id);
+    out.append(class_suffix);
     val.format_u64_dec(out);
     out.push('\n');
 }
@@ -304,16 +282,19 @@ fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
         "# HELP edge_pool_requests_total Total requests routed to each upstream pool.\n# TYPE edge_pool_requests_total counter\n",
     );
     for &p in st.pools {
-        append_prom_pool_u64(out, "edge_pool_requests_total", p.name[..], p.stats.requests_total);
+        append_prom_pool_u64(
+            out, "edge_pool_requests_total{pool=\"", p.name[..], p.stats.requests_total,
+        );
     }
 
     out.append(
         "# HELP edge_pool_responses_total Total responses per upstream pool by status class.\n# TYPE edge_pool_responses_total counter\n",
     );
     for &p in st.pools {
-        append_prom_pool_class_u64(out, "edge_pool_responses_total", p.name[..], "2xx", p.stats.status_2xx_total);
-        append_prom_pool_class_u64(out, "edge_pool_responses_total", p.name[..], "4xx", p.stats.status_4xx_total);
-        append_prom_pool_class_u64(out, "edge_pool_responses_total", p.name[..], "5xx", p.stats.status_5xx_total);
+        let pfx = "edge_pool_responses_total{pool=\"";
+        append_prom_pool_class_u64(out, pfx, p.name[..], "\",status_class=\"2xx\"} ", p.stats.status_2xx_total);
+        append_prom_pool_class_u64(out, pfx, p.name[..], "\",status_class=\"4xx\"} ", p.stats.status_4xx_total);
+        append_prom_pool_class_u64(out, pfx, p.name[..], "\",status_class=\"5xx\"} ", p.stats.status_5xx_total);
     }
 
     out.append(
@@ -321,7 +302,7 @@ fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
     );
     for &p in st.pools {
         append_prom_pool_u64(
-            out, "edge_pool_rate_limited_total", p.name[..], p.stats.rate_limited_total,
+            out, "edge_pool_rate_limited_total{pool=\"", p.name[..], p.stats.rate_limited_total,
         );
     }
 }
@@ -331,15 +312,18 @@ fn append_prom_target_counter_metrics(st: const state::CoordinatorState&, out: u
         "# HELP edge_target_requests_total Total requests dispatched to each target.\n# TYPE edge_target_requests_total counter\n",
     );
     each_pool_target_stat(st) { pname, tid, ts =>
-        append_prom_target_u64(out, "edge_target_requests_total", pname, tid, ts.requests_total);
+        append_prom_target_u64(
+            out, "edge_target_requests_total{pool=\"", pname, tid, ts.requests_total,
+        );
     };
     out.append(
         "# HELP edge_target_responses_total Total responses per target by status class.\n# TYPE edge_target_responses_total counter\n",
     );
     each_pool_target_stat(st) { pname, tid, ts =>
-        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "2xx", ts.status_2xx_total);
-        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "4xx", ts.status_4xx_total);
-        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "5xx", ts.status_5xx_total);
+        let pfx = "edge_target_responses_total{pool=\"";
+        append_prom_target_class_u64(out, pfx, pname, tid, "\",status_class=\"2xx\"} ", ts.status_2xx_total);
+        append_prom_target_class_u64(out, pfx, pname, tid, "\",status_class=\"4xx\"} ", ts.status_4xx_total);
+        append_prom_target_class_u64(out, pfx, pname, tid, "\",status_class=\"5xx\"} ", ts.status_5xx_total);
     };
 }
 
@@ -348,17 +332,13 @@ fn append_prom_target_health_and_drain(st: const state::CoordinatorState&, out: 
         "# HELP edge_target_health Target health state (1 = healthy, 0 = unhealthy).\n# TYPE edge_target_health gauge\n",
     );
     each_pool_cluster_target(st) { pname, tid, tgt =>
-        append_prom_target_i64(
-            out, "edge_target_health", pname, tid, if tgt.is_healthy { 1 } else { 0 },
-        );
+        append_prom_target_bool(out, "edge_target_health{pool=\"", pname, tid, tgt.is_healthy);
     };
     out.append(
         "# HELP edge_target_draining Target drain state (1 = draining, 0 = active).\n# TYPE edge_target_draining gauge\n",
     );
     each_pool_cluster_target(st) { pname, tid, tgt =>
-        append_prom_target_i64(
-            out, "edge_target_draining", pname, tid, if tgt.draining { 1 } else { 0 },
-        );
+        append_prom_target_bool(out, "edge_target_draining{pool=\"", pname, tid, tgt.draining);
     };
 }
 
@@ -367,12 +347,16 @@ fn append_prom_target_conn_and_rtt(st: const state::CoordinatorState&, out: u8[>
         "# HELP edge_target_active_conns Current active connections to each upstream target.\n# TYPE edge_target_active_conns gauge\n",
     );
     each_pool_target_stat(st) { pname, tid, ts =>
-        append_prom_target_i64(out, "edge_target_active_conns", pname, tid, ts.active_conns);
+        append_prom_target_i64(
+            out, "edge_target_active_conns{pool=\"", pname, tid, ts.active_conns,
+        );
     };
     out.append(
         "# HELP edge_target_rtt_us Latest measured round-trip time in microseconds.\n# TYPE edge_target_rtt_us gauge\n",
     );
     each_pool_target_stat(st) { pname, tid, ts =>
-        append_prom_target_u64(out, "edge_target_rtt_us", pname, tid, ts.last_rtt_us);
+        append_prom_target_u64(
+            out, "edge_target_rtt_us{pool=\"", pname, tid, ts.last_rtt_us,
+        );
     };
 }

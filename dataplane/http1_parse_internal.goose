@@ -66,19 +66,16 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
 
     let active = raw[start_off..];
     let hdr_rel = core::fast_find_crlfcrlf(active);
-    let measured = if hdr_rel >= 0 {
-        hdr_rel + dataplane::H1_CRLF_TERM_LEN
-    } else {
-        active.len
-    };
-    if measured > max_hdr {
+    let measured = if hdr_rel >= 0 { hdr_rel + dataplane::H1_CRLF_TERM_LEN } else { active.len };
+    guard measured <= max_hdr else {
         return 0, -1, dataplane::H1_PARSE_ERROR, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
     }
-    var scan_slice = active;
-    if hdr_rel >= 0 && measured >= 0 && measured <= active.len {
-        scan_slice = active[..measured];
-    }
-    if has_bare_lf_or_cr(scan_slice) {
+    let scan_slice = if hdr_rel >= 0 && measured >= 0 && measured <= active.len {
+        active[..measured]
+    } else {
+        active
+    };
+    guard !has_bare_lf_or_cr(scan_slice) else {
         return 0, -1, dataplane::H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
     }
     guard hdr_rel >= 0 else { return 0, -1, dataplane::H1_PARSE_INCOMPLETE, 0; }
@@ -96,12 +93,8 @@ fn extract_validated_h1_host(
     is_http10: bool,
     out_host:  u8[..264]&,
 ) -> bool {
-    var committed = false;
-    defer if !committed { out_host.clear(); };
     out_host.clear();
-
     if (mask & http::HDR_PRESENCE_HOST) == 0 {
-        committed = is_http10;
         return is_http10;
     }
     for &entry in headers.entries {
@@ -109,12 +102,13 @@ fn extract_validated_h1_host(
             continue;
         }
         let raw_host = http::entry_value(headers, entry).trim_lws();
-        guard raw_host.len > 0 && raw_host.len <= out_host.cap else { return false; }
-        guard server::validate_host_header_structure(raw_host) else { return false; }
         var norm_chk: u8[..255] = [];
-        guard router::normalize_host_header(raw_host, norm_chk) else { return false; }
-        guard out_host.try_set(raw_host) else { return false; }
-        committed = true;
+        guard raw_host.len > 0 && raw_host.len <= out_host.cap &&
+            server::validate_host_header_structure(raw_host) &&
+            router::normalize_host_header(raw_host, norm_chk) &&
+            out_host.try_set(raw_host) else {
+            return false;
+        }
         return true;
     }
     return false;

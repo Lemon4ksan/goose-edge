@@ -68,50 +68,43 @@ fn strip_query_for_access_log(raw_uri: const u8[:]) -> const u8[:] {
     return raw_uri[..clamped];
 }
 
-inline fn access_log_proto_name(p: AccessLogProto) -> const u8[:] {
+inline fn access_log_proto_to_ip_prefix(p: AccessLogProto) -> const u8[:] {
     return match p {
-        Http1 => "h1",
-        Http2 => "h2",
-        Http3 => "h3",
-        Tcp => "tcp",
+        Http1 => "\",\"proto\":\"h1\",\"client_ip\":\"",
+        Http2 => "\",\"proto\":\"h2\",\"client_ip\":\"",
+        Http3 => "\",\"proto\":\"h3\",\"client_ip\":\"",
+        Tcp => "\",\"proto\":\"tcp\",\"client_ip\":\"",
     };
 }
 
-inline fn push_log_kv_str_next(out: u8[>..]&, key: const u8[:], val: const u8[:]) {
-    out.push(',');
-    core::format_json_key(out, key);
-    core::format_json_string(out, val);
-}
-
-inline fn push_log_kv_i64_next(out: u8[>..]&, key: const u8[:], val: i64) {
-    out.push(',');
-    core::format_json_key(out, key);
-    val.format_i64_dec(out);
-}
-
-inline fn push_log_kv_u64_next(out: u8[>..]&, key: const u8[:], val: u64) {
-    out.push(',');
-    core::format_json_key(out, key);
-    val.format_u64_dec(out);
+inline fn push_log_kv_str(out: u8[>..]&, pre_key: const u8[:], val: const u8[:]) {
+    out.append(pre_key);
+    if core::is_json_plain_string(val) {
+        out.append(val);
+    } else {
+        core::escape_json_string(val, out);
+    }
 }
 
 // Appends one RFC 8259 JSON line terminated by `\n` for `entry` into `out`.
 fn format_access_log_json_line(entry: const AccessLogEntry&, out: u8[>..]&) {
-    out.push('{');
-    core::format_json_key(out, "ts");
+    out.append("{\"ts\":");
     entry.ts_sec.format_i64_dec(out);
-    push_log_kv_i64_next(out, "worker", entry.worker_id);
-    push_log_kv_str_next(out, "listener", entry.listener[..]);
-    push_log_kv_str_next(out, "proto", access_log_proto_name(entry.proto));
-    push_log_kv_str_next(out, "client_ip", entry.client_ip[..]);
-    push_log_kv_str_next(out, "method", entry.method[..]);
-    push_log_kv_str_next(out, "path", entry.path[..]);
-    push_log_kv_i64_next(out, "status", entry.status_code);
-    push_log_kv_str_next(out, "route", entry.route[..]);
-    push_log_kv_str_next(out, "pool", entry.pool[..]);
-    push_log_kv_str_next(out, "target", entry.target[..]);
-    push_log_kv_u64_next(out, "latency_us", entry.latency_us);
-    push_log_kv_u64_next(out, "bytes", entry.bytes_sent);
-    push_log_kv_str_next(out, "err", entry.err_code[..]);
-    out.append("}\n");
+    out.append(",\"worker\":");
+    entry.worker_id.format_i64_dec(out);
+    push_log_kv_str(out, ",\"listener\":\"", entry.listener[..]);
+    push_log_kv_str(out, access_log_proto_to_ip_prefix(entry.proto), entry.client_ip[..]);
+    push_log_kv_str(out, "\",\"method\":\"", entry.method[..]);
+    push_log_kv_str(out, "\",\"path\":\"", entry.path[..]);
+    out.append("\",\"status\":");
+    entry.status_code.format_i64_dec(out);
+    push_log_kv_str(out, ",\"route\":\"", entry.route[..]);
+    push_log_kv_str(out, "\",\"pool\":\"", entry.pool[..]);
+    push_log_kv_str(out, "\",\"target\":\"", entry.target[..]);
+    out.append("\",\"latency_us\":");
+    entry.latency_us.format_u64_dec(out);
+    out.append(",\"bytes\":");
+    entry.bytes_sent.format_u64_dec(out);
+    push_log_kv_str(out, ",\"err\":\"", entry.err_code[..]);
+    out.append("\"}\n");
 }

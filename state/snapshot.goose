@@ -93,7 +93,13 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
 // Example:
 //   decode_runtime_snapshot(wire_bytes, worker_snap) -> true
 fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
-    zeroize_runtime_snapshot(out);
+    server::clear_sni_registry(out.sni);
+    core::secure_zeroize_slice(out.sni_key_arena[..]);
+    out.acme_challenges.clear();
+    out.route_pool_indices.clear();
+    out.sni_certs.clear();
+    out.sni_cert_arena.clear();
+    out.sni_key_arena.clear();
     var committed = false;
     defer if !committed { zeroize_runtime_snapshot(out); };
 

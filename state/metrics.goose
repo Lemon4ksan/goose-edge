@@ -12,18 +12,12 @@ import .metrics_internal;
 fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
     let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
-    out.push('{');
-    state_internal::append_json_kv_str(out, "node_id", st.node_id[..], false);
-    state_internal::append_json_kv_u64(out, "config_version", st.config_version, true);
-    state_internal::append_json_kv_i64(out, "uptime_sec", uptime_sec, true);
-    state_internal::append_json_kv_bool(
-        out, "draining", st.is_draining, state_internal::JsonFieldSep.Next,
-    );
-    out.push(',');
+    state_internal::append_json_kv_str(out, "{\"node_id\":", st.node_id[..]);
+    state_internal::append_json_kv_u64(out, ",\"config_version\":", st.config_version);
+    state_internal::append_json_kv_i64(out, ",\"uptime_sec\":", uptime_sec);
+    state_internal::append_json_kv_bool(out, ",\"draining\":", st.is_draining);
     state_internal::append_status_listeners_json(st, out);
-    out.push(',');
     state_internal::append_status_certs_json(st, out);
-    out.push(',');
     state_internal::append_status_pools_json(st, out);
     out.push('}');
 }

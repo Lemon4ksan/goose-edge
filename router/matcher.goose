@@ -51,23 +51,16 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     guard host_part.len > 0 && host_part.len <= out_host.cap else { return false; }
     guard host_part[0] != '.' && host_part[host_part.len - 1] != '.' else { return false; }
 
+    var committed = false;
+    defer if !committed { out_host.clear(); };
     var prev_dot = false;
     for b in host_part {
-        guard router_internal::is_valid_domain_char(b) else {
-            out_host.clear();
-            return false;
-        }
-        if b == '.' {
-            guard !prev_dot else {
-                out_host.clear();
-                return false;
-            }
-            prev_dot = true;
-        } else {
-            prev_dot = false;
-        }
+        guard router_internal::is_valid_domain_char(b) else { return false; }
+        guard !(b == '.' && prev_dot) else { return false; }
+        prev_dot = (b == '.');
         out_host.push(core::to_lower_ascii_byte(b));
     }
+    committed = true;
     return true;
 }
 
