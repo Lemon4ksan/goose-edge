@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native build config for goose-edge.
 
+c_sources_windows = ["shim/edge_env.c"];
+c_sources_linux = ["shim/edge_env.c"];
+c_sources_macos = ["shim/edge_env.c"];
 c_libs_windows = ["ws2_32", "mswsock"];
 c_flags_cc = ["-mstackrealign"];
 c_flags_cc_windows = ["-mstackrealign"];

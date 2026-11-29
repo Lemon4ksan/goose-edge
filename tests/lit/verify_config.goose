@@ -6,7 +6,6 @@
 import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
 fn append_minimal_valid_json(out: u8[>..]&) {
@@ -274,10 +273,10 @@ fn test_negative_json_parsing(cfg: config::EdgeConfig&) {
 }
 
 fn clear_override_env_vars() {
-    let _ = crap::native_setenv("EDGE_CONTROL_TOKEN", "");
-    let _ = crap::native_setenv("EDGE_LOG_LEVEL", "");
-    let _ = crap::native_setenv("EDGE_ACME_EMAIL", "");
-    let _ = crap::native_setenv("EDGE_ACME_DOMAINS", "");
+    let _ = config::set_process_env("EDGE_CONTROL_TOKEN", "");
+    let _ = config::set_process_env("EDGE_LOG_LEVEL", "");
+    let _ = config::set_process_env("EDGE_ACME_EMAIL", "");
+    let _ = config::set_process_env("EDGE_ACME_DOMAINS", "");
 }
 
 fn assert_acme_env_snapshot(
@@ -332,10 +331,10 @@ fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
     assert(config::validate_config(cfg));
 
     // 1. Valid multi-domain & email overrides alongside token and log_level
-    assert(crap::native_setenv("EDGE_CONTROL_TOKEN", "override-control-token-123456") == 0);
-    assert(crap::native_setenv("EDGE_LOG_LEVEL", "warn") == 0);
-    assert(crap::native_setenv("EDGE_ACME_EMAIL", "certs@example.org") == 0);
-    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "one.example.com, two.example.com") == 0);
+    assert(config::set_process_env("EDGE_CONTROL_TOKEN", "override-control-token-123456") == 0);
+    assert(config::set_process_env("EDGE_LOG_LEVEL", "warn") == 0);
+    assert(config::set_process_env("EDGE_ACME_EMAIL", "certs@example.org") == 0);
+    assert(config::set_process_env("EDGE_ACME_DOMAINS", "one.example.com, two.example.com") == 0);
     assert(config::apply_env_overrides(cfg));
     assert(config::validate_config(cfg));
     assert_acme_env_snapshot(
@@ -348,10 +347,10 @@ fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
     );
 
     // 2. Transactional rejection on invalid email leaves all fields untouched
-    assert(crap::native_setenv("EDGE_CONTROL_TOKEN", "unapplied-token-9999999999999") == 0);
-    assert(crap::native_setenv("EDGE_LOG_LEVEL", "debug") == 0);
-    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "fresh.example.com") == 0);
-    assert(crap::native_setenv("EDGE_ACME_EMAIL", "bad-email") == 0);
+    assert(config::set_process_env("EDGE_CONTROL_TOKEN", "unapplied-token-9999999999999") == 0);
+    assert(config::set_process_env("EDGE_LOG_LEVEL", "debug") == 0);
+    assert(config::set_process_env("EDGE_ACME_DOMAINS", "fresh.example.com") == 0);
+    assert(config::set_process_env("EDGE_ACME_EMAIL", "bad-email") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert_acme_env_snapshot(
         cfg,
@@ -363,8 +362,8 @@ fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
     );
 
     // 3. Transactional rejection on invalid wildcard domain & empty CSV segment leaves cfg untouched
-    assert(crap::native_setenv("EDGE_ACME_EMAIL", "good@example.net") == 0);
-    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "*.bad.com") == 0);
+    assert(config::set_process_env("EDGE_ACME_EMAIL", "good@example.net") == 0);
+    assert(config::set_process_env("EDGE_ACME_DOMAINS", "*.bad.com") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert_acme_env_snapshot(
         cfg,
@@ -375,7 +374,7 @@ fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
         "two.example.com",
     );
 
-    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "a.com,,b.com") == 0);
+    assert(config::set_process_env("EDGE_ACME_DOMAINS", "a.com,,b.com") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert_acme_env_snapshot(
         cfg,
@@ -387,7 +386,7 @@ fn test_acme_env_overrides(cfg: config::EdgeConfig&) {
     );
 
     // 4. Whitespace-only ACME overrides fail closed and leave cfg untouched
-    assert(crap::native_setenv("EDGE_ACME_DOMAINS", "   ") == 0);
+    assert(config::set_process_env("EDGE_ACME_DOMAINS", "   ") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert_acme_env_snapshot(
         cfg,

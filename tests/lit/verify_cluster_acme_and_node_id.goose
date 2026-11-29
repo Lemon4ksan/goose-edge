@@ -5,7 +5,6 @@
 import std;
 import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
-import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
 struct TestAcmeBridge {
@@ -93,7 +92,7 @@ fn append_base_json(out: u8[>..]&, runtime_extra: const u8[:]) {
 }
 
 fn clear_node_env() {
-    let _ = crap::native_setenv("EDGE_NODE_ID", "");
+    let _ = config::set_process_env("EDGE_NODE_ID", "");
 }
 
 fn is_valid_auto_edge_id(id: const u8[:]) -> bool {
@@ -128,12 +127,12 @@ fn test_node_id_config_and_status() {
     // 2. EDGE_NODE_ID env override (valid & transactional rejection)
     append_base_json(raw, "\"node_id\":\"edge-json-01\"");
     assert(config::parse_config_json(raw[..], cfg));
-    assert(crap::native_setenv("EDGE_NODE_ID", "edge-env-02") == 0);
+    assert(config::set_process_env("EDGE_NODE_ID", "edge-env-02") == 0);
     assert(config::apply_env_overrides(cfg));
     assert(config::validate_config(cfg));
     assert(cfg.runtime.node_id[..] == "edge-env-02");
 
-    assert(crap::native_setenv("EDGE_NODE_ID", "invalid node id") == 0);
+    assert(config::set_process_env("EDGE_NODE_ID", "invalid node id") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert(cfg.runtime.node_id[..] == "edge-env-02");
     clear_node_env();
@@ -326,9 +325,9 @@ fn test_acme_leader_lock_and_follower_skip() {
 }
 
 fn test_control_allow_insecure_http() {
-    let _ = crap::native_setenv("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "");
+    let _ = config::set_process_env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "");
     defer {
-        let _ = crap::native_setenv("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "");
+        let _ = config::set_process_env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "");
     };
 
     var cfg = config::EdgeConfig { .. };
@@ -356,16 +355,16 @@ fn test_control_allow_insecure_http() {
     assert(control::validate_listener_security(cfg.control));
 
     // Env override (valid toggle + fail-closed invalid boolean)
-    assert(crap::native_setenv("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "false") == 0);
+    assert(config::set_process_env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "false") == 0);
     assert(config::apply_env_overrides(cfg));
     assert(!cfg.control.allow_insecure_http);
     assert(!config::validate_config(cfg));
 
-    assert(crap::native_setenv("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "1") == 0);
+    assert(config::set_process_env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "1") == 0);
     assert(config::apply_env_overrides(cfg));
     assert(cfg.control.allow_insecure_http && config::validate_config(cfg));
 
-    assert(crap::native_setenv("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "maybe") == 0);
+    assert(config::set_process_env("EDGE_CONTROL_ALLOW_INSECURE_HTTP", "maybe") == 0);
     assert(!config::apply_env_overrides(cfg));
     assert(cfg.control.allow_insecure_http);
 }

@@ -16,6 +16,9 @@ import .validate_internal;
 import .validate;
 import .env_internal;
 
+// Updates or clears a process environment variable (`val == ""` unsets it); returns 0 on success.
+extern fn set_process_env(key: const u8[:], val: const u8[:]) -> i32 = "edge_setenv";
+
 // Loads and parses a JSON configuration file from `path` into `out`.
 //
 // Example:
