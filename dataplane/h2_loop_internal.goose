@@ -13,6 +13,7 @@ import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
 import .h2_slab_internal;
+import .stream_shared_internal;
 import .h2_slot_internal;
 import .h2_upstream_internal;
 import .h2_relay_internal;
@@ -30,67 +31,25 @@ fn init_h2_stream_from_decision(
     now_ns:     u64,
 ) -> i32, bool {
     let ci = conn_idx as i64;
-    let dpi = dec.pool_idx as i64;
-    let dti = dec.target_idx as i64;
-    let dri = dec.route_idx as i64;
     guard ci >= 0 && ci < w.conns.len else { return -1, false; }
     let listener_idx = w.conns[ci].listener_idx;
-    guard dpi >= 0 && dpi < snap.pools.len && dri >= 0 && dri < snap.routes.len else {
-        return -1, false;
-    }
-    let pool .= snap.pools[dpi];
-    guard dti >= 0 && dti < pool.target_ids.len else { return -1, false; }
-    let tid .= pool.target_ids[dti];
-    let route .= snap.routes[dri];
     let stream_idx, ok_s = alloc_h2_stream_slot(w);
     let si = stream_idx as i64;
     guard ok_s && si >= 0 && si < w.h2_streams.len else { return -1, false; }
     let stream .= w.h2_streams[si];
     stream.conn_idx = conn_idx;
     stream.stream_id = stream_id;
-    stream.listener_idx = listener_idx;
-    stream.stage = dataplane::H2StreamStage.ConnectUpstream;
-    stream.req_end_seen = end_stream;
-    stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
-    let _ = stream.req_method.try_set(req_head.method[..]);
-    dataplane_internal::set_bounded_log_str(
-        stream.req_path, state::strip_query_for_access_log(req_head.uri[..]),
-    );
-    stream.bytes_sent = 0;
-    stream.access_logged = false;
-    stream.req_body_mode = req_head.body_mode;
-    stream.req_content_length = req_head.content_length;
-    stream.pool_idx = dec.pool_idx;
-    stream.target_idx = dec.target_idx;
-    stream.route_idx = dec.route_idx;
-    let _ = stream.pool_name.try_set(pool.name[..]);
-    let _ = stream.target_id.try_set(tid[..]);
-    let _ = stream.route_name.try_set(route.name[..]);
-    stream.disable_buffering = dec.disable_buffering;
-    stream.allow_retry_connect = dec.allow_retry_connect;
-    stream.max_retries = route.retry_idempotent_on_connect_fail;
-    stream.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
-    stream.max_body_bytes = route.max_body_bytes;
-    stream.req_start_ns = now_ns;
-    stream.deadline_ns = dataplane_internal::calc_deadline_ns(
-        now_ns, h2_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect),
-    );
-
-    let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
-        proxy::StreamBodyMode.RawTunnel
-    } else {
-        proxy::StreamBodyMode.FixedLength
-    };
-    stream.relay = proxy::relay_init(req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0);
-    guard h2_slab_append(
-        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
-        dec.upstream_head[..],
+    guard init_stream_common_from_decision(
+        w, snap, dec, stream, listener_idx, req_head, end_stream, now_ns,
     ) else {
-        stream.req_start_ns = 0;
-        close_h2_stream_slot(w, snap, stream_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns);
+        reset_h2_stream_slot(w, stream);
+        w.free_h2_streams.push(stream_idx);
         return -1, false;
     }
-    if dpi < dataplane::TARGET_INDEX_CAP && dti < dataplane::TARGET_INDEX_CAP {
+    let dpi = dec.pool_idx as i64;
+    let dti = dec.target_idx as i64;
+    if dpi >= 0 && dpi < dataplane::TARGET_INDEX_CAP &&
+       dti >= 0 && dti < dataplane::TARGET_INDEX_CAP {
         w.target_active_conns[dpi][dti] =
             core::add_sat_i64(w.target_active_conns[dpi][dti], 1) as i32;
         stream.counted_target_active = true;
@@ -102,7 +61,7 @@ fn init_h2_stream_from_decision(
 
 fn send_and_log_h2_local_status(
     w:         dataplane::WorkerRuntime&,
-    snap:      state::RuntimeSnapshot&,
+    snap:      const state::RuntimeSnapshot&,
     dec:       dataplane::CoreDecision&,
     conn_idx:  i32,
     stream_id: u32,
@@ -114,11 +73,11 @@ fn send_and_log_h2_local_status(
     pool_idx:  i32,
     err_code:  const u8[:],
     now_ns:    u64,
-) {
+) -> bool {
     var l_name: u8[..64] = [];
     var cip:    u8[..64] = [];
     let has_meta = capture_h2_conn_log_meta(w, snap, conn_idx, l_name, cip);
-    let ok = send_h2_local_status(w, snap, dec, conn_idx, stream_id, status, msg, now_ns);
+    let ok, ok_dr = send_h2_local_status(w, snap, dec, conn_idx, stream_id, status, msg);
     let b: u64 = if ok { dec.response_body.len as u64 } else { 0 };
     let ec = if ok { err_code } else { "h2_tx_err" };
     if has_meta {
@@ -127,17 +86,18 @@ fn send_and_log_h2_local_status(
             route_idx, pool_idx, b, ec, now_ns,
         );
     }
+    return ok_dr;
 }
 
 fn send_and_log_h2_local_decision(
     w:         dataplane::WorkerRuntime&,
-    snap:      state::RuntimeSnapshot&,
+    snap:      const state::RuntimeSnapshot&,
     dec:       dataplane::CoreDecision&,
     conn_idx:  i32,
     stream_id: u32,
     req_head:  const dataplane::ProxyRequestHead&,
     now_ns:    u64,
-) {
+) -> bool {
     if dec.status_code == rfc::STATUS_TOO_MANY_REQUESTS && dec.route_idx >= 0 {
         dataplane_internal::emit_slot_telemetry(
             w, dec.pool_idx, -1, now_ns, rfc::STATUS_TOO_MANY_REQUESTS,
@@ -152,7 +112,7 @@ fn send_and_log_h2_local_decision(
     let dec_p = dec.pool_idx;
     let dec_act = dec.action;
     let dec_blen = dec.response_body.len as u64;
-    let ok = send_h2_local_decision(w, snap, conn_idx, stream_id, dec, now_ns);
+    let ok, ok_dr = send_h2_local_decision(w, conn_idx, stream_id, dec);
     let ec = if ok { dataplane_internal::resolve_local_err_code(dec_act, dec_st) } else { "h2_tx_err" };
     if has_meta {
         emit_h2_head_access_log(
@@ -160,6 +120,64 @@ fn send_and_log_h2_local_decision(
             dec_st, dec_r, dec_p, if ok { dec_blen } else { 0 }, ec, now_ns,
         );
     }
+    return ok_dr;
+}
+
+fn eval_and_init_h2_stream(
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    dec:      dataplane::CoreDecision&,
+    conn_idx: i32,
+    ev:       const http2::H2EdgeEventView&,
+    now_ns:   u64,
+) -> i32, bool {
+    let ci: i64 = conn_idx;
+    guard ci >= 0 && ci < w.conns.len else { return -1, true; }
+    let slot .= w.conns[ci];
+    var req_head = dataplane::ProxyRequestHead { .. };
+    var req_arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(req_arena);
+    guard extract_h2_request_meta(
+        ev.headers, slot.client_ip[..], ev.end_stream, req_head, req_arena,
+    ) else {
+        let ok_dr = send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, "", "",
+            rfc::STATUS_BAD_REQUEST, "Bad Request", -1, -1, "bad_request", now_ns,
+        );
+        return -1, ok_dr;
+    }
+    let li: i64 = slot.listener_idx;
+    guard li >= 0 && li < snap.listeners.len else {
+        let ok_dr = send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1,
+            "listener_removed", now_ns,
+        );
+        return -1, ok_dr;
+    }
+    let _ = dataplane_internal::evaluate_request_core_spill(
+        snap, w.limiters, snap.listeners[li], req_head, req_arena, now_ns, dec,
+    );
+    if dec.action != dataplane::CoreAction.ForwardUpstream {
+        let ok_dr = send_and_log_h2_local_decision(
+            w, snap, dec, conn_idx, ev.stream_id, req_head, now_ns,
+        );
+        return -1, ok_dr;
+    }
+    let dec_r = dec.route_idx;
+    let dec_p = dec.pool_idx;
+    let sidx, ok_s = init_h2_stream_from_decision(
+        w, snap, dec, conn_idx, ev.stream_id, req_head, ev.end_stream, now_ns,
+    );
+    guard ok_s else {
+        let ok_dr = send_and_log_h2_local_status(
+            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", dec_r, dec_p,
+            "stream_limit", now_ns,
+        );
+        return -1, ok_dr;
+    }
+    return sidx, true;
 }
 
 fn handle_h2_request_head_event(
@@ -175,54 +193,22 @@ fn handle_h2_request_head_event(
     let slot .= w.conns[ci];
     if slot.h2_goaway_sent || snap.is_draining {
         let ec: const u8[:] = if snap.is_draining { "draining" } else { "goaway" };
-        send_and_log_h2_local_status(
+        if !send_and_log_h2_local_status(
             w, snap, dec, conn_idx, ev.stream_id, "", "",
             rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1, ec, now_ns,
-        );
+        ) {
+            close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
+        }
         return;
     }
-    var req_head = dataplane::ProxyRequestHead { .. };
-    var req_arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(req_arena);
-    guard extract_h2_request_meta(
-        ev.headers, slot.client_ip[..], ev.end_stream, req_head, req_arena,
-    ) else {
-        send_and_log_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, "", "",
-            rfc::STATUS_BAD_REQUEST, "Bad Request", -1, -1, "bad_request", now_ns,
-        );
+    let sidx, ok_dr = eval_and_init_h2_stream(w, snap, dec, conn_idx, ev, now_ns);
+    if !ok_dr {
+        close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
         return;
     }
-    let li: i64 = slot.listener_idx;
-    guard li >= 0 && li < snap.listeners.len else {
-        send_and_log_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
-            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1,
-            "listener_removed", now_ns,
-        );
-        return;
+    if sidx >= 0 {
+        begin_fresh_h2_stream_dial(w, snap, dec, sidx, now_ns);
     }
-    let _ = dataplane_internal::evaluate_request_core_spill(
-        snap, w.limiters, snap.listeners[li], req_head, req_arena, now_ns, dec,
-    );
-    if dec.action != dataplane::CoreAction.ForwardUpstream {
-        send_and_log_h2_local_decision(w, snap, dec, conn_idx, ev.stream_id, req_head, now_ns);
-        return;
-    }
-    let dec_r = dec.route_idx;
-    let dec_p = dec.pool_idx;
-    let sidx, ok_s = init_h2_stream_from_decision(
-        w, snap, dec, conn_idx, ev.stream_id, req_head, ev.end_stream, now_ns,
-    );
-    guard ok_s else {
-        send_and_log_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
-            rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", dec_r, dec_p,
-            "stream_limit", now_ns,
-        );
-        return;
-    }
-    begin_fresh_h2_stream_dial(w, snap, dec, sidx, now_ns);
 }
 
 fn handle_h2_request_data_event(
@@ -377,7 +363,7 @@ fn h2_stream_relay_resp_work(hs: const dataplane::H2StreamSlot&, tx_pressured: b
     if !hs.relay.resp_done && hs.upstream_rx.len > 0 && ring_free_space(hs.relay.u2c) > 0 {
         return true;
     }
-    if h2_stream_upstream_plaintext_drained(hs) && !hs.relay.resp_done { return true; }
+    if stream_upstream_plaintext_drained(hs) && !hs.relay.resp_done { return true; }
     let u2c_unread = hs.relay.u2c.read_pos < hs.relay.u2c.buf.len;
     return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || hs.relay.resp_done);
 }

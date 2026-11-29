@@ -33,31 +33,21 @@ fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[
     out.clear();
     let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
 
-    state_internal::append_prom_header(
-        out, "edge_node_info", "gauge", "Static node identity label for this goose-edge instance.",
+    out.append(
+        "# HELP edge_node_info Static node identity label for this goose-edge instance.\n# TYPE edge_node_info gauge\nedge_node_info{node_id=\"",
     );
-    out.append("edge_node_info{node_id=\"");
     state_internal::append_prom_label_val(st.node_id[..], out);
-    out.append("\"} 1\n");
-
-    state_internal::append_prom_header(
-        out, "edge_config_version", "gauge", "Monotonic coordinator configuration version.",
+    out.append(
+        "\"} 1\n# HELP edge_config_version Monotonic coordinator configuration version.\n# TYPE edge_config_version gauge\nedge_config_version ",
     );
-    out.append("edge_config_version ");
     st.config_version.format_u64_dec(out);
-    out.push('\n');
-
-    state_internal::append_prom_header(
-        out, "edge_uptime_seconds", "gauge", "Seconds since coordinator state initialized.",
+    out.append(
+        "\n# HELP edge_uptime_seconds Seconds since coordinator state initialized.\n# TYPE edge_uptime_seconds gauge\nedge_uptime_seconds ",
     );
-    out.append("edge_uptime_seconds ");
     uptime_sec.format_i64_dec(out);
-    out.push('\n');
-
-    state_internal::append_prom_header(
-        out, "edge_gateway_draining", "gauge", "Gateway global draining flag (1 = draining).",
+    out.append(
+        "\n# HELP edge_gateway_draining Gateway global draining flag (1 = draining).\n# TYPE edge_gateway_draining gauge\nedge_gateway_draining ",
     );
-    out.append("edge_gateway_draining ");
     out.push(if st.is_draining { '1' } else { '0' });
     out.push('\n');
 
@@ -66,11 +56,8 @@ fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[
     state_internal::append_prom_target_health_and_drain(st, out);
     state_internal::append_prom_target_conn_and_rtt(st, out);
 
-    state_internal::append_prom_header(
-        out,
-        "edge_cert_expiry_timestamp_seconds",
-        "gauge",
-        "Unix timestamp when each loaded TLS certificate expires.",
+    out.append(
+        "# HELP edge_cert_expiry_timestamp_seconds Unix timestamp when each loaded TLS certificate expires.\n# TYPE edge_cert_expiry_timestamp_seconds gauge\n",
     );
     for &meta in st.sni_certs {
         out.append("edge_cert_expiry_timestamp_seconds{domain=\"");

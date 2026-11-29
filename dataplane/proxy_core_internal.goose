@@ -124,7 +124,9 @@ fn emit_local_body_decision(
     retry_after_sec: u64,
     altsvc_val:      const u8[:] = "",
 ) {
-    http::reset_for_keep_alive(out_dec.response_headers);
+    if out_dec.response_headers.entries.len > 0 {
+        http::reset_for_keep_alive(out_dec.response_headers);
+    }
     http::set_header(out_dec.response_headers, "Content-Type", content_type);
     http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
     if retry_after_sec > 0 {
@@ -208,7 +210,9 @@ fn emit_redirect_decision(
     via_name:   const u8[:],
     altsvc_val: const u8[:] = "",
 ) {
-    http::reset_for_keep_alive(out_dec.response_headers);
+    if out_dec.response_headers.entries.len > 0 {
+        http::reset_for_keep_alive(out_dec.response_headers);
+    }
     http::set_header(out_dec.response_headers, "Location", location);
     http::set_header(out_dec.response_headers, "Cache-Control", "no-store");
     finalize_local_response(
@@ -403,21 +407,16 @@ fn build_retry_hash_key(
     }
 }
 
-fn resolve_route_hash_key(
-    pool:      const state::SnapshotPool&,
+fn needs_forwarded_header_synthesis(
     head:      const dataplane::ProxyRequestHead&,
     req_arena: const http::OverflowArena&,
-    hash_key:  u8[..256]&,
-) {
-    guard pool.cluster.policy == proxy::LbPolicy.ConsistentHash else { return; }
-    let _ = router::extract_hash_key(
-        pool.hash_key, head.client_ip[..], head.uri[..], head.headers, hash_key,
-    );
-    let has_spill = req_arena.spill_raw.len > 0 || req_arena.spill_entries.len > 0;
-    if hash_key.len == 0 && has_spill && pool.hash_key.kind == config::HashKeyKind.Header {
-        let hv = http::get_header_spill(head.headers, req_arena, pool.hash_key.param[..]);
-        let _ = hash_key.try_set(hv);
+) -> bool {
+    if !http::has_header_spill(head.headers, req_arena, "Host") && head.host.len > 0 {
+        return true;
     }
+    guard head.body_mode == proxy::StreamBodyMode.Chunked else { return false; }
+    return !http::has_header_spill(head.headers, req_arena, "transfer-encoding") &&
+        !http::has_header_spill(head.headers, req_arena, "content-length");
 }
 
 fn prepare_forwarded_headers(
@@ -437,6 +436,28 @@ fn prepare_forwarded_headers(
         return rfc::STATUS_BAD_REQUEST;
     }
     return 0;
+}
+
+fn prepare_proxy_head_with_synth_headers(
+    rp:            proxy::ReverseProxy&,
+    head:          const dataplane::ProxyRequestHead&,
+    req_arena:     const http::OverflowArena&,
+    rewritten_uri: const u8[:],
+    eff_scheme:    const u8[:],
+    hash_key:      const u8[:],
+    eff_now:       u64,
+    out_dec:       dataplane::CoreDecision&,
+) -> i32, i32 {
+    var fwd_headers = http::HeaderMap { .. };
+    var fwd_arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(fwd_arena);
+    let prep_err = prepare_forwarded_headers(head, req_arena, fwd_headers, fwd_arena);
+    guard prep_err == 0 else { return -1, prep_err; }
+    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
+        rp, head.method[..], rewritten_uri, fwd_headers, fwd_arena,
+        head.client_ip[..], eff_scheme, hash_key, out_dec.upstream_head, eff_now,
+    );
+    return if ok_prep && t_idx >= 0 { t_idx } else { -1 }, 0;
 }
 
 fn prepare_route_upstream(
@@ -460,15 +481,7 @@ fn prepare_route_upstream(
     }
 
     var hash_key: u8[..256] = [];
-    resolve_route_hash_key(pool, head, req_arena, hash_key);
-
-    var fwd_headers = http::HeaderMap { .. };
-    var fwd_arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(fwd_arena);
-    let prep_err = prepare_forwarded_headers(head, req_arena, fwd_headers, fwd_arena);
-    guard prep_err == 0 else {
-        return -1, prep_err;
-    }
+    build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, req_arena, hash_key);
 
     let allow_ws = rt.allow_websocket && head.is_ws_upgrade;
     var rp = proxy::ReverseProxy {
@@ -477,19 +490,20 @@ fn prepare_route_upstream(
         ..
     };
     mask_saturated_targets(rp.cluster, worker_cap);
-    let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
-        rp,
-        head.method[..],
-        rewritten_uri,
-        fwd_headers,
-        fwd_arena,
-        head.client_ip[..],
-        eff_scheme,
-        hash_key[..],
-        out_dec.upstream_head,
-        eff_now,
-    );
-    let chosen = if ok_prep && t_idx >= 0 { t_idx } else { -1 };
+    var chosen: i32 = -1;
+    if needs_forwarded_header_synthesis(head, req_arena) {
+        let s_idx, prep_err = prepare_proxy_head_with_synth_headers(
+            rp, head, req_arena, rewritten_uri, eff_scheme, hash_key[..], eff_now, out_dec,
+        );
+        guard prep_err == 0 else { return -1, prep_err; }
+        chosen = s_idx;
+    } else {
+        let t_idx, ok_prep = proxy::prepare_proxy_head_with_key_at_spill(
+            rp, head.method[..], rewritten_uri, head.headers, req_arena,
+            head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head, eff_now,
+        );
+        chosen = if ok_prep && t_idx >= 0 { t_idx } else { -1 };
+    }
     sync_selected_cluster_state(pool.cluster, rp.cluster, chosen);
 
     if chosen >= 0 {
@@ -698,8 +712,10 @@ fn evaluate_request_core_spill(
         );
         return true;
     }
+    let path, query, has_query = head.uri[..].split_once_byte('?');
     guard head.method.len > 0 &&
-        router::is_valid_match_uri(head.uri[..]) &&
+        path.len > 0 && path[0] == '/' &&
+        router_internal::validate_match_uri_parts(path, query, has_query) &&
         router::normalize_host_header(head.host[..], norm_host) else {
         emit_error_decision(
             out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0, altsvc,
@@ -711,8 +727,9 @@ fn evaluate_request_core_spill(
     }
 
     var r_match = router::RouteMatch { .. };
-    guard router::match_route(snap.routes[..], head.host[..], head.uri[..], r_match) &&
-        r_match.route_idx >= 0 && r_match.route_idx < snap.routes.len else {
+    guard router::match_route_validated(
+        snap.routes[..], norm_host[..], path, query, has_query, r_match,
+    ) && r_match.route_idx >= 0 && r_match.route_idx < snap.routes.len else {
         emit_error_decision(
             out_dec, rfc::STATUS_NOT_FOUND, "no matching route", head.keep_alive, via_name, 0, altsvc,
         );

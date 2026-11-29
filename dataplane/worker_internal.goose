@@ -57,58 +57,21 @@ fn remap_slot_snapshot_indices(
     }
     guard slot.pool_name.len > 0 else { return; };
 
-    let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
-    let new_ti = if new_pi >= 0 && new_pi < snap.pools.len {
-        find_snapshot_pool_target_idx(snap.pools[new_pi], slot.target_id[..])
-    } else {
-        -1
-    };
-    let new_ri = if slot.route_name.len > 0 {
-        find_snapshot_route_idx(snap, slot.route_name[..])
-    } else {
-        -1
-    };
-    let pi = new_pi as i64;
-    let ti = new_ti as i64;
-    var tgt_ok = false;
-    var tgt_unhealthy = false;
-    if pi >= 0 && pi < snap.pools.len {
-        let cl .= snap.pools[pi].cluster;
-        if ti >= 0 && ti < cl.targets.len {
-            tgt_ok = true;
-            tgt_unhealthy = !cl.targets[ti].is_healthy;
+    if slot.is_tcp_stream && slot.stage == dataplane::ConnStage.ConnectUpstream &&
+       !slot.upstream_wrote_any {
+        let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
+        let pi = new_pi as i64;
+        if pi >= 0 && pi < snap.pools.len {
+            let new_ti = find_snapshot_pool_target_idx(snap.pools[pi], slot.target_id[..]);
+            let cl .= snap.pools[pi].cluster;
+            let ti = new_ti as i64;
+            if ti < 0 || ti >= cl.targets.len || !cl.targets[ti].is_healthy {
+                abort_connecting_tcp_slot_for_reselect(w, slot, new_pi, new_ti);
+                return;
+            }
         }
     }
-    let tcp_reselect = slot.is_tcp_stream && pi >= 0 &&
-        slot.stage == dataplane::ConnStage.ConnectUpstream && !slot.upstream_wrote_any &&
-        (!tgt_ok || tgt_unhealthy);
-    if tcp_reselect {
-        abort_connecting_tcp_slot_for_reselect(w, slot, new_pi, new_ti);
-        return;
-    }
-    if new_pi < 0 || new_ti < 0 {
-        slot.indices_orphaned = true;
-        slot.counted_target_active = false;
-        slot.upstream_keep_alive = false;
-        slot.allow_retry_connect = false;
-        slot.pool_idx = -1;
-        slot.target_idx = -1;
-        slot.route_idx = -1;
-        return;
-    }
-
-    slot.indices_orphaned = false;
-    slot.pool_idx = new_pi;
-    slot.target_idx = new_ti;
-    slot.route_idx = new_ri;
-    if !slot.is_tcp_stream && new_ri < 0 {
-        slot.allow_retry_connect = false;
-    }
-    slot.tried_target_mask = core::shl_sat_u64(1, new_ti as u32) as u16;
-    if slot.counted_target_active && new_pi < dataplane::TARGET_INDEX_CAP && new_ti < dataplane::TARGET_INDEX_CAP {
-        let cur = w.target_active_conns[new_pi][new_ti];
-        w.target_active_conns[new_pi][new_ti] = core::add_sat_i64(cur, 1) as i32;
-    }
+    remap_slot_pool_target_indices(w, snap, slot, slot.is_tcp_stream);
 }
 
 fn remap_one_h2_stream(
@@ -117,47 +80,12 @@ fn remap_one_h2_stream(
     hs:   dataplane::H2StreamSlot&,
 ) {
     let ci = hs.conn_idx as i64;
-    if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
-        hs.listener_idx = w.conns[ci].listener_idx;
-    } else {
-        hs.listener_idx = -1;
-    }
-    guard hs.pool_name.len > 0 else { return; }
-
-    let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
-    let t_idx = if p_idx >= 0 && p_idx < snap.pools.len {
-        find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
+    hs.listener_idx = if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
+        w.conns[ci].listener_idx
     } else {
         -1
     };
-    let r_idx = if hs.route_name.len > 0 {
-        find_snapshot_route_idx(snap, hs.route_name[..])
-    } else {
-        -1
-    };
-    if p_idx < 0 || t_idx < 0 {
-        hs.pool_idx = -1;
-        hs.target_idx = -1;
-        hs.route_idx = -1;
-        hs.indices_orphaned = true;
-        hs.counted_target_active = false;
-        hs.upstream_keep_alive = false;
-        hs.allow_retry_connect = false;
-        return;
-    }
-
-    hs.indices_orphaned = false;
-    hs.pool_idx = p_idx;
-    hs.target_idx = t_idx;
-    hs.route_idx = r_idx;
-    if r_idx < 0 {
-        hs.allow_retry_connect = false;
-    }
-    hs.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
-    if hs.counted_target_active && p_idx < dataplane::TARGET_INDEX_CAP && t_idx < dataplane::TARGET_INDEX_CAP {
-        w.target_active_conns[p_idx][t_idx] =
-            core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
-    }
+    remap_slot_pool_target_indices(w, snap, hs, false);
 }
 
 fn h2_remap_streams_on_snapshot(w: dataplane::WorkerRuntime&, snap: const state::RuntimeSnapshot&) {

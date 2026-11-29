@@ -37,15 +37,13 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     }
 
     let first_colon = raw_host.index_of_byte(':');
-    let last_colon = raw_host.last_index_of_byte(':');
-    guard first_colon == last_colon else { return false; }
-
     var host_part = raw_host;
     if first_colon >= 0 && first_colon < raw_host.len {
-        host_part = raw_host[..first_colon];
-        guard router_internal::is_valid_port_str(raw_host[first_colon + 1..]) else {
+        let port_part = raw_host[first_colon + 1..];
+        guard !port_part.contains_byte(':') && router_internal::is_valid_port_str(port_part) else {
             return false;
         }
+        host_part = raw_host[..first_colon];
     }
 
     let trimmed_host, _ = host_part.strip_suffix(".");
@@ -108,6 +106,28 @@ fn is_valid_match_uri(uri: const u8[:]) -> bool {
     return router_internal::validate_match_uri_parts(path, query, has_query);
 }
 
+fn match_route_validated(
+    routes:    const config::RouteConfig[:],
+    norm_host: const u8[:],
+    path:      const u8[:],
+    query:     const u8[:],
+    has_query: bool,
+    out_match: RouteMatch&,
+) -> bool {
+    let best_idx = router_internal::select_best_route_idx(routes, norm_host, path);
+    guard best_idx >= 0 && best_idx < routes.len else { return false; }
+    let winner .= routes[best_idx];
+    guard rewrite_route_uri(
+        path, query, has_query, winner.strip_prefix[..], out_match.rewritten_uri,
+    ) else {
+        reset_route_match(out_match);
+        return false;
+    }
+    out_match.route_idx = best_idx as i32;
+    out_match.pool_idx = -1;
+    return true;
+}
+
 // Selects the highest-precedence matching route (exact host > wildcard `*.dom`
 // > `*`, then longest segment-aware `path_prefix`) and writes the rewritten
 // query-preserving URI into `out_match`. Leaves `out_match.pool_idx = -1`.
@@ -128,15 +148,5 @@ fn match_route(
 
     var norm_host: u8[..255] = [];
     guard normalize_host_header(host_hdr, norm_host) else { return false; }
-
-    let best_idx = router_internal::select_best_route_idx(routes, norm_host[..], path);
-    guard best_idx >= 0 && best_idx < routes.len else { return false; }
-    let winner .= routes[best_idx];
-    guard rewrite_route_uri(path, query, has_query, winner.strip_prefix[..], out_match.rewritten_uri) else {
-        reset_route_match(out_match);
-        return false;
-    }
-    out_match.route_idx = best_idx as i32;
-    out_match.pool_idx = -1;
-    return true;
+    return match_route_validated(routes, norm_host[..], path, query, has_query, out_match);
 }

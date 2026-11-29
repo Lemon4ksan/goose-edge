@@ -22,6 +22,7 @@ import .conn_fsm;
 import .conn_upstream_internal;
 import .conn_relay_internal;
 import .h2_slab_internal;
+import .stream_shared_internal;
 import .h2_slot_internal;
 import .h2_upstream_internal;
 import .h2_relay_internal;

@@ -191,24 +191,6 @@ fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
     }
 }
 
-inline fn append_prom_header(
-    out:         u8[>..]&,
-    metric_name: const u8[:],
-    metric_type: const u8[:],
-    help_text:   const u8[:],
-) {
-    out.append("# HELP ");
-    out.append(metric_name);
-    out.push(' ');
-    out.append(help_text);
-    out.push('\n');
-    out.append("# TYPE ");
-    out.append(metric_name);
-    out.push(' ');
-    out.append(metric_type);
-    out.push('\n');
-}
-
 inline fn append_prom_pool_u64(
     out:         u8[>..]&,
     metric_name: const u8[:],
@@ -295,16 +277,38 @@ inline fn append_prom_target_class_u64(
     out.push('\n');
 }
 
+inline fn each_pool_target_stat<F>(st: const state::CoordinatorState&) {
+    for &p in st.pools {
+        let cnt = min(p.target_ids.len, p.target_stats.len);
+        for j in cnt {
+            guard j < p.target_ids.len && j < p.target_stats.len else { break; }
+            let tid .= p.target_ids[j];
+            F(p.name[..], tid[..], p.target_stats[j]);
+        }
+    }
+}
+
+inline fn each_pool_cluster_target<F>(st: const state::CoordinatorState&) {
+    for &p in st.pools {
+        let cnt = min(p.cluster.targets.len, p.target_ids.len);
+        for j in cnt {
+            guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
+            let tid .= p.target_ids[j];
+            F(p.name[..], tid[..], p.cluster.targets[j]);
+        }
+    }
+}
+
 fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
-    append_prom_header(
-        out, "edge_pool_requests_total", "counter", "Total requests routed to each upstream pool.",
+    out.append(
+        "# HELP edge_pool_requests_total Total requests routed to each upstream pool.\n# TYPE edge_pool_requests_total counter\n",
     );
     for &p in st.pools {
         append_prom_pool_u64(out, "edge_pool_requests_total", p.name[..], p.stats.requests_total);
     }
 
-    append_prom_header(
-        out, "edge_pool_responses_total", "counter", "Total responses per upstream pool by status class.",
+    out.append(
+        "# HELP edge_pool_responses_total Total responses per upstream pool by status class.\n# TYPE edge_pool_responses_total counter\n",
     );
     for &p in st.pools {
         append_prom_pool_class_u64(out, "edge_pool_responses_total", p.name[..], "2xx", p.stats.status_2xx_total);
@@ -312,8 +316,8 @@ fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
         append_prom_pool_class_u64(out, "edge_pool_responses_total", p.name[..], "5xx", p.stats.status_5xx_total);
     }
 
-    append_prom_header(
-        out, "edge_pool_rate_limited_total", "counter", "Total rate-limited requests per upstream pool.",
+    out.append(
+        "# HELP edge_pool_rate_limited_total Total rate-limited requests per upstream pool.\n# TYPE edge_pool_rate_limited_total counter\n",
     );
     for &p in st.pools {
         append_prom_pool_u64(
@@ -323,102 +327,52 @@ fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
 }
 
 fn append_prom_target_counter_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
-    append_prom_header(
-        out, "edge_target_requests_total", "counter", "Total requests dispatched to each target.",
+    out.append(
+        "# HELP edge_target_requests_total Total requests dispatched to each target.\n# TYPE edge_target_requests_total counter\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.target_ids.len, p.target_stats.len);
-        for j in cnt {
-            guard j < p.target_ids.len && j < p.target_stats.len else { break; }
-            let tid .= p.target_ids[j];
-            append_prom_target_u64(
-                out,
-                "edge_target_requests_total",
-                p.name[..],
-                tid[..],
-                p.target_stats[j].requests_total,
-            );
-        }
-    }
-
-    append_prom_header(
-        out, "edge_target_responses_total", "counter", "Total responses per target by status class.",
+    each_pool_target_stat(st) { pname, tid, ts =>
+        append_prom_target_u64(out, "edge_target_requests_total", pname, tid, ts.requests_total);
+    };
+    out.append(
+        "# HELP edge_target_responses_total Total responses per target by status class.\n# TYPE edge_target_responses_total counter\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.target_ids.len, p.target_stats.len);
-        for j in cnt {
-            guard j < p.target_ids.len && j < p.target_stats.len else { break; }
-            let tid .= p.target_ids[j];
-            let ts .= p.target_stats[j];
-            append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid[..], "2xx", ts.status_2xx_total,
-            );
-            append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid[..], "4xx", ts.status_4xx_total,
-            );
-            append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid[..], "5xx", ts.status_5xx_total,
-            );
-        }
-    }
+    each_pool_target_stat(st) { pname, tid, ts =>
+        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "2xx", ts.status_2xx_total);
+        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "4xx", ts.status_4xx_total);
+        append_prom_target_class_u64(out, "edge_target_responses_total", pname, tid, "5xx", ts.status_5xx_total);
+    };
 }
 
 fn append_prom_target_health_and_drain(st: const state::CoordinatorState&, out: u8[>..]&) {
-    append_prom_header(
-        out, "edge_target_health", "gauge", "Target health state (1 = healthy, 0 = unhealthy).",
+    out.append(
+        "# HELP edge_target_health Target health state (1 = healthy, 0 = unhealthy).\n# TYPE edge_target_health gauge\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.cluster.targets.len, p.target_ids.len);
-        for j in cnt {
-            guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
-            let tid .= p.target_ids[j];
-            let h_val: i64 = if p.cluster.targets[j].is_healthy { 1 } else { 0 };
-            append_prom_target_i64(out, "edge_target_health", p.name[..], tid[..], h_val);
-        }
-    }
-
-    append_prom_header(
-        out, "edge_target_draining", "gauge", "Target drain state (1 = draining, 0 = active).",
+    each_pool_cluster_target(st) { pname, tid, tgt =>
+        append_prom_target_i64(
+            out, "edge_target_health", pname, tid, if tgt.is_healthy { 1 } else { 0 },
+        );
+    };
+    out.append(
+        "# HELP edge_target_draining Target drain state (1 = draining, 0 = active).\n# TYPE edge_target_draining gauge\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.cluster.targets.len, p.target_ids.len);
-        for j in cnt {
-            guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
-            let tid .= p.target_ids[j];
-            let d_val: i64 = if p.cluster.targets[j].draining { 1 } else { 0 };
-            append_prom_target_i64(out, "edge_target_draining", p.name[..], tid[..], d_val);
-        }
-    }
+    each_pool_cluster_target(st) { pname, tid, tgt =>
+        append_prom_target_i64(
+            out, "edge_target_draining", pname, tid, if tgt.draining { 1 } else { 0 },
+        );
+    };
 }
 
 fn append_prom_target_conn_and_rtt(st: const state::CoordinatorState&, out: u8[>..]&) {
-    append_prom_header(
-        out, "edge_target_active_conns", "gauge", "Current active connections to each upstream target.",
+    out.append(
+        "# HELP edge_target_active_conns Current active connections to each upstream target.\n# TYPE edge_target_active_conns gauge\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.target_ids.len, p.target_stats.len);
-        for j in cnt {
-            guard j < p.target_ids.len && j < p.target_stats.len else { break; }
-            let tid .= p.target_ids[j];
-            append_prom_target_i64(
-                out, "edge_target_active_conns", p.name[..], tid[..],
-                p.target_stats[j].active_conns,
-            );
-        }
-    }
-
-    append_prom_header(
-        out, "edge_target_rtt_us", "gauge", "Latest measured round-trip time in microseconds.",
+    each_pool_target_stat(st) { pname, tid, ts =>
+        append_prom_target_i64(out, "edge_target_active_conns", pname, tid, ts.active_conns);
+    };
+    out.append(
+        "# HELP edge_target_rtt_us Latest measured round-trip time in microseconds.\n# TYPE edge_target_rtt_us gauge\n",
     );
-    for &p in st.pools {
-        let cnt = min(p.target_ids.len, p.target_stats.len);
-        for j in cnt {
-            guard j < p.target_ids.len && j < p.target_stats.len else { break; }
-            let tid .= p.target_ids[j];
-            append_prom_target_u64(
-                out, "edge_target_rtt_us", p.name[..], tid[..],
-                p.target_stats[j].last_rtt_us,
-            );
-        }
-    }
+    each_pool_target_stat(st) { pname, tid, ts =>
+        append_prom_target_u64(out, "edge_target_rtt_us", pname, tid, ts.last_rtt_us);
+    };
 }

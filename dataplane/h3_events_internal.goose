@@ -11,6 +11,7 @@ import .proxy_core_internal;
 import .runtime_types;
 import .runtime_internal;
 import .h2_slab_internal;
+import .stream_shared_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
 
@@ -28,17 +29,7 @@ fn init_h3_stream_from_decision(
     now_ns:     u64,
 ) -> i32, bool {
     let ci = conn_slot as i64;
-    let dpi = dec.pool_idx as i64;
-    let dti = dec.target_idx as i64;
-    let dri = dec.route_idx as i64;
     guard ci >= 0 && ci < w.h3_conns.len else { return -1, false; }
-    guard dpi >= 0 && dpi < snap.pools.len && dri >= 0 && dri < snap.routes.len else {
-        return -1, false;
-    }
-    let pool .= snap.pools[dpi];
-    guard dti >= 0 && dti < pool.target_ids.len else { return -1, false; }
-    let tid .= pool.target_ids[dti];
-    let route .= snap.routes[dri];
     let conn_id = w.h3_conns[ci].conn_id;
     let listener_idx = w.h3_conns[ci].listener_idx;
     let s_idx, ok_s = alloc_h3_stream_slot(w);
@@ -48,49 +39,16 @@ fn init_h3_stream_from_decision(
     stream.ep_slot = ep_slot;
     stream.conn_id = conn_id;
     stream.stream_id = stream_id;
-    stream.listener_idx = listener_idx;
-    stream.stage = dataplane::H2StreamStage.ConnectUpstream;
-    stream.req_end_seen = end_stream;
-    stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
-    let _ = stream.req_method.try_set(req_head.method[..]);
-    dataplane_internal::set_bounded_log_str(stream.req_path, state::strip_query_for_access_log(req_head.uri[..]));
-    stream.bytes_sent = 0;
-    stream.access_logged = false;
-    stream.req_body_mode = req_head.body_mode;
-    stream.req_content_length = req_head.content_length;
-    stream.pool_idx = dec.pool_idx;
-    stream.target_idx = dec.target_idx;
-    stream.route_idx = dec.route_idx;
-    let _ = stream.pool_name.try_set(pool.name[..]);
-    let _ = stream.target_id.try_set(tid[..]);
-    let _ = stream.route_name.try_set(route.name[..]);
-    stream.disable_buffering = dec.disable_buffering;
-    stream.allow_retry_connect = dec.allow_retry_connect;
-    stream.max_retries = min(route.retry_idempotent_on_connect_fail, 255);
-    stream.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
-    stream.max_body_bytes = route.max_body_bytes;
-    stream.req_start_ns = now_ns;
-    stream.deadline_ns = dataplane_internal::calc_deadline_ns(
-        now_ns, h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect),
-    );
-
-    let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
-        proxy::StreamBodyMode.RawTunnel
-    } else {
-        proxy::StreamBodyMode.FixedLength
-    };
-    stream.relay = proxy::relay_init(req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0);
-    guard h2_slab_append(
-        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
-        dec.upstream_head[..],
+    guard init_stream_common_from_decision(
+        w, snap, dec, stream, listener_idx, req_head, end_stream, now_ns,
     ) else {
-        stream.req_start_ns = 0;
-        close_h3_stream_slot(w, snap, s_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns);
+        reset_h3_stream_slot(w, stream);
+        w.free_h3_streams.push(s_idx);
         return -1, false;
     }
     stream.h3_conn_slot = conn_slot;
-    if conn_slot < w.h3_conns.len {
-        w.h3_conns[conn_slot].active_streams += 1;
+    if ci < w.h3_conns.len {
+        w.h3_conns[ci].active_streams += 1;
     }
     stream.counted_target_active = true;
     add_h3_target_active(w, snap, dec.pool_idx, dec.target_idx, 1);
@@ -259,75 +217,75 @@ fn reject_h3_req_stream(
     close_h3_stream_slot(w, snap, s_idx, dataplane::UpstreamEndMode.AbortFailure, now_ns);
 }
 
+enum H3EvPostKind {
+    None,
+    CloseStream,
+    AbortStream,
+    Reject400,
+    Reject413,
+    CloseConn,
+}
+
+struct H3EvPostAction {
+    kind:      H3EvPostKind = H3EvPostKind.None,
+    stream_id: u64          = 0,
+    s_idx:     i32          = -1,
+    err_code:  u64          = 0,
+}
+
 fn queue_h3_req_data_slice(
-    w:         dataplane::WorkerRuntime&,
-    snap:      state::RuntimeSnapshot&,
-    ep_slot:   i32,
-    conn_slot: i32,
-    s_idx:     i32,
-    stream_id: u64,
-    data:      const u8[:],
-    now_ns:    u64,
-) -> bool {
-    guard data.len > 0 else { return true; }
+    w:     dataplane::WorkerRuntime&,
+    s_idx: i32,
+    data:  const u8[:],
+) -> H3EvPostKind {
+    guard data.len > 0 else { return H3EvPostKind.None; }
     let si: i64 = s_idx;
-    guard si >= 0 && si < w.h3_streams.len else { return false; }
+    guard si >= 0 && si < w.h3_streams.len else { return H3EvPostKind.None; }
     let stream .= w.h3_streams[si];
     let next_bytes = core::add_sat_i64(stream.req_body_bytes, data.len);
     if stream.max_body_bytes > 0 && next_bytes > stream.max_body_bytes {
-        reject_h3_req_stream(
-            w, snap, ep_slot, conn_slot, s_idx, stream_id, 413, "Payload Too Large", now_ns,
-        );
-        return false;
+        return H3EvPostKind.Reject413;
     }
     if stream.req_body_mode == proxy::StreamBodyMode.FixedLength &&
        next_bytes > stream.req_content_length {
-        reject_h3_req_stream(
-            w, snap, ep_slot, conn_slot, s_idx, stream_id,
-            rfc::STATUS_BAD_REQUEST, "Bad Request", now_ns,
-        );
-        return false;
+        return H3EvPostKind.Reject400;
     }
     guard h2_slab_append(
         w, stream.req_body_head_slab, stream.req_body_tail_slab,
         stream.req_body_bytes_queued, data,
     ) else {
-        close_h3_stream_slot(w, snap, s_idx, dataplane::UpstreamEndMode.AbortFailure, now_ns);
-        return false;
+        return H3EvPostKind.AbortStream;
     }
     stream.req_body_bytes = next_bytes;
-    return true;
+    return H3EvPostKind.None;
 }
 
 fn handle_h3_req_data_event(
     w:         dataplane::WorkerRuntime&,
-    snap:      state::RuntimeSnapshot&,
-    ep_slot:   i32,
     conn_slot: i32,
     ev:        const http3::H3EdgeEventView&,
-    now_ns:    u64,
-) -> bool {
+) -> H3EvPostAction {
     let s_idx = find_h3_stream_slot(w, conn_slot, ev.stream_id);
-    guard s_idx >= 0 else { return true; }
-    guard queue_h3_req_data_slice(
-        w, snap, ep_slot, conn_slot, s_idx, ev.stream_id, ev.data, now_ns,
-    ) else {
-        return true;
+    guard s_idx >= 0 else { return H3EvPostAction { .. }; }
+    let q_act = queue_h3_req_data_slice(w, s_idx, ev.data);
+    if q_act != H3EvPostKind.None {
+        return H3EvPostAction { kind: q_act, stream_id: ev.stream_id, s_idx: s_idx, .. };
     }
-    guard s_idx < w.h3_streams.len else { return true; }
+    guard s_idx < w.h3_streams.len else { return H3EvPostAction { .. }; }
     let stream .= w.h3_streams[s_idx];
     if ev.end_stream {
         if stream.req_body_mode == proxy::StreamBodyMode.FixedLength &&
            stream.req_body_bytes != stream.req_content_length {
-            reject_h3_req_stream(
-                w, snap, ep_slot, conn_slot, s_idx, ev.stream_id,
-                rfc::STATUS_BAD_REQUEST, "Bad Request", now_ns,
-            );
-            return true;
+            return H3EvPostAction {
+                kind:      H3EvPostKind.Reject400,
+                stream_id: ev.stream_id,
+                s_idx:     s_idx,
+                ..
+            };
         }
         stream.req_end_seen = true;
     }
-    return true;
+    return H3EvPostAction { .. };
 }
 
 fn dispatch_h3_session_event(
@@ -338,32 +296,55 @@ fn dispatch_h3_session_event(
     conn_slot: i32,
     ev:        const http3::H3EdgeEventView&,
     now_ns:    u64,
-) -> bool {
-    return match ev.kind {
-        None => true,
-        RequestHead => handle_h3_req_head_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns),
-        RequestData => handle_h3_req_data_event(w, snap, ep_slot, conn_slot, ev, now_ns),
-        RequestEnd => handle_h3_req_data_event(w, snap, ep_slot, conn_slot, ev, now_ns),
+) -> H3EvPostAction {
+    match ev.kind {
+        None => { return H3EvPostAction { .. }; },
+        RequestHead => {
+            let _ = handle_h3_req_head_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns);
+            return H3EvPostAction { .. };
+        },
+        RequestData => { return handle_h3_req_data_event(w, conn_slot, ev); },
+        RequestEnd => { return handle_h3_req_data_event(w, conn_slot, ev); },
         StreamReset => {
-            let s_idx = find_h3_stream_slot(w, conn_slot, ev.stream_id);
-            if s_idx >= 0 {
-                close_h3_stream_slot(w, snap, s_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns);
-            }
-            true
+            return H3EvPostAction {
+                kind:      H3EvPostKind.CloseStream,
+                stream_id: ev.stream_id,
+                ..
+            };
         },
         GoAway => {
             if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].in_use {
                 w.h3_conns[conn_slot].peer_goaway_seen = true;
             }
-            true
+            return H3EvPostAction { .. };
         },
         ProtocolError => {
-            close_h3_conn_and_streams(
-                w, snap, ep_slot, conn_slot, false, ev.error_code, "h3_protocol_error", now_ns,
-            );
-            false
+            return H3EvPostAction {
+                kind:     H3EvPostKind.CloseConn,
+                err_code: ev.error_code,
+                ..
+            };
         },
-    };
+    }
+}
+
+fn poll_one_h3_event(
+    w:         dataplane::WorkerRuntime&,
+    snap:      state::RuntimeSnapshot&,
+    dec:       dataplane::CoreDecision&,
+    ep_slot:   i32,
+    conn_slot: i32,
+    now_ns:    u64,
+) -> bool, H3EvPostAction {
+    guard conn_slot >= 0 && conn_slot < w.h3_conns.len &&
+        w.h3_conns[conn_slot].in_use && w.h3_conns[conn_slot].h3_opened else {
+        return false, H3EvPostAction { .. };
+    }
+    var ev = http3::H3EdgeEventView { .. };
+    guard http3::h3_edge_poll_event_view(w.h3_conns[conn_slot].h3_sess, ev) else {
+        return false, H3EvPostAction { .. };
+    }
+    return true, dispatch_h3_session_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns);
 }
 
 fn poll_and_dispatch_h3_events(
@@ -374,19 +355,46 @@ fn poll_and_dispatch_h3_events(
     conn_slot: i32,
     now_ns:    u64,
 ) {
-    var ev = http3::H3EdgeEventView { .. };
     var hit_limit = true;
     for _ in H3_MAX_EVENTS_PER_TICK {
-        guard conn_slot >= 0 && conn_slot < w.h3_conns.len &&
-            w.h3_conns[conn_slot].in_use && w.h3_conns[conn_slot].h3_opened else {
-            return;
-        }
-        if !http3::h3_edge_poll_event_view(w.h3_conns[conn_slot].h3_sess, ev) {
+        let polled, act = poll_one_h3_event(w, snap, dec, ep_slot, conn_slot, now_ns);
+        if !polled {
             hit_limit = false;
             break;
         }
-        guard dispatch_h3_session_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns) else {
-            return;
+        match act.kind {
+            None => {},
+            CloseStream => {
+                let s_idx = find_h3_stream_slot(w, conn_slot, act.stream_id);
+                if s_idx >= 0 {
+                    close_h3_stream_slot(
+                        w, snap, s_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns,
+                    );
+                }
+            },
+            AbortStream => {
+                close_h3_stream_slot(
+                    w, snap, act.s_idx, dataplane::UpstreamEndMode.AbortFailure, now_ns,
+                );
+            },
+            Reject400 => {
+                reject_h3_req_stream(
+                    w, snap, ep_slot, conn_slot, act.s_idx, act.stream_id,
+                    rfc::STATUS_BAD_REQUEST, "Bad Request", now_ns,
+                );
+            },
+            Reject413 => {
+                reject_h3_req_stream(
+                    w, snap, ep_slot, conn_slot, act.s_idx, act.stream_id,
+                    413, "Payload Too Large", now_ns,
+                );
+            },
+            CloseConn => {
+                close_h3_conn_and_streams(
+                    w, snap, ep_slot, conn_slot, false, act.err_code, "h3_protocol_error", now_ns,
+                );
+                return;
+            },
         }
     }
     if hit_limit && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
@@ -478,19 +486,31 @@ fn open_h3_conn_on_handshake(
     }
 }
 
+enum QuicEvPostKind {
+    None,
+    PollH3,
+    FeedFailClose,
+    StreamReset,
+    ConnClosed,
+}
+
+struct QuicEvPostAction {
+    kind:      QuicEvPostKind = QuicEvPostKind.None,
+    conn_id:   u64            = 0,
+    c_slot:    i32            = -1,
+    stream_id: u64            = 0,
+}
+
 fn handle_quic_stream_readable(
     w:       dataplane::WorkerRuntime&,
-    snap:    state::RuntimeSnapshot&,
-    dec:     dataplane::CoreDecision&,
     ep_slot: i32,
     ev:      const quic::QuicServerEvent&,
-    now_ns:  u64,
-) {
+) -> QuicEvPostAction {
     let c_slot = find_h3_conn_slot(w, ep_slot, ev.conn_id);
     guard ep_slot >= 0 && ep_slot < w.h3_listeners.len &&
         c_slot >= 0 && c_slot < w.h3_conns.len &&
         w.h3_conns[c_slot].in_use && w.h3_conns[c_slot].h3_opened else {
-        return;
+        return QuicEvPostAction { .. };
     }
     let l .= w.h3_listeners[ep_slot];
     let conn .= w.h3_conns[c_slot];
@@ -501,9 +521,9 @@ fn handle_quic_stream_readable(
     );
     guard nr >= 0 else {
         w.h3_wire_scratch.clear();
-        return;
+        return QuicEvPostAction { .. };
     }
-    if w.h3_wire_scratch.len == 0 && !fin { return; }
+    if w.h3_wire_scratch.len == 0 && !fin { return QuicEvPostAction { .. }; }
 
     let stype = ev.stream_id & rfc::QUIC_STREAM_TYPE_MASK;
     var ok_feed = true;
@@ -518,12 +538,9 @@ fn handle_quic_stream_readable(
     }
     w.h3_wire_scratch.clear();
     guard ok_feed else {
-        close_h3_conn_and_streams(
-            w, snap, ep_slot, c_slot, false, rfc::H3_ERR_GENERAL_PROTOCOL, "h3_feed", now_ns,
-        );
-        return;
+        return QuicEvPostAction { kind: QuicEvPostKind.FeedFailClose, c_slot: c_slot, .. };
     }
-    poll_and_dispatch_h3_events(w, snap, dec, ep_slot, c_slot, now_ns);
+    return QuicEvPostAction { kind: QuicEvPostKind.PollH3, c_slot: c_slot, .. };
 }
 
 fn handle_quic_stream_reset(
@@ -558,24 +575,41 @@ fn handle_quic_conn_closed(
     }
 }
 
-fn dispatch_one_quic_endpoint_event(
+fn poll_one_quic_event(
     w:       dataplane::WorkerRuntime&,
-    snap:    state::RuntimeSnapshot&,
-    dec:     dataplane::CoreDecision&,
+    snap:    const state::RuntimeSnapshot&,
     ep_slot: i32,
-    ev:      const quic::QuicServerEvent&,
     now_ns:  u64,
-) {
+) -> bool, QuicEvPostAction {
+    guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else {
+        return false, QuicEvPostAction { .. };
+    }
+    var ev = quic::QuicServerEvent { .. };
+    guard quic::quic_server_poll_event(w.h3_listeners[ep_slot].ep, ev) else {
+        return false, QuicEvPostAction { .. };
+    }
     match ev.kind {
         NeedSniCredentials => { handle_quic_need_sni(w, snap, ep_slot, ev); },
         HandshakeComplete => { open_h3_conn_on_handshake(w, snap, ep_slot, ev.conn_id, now_ns); },
-        StreamReadable => { handle_quic_stream_readable(w, snap, dec, ep_slot, ev, now_ns); },
+        StreamReadable => { return true, handle_quic_stream_readable(w, ep_slot, ev); },
         StreamReset => {
-            handle_quic_stream_reset(w, snap, ep_slot, ev.conn_id, ev.stream_id, now_ns);
+            return true, QuicEvPostAction {
+                kind:      QuicEvPostKind.StreamReset,
+                conn_id:   ev.conn_id,
+                stream_id: ev.stream_id,
+                ..
+            };
         },
-        ConnectionClosed => { handle_quic_conn_closed(w, snap, ep_slot, ev.conn_id, now_ns); },
+        ConnectionClosed => {
+            return true, QuicEvPostAction {
+                kind:    QuicEvPostKind.ConnClosed,
+                conn_id: ev.conn_id,
+                ..
+            };
+        },
         _ => {},
     }
+    return true, QuicEvPostAction { .. };
 }
 
 fn dispatch_quic_endpoint_events(
@@ -585,15 +619,27 @@ fn dispatch_quic_endpoint_events(
     ep_slot: i32,
     now_ns:  u64,
 ) {
-    var ev = quic::QuicServerEvent { .. };
     var hit_limit = true;
     for _ in H3_MAX_EVENTS_PER_TICK {
-        guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else { return; }
-        if !quic::quic_server_poll_event(w.h3_listeners[ep_slot].ep, ev) {
+        let polled, act = poll_one_quic_event(w, snap, ep_slot, now_ns);
+        if !polled {
             hit_limit = false;
             break;
         }
-        dispatch_one_quic_endpoint_event(w, snap, dec, ep_slot, ev, now_ns);
+        match act.kind {
+            None => {},
+            PollH3 => { poll_and_dispatch_h3_events(w, snap, dec, ep_slot, act.c_slot, now_ns); },
+            FeedFailClose => {
+                close_h3_conn_and_streams(
+                    w, snap, ep_slot, act.c_slot, false, rfc::H3_ERR_GENERAL_PROTOCOL,
+                    "h3_feed", now_ns,
+                );
+            },
+            StreamReset => {
+                handle_quic_stream_reset(w, snap, ep_slot, act.conn_id, act.stream_id, now_ns);
+            },
+            ConnClosed => { handle_quic_conn_closed(w, snap, ep_slot, act.conn_id, now_ns); },
+        }
     }
     if hit_limit && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
         w.h3_listeners[ep_slot].needs_step = true;

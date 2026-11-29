@@ -301,7 +301,6 @@ fn step_stage_read_client_head(
 
     slot.client_rx.compact_wire_buffer(body_off);
     slot.req_start_ns = now_ns;
-    dataplane::reset_core_decision(dec);
     guard li < snap.listeners.len else {
         enter_closing_stage(slot, now_ns);
         return;

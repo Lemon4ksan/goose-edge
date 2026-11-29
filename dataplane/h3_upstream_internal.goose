@@ -12,88 +12,12 @@ import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
 import .h2_slab_internal;
-import .h2_upstream_internal;
+import .stream_shared_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
 
 // ---- Upstream Dial, TLS, Send Head, Retry & Body Relay ------------------
-
-fn select_h3_retry_target(
-    w:      dataplane::WorkerRuntime&,
-    snap:   state::RuntimeSnapshot&,
-    stream: dataplane::H3StreamSlot&,
-) -> bool {
-    let pi: i64 = stream.pool_idx;
-    let ri: i64 = stream.route_idx;
-    guard !stream.indices_orphaned
-        && pi >= 0 && pi < snap.pools.len
-        && ri >= 0 && ri < snap.routes.len else {
-        return false;
-    }
-    let pool_cfg .= snap.pools[pi];
-    let route_cfg .= snap.routes[ri];
-    let worker_cap = dataplane_internal::calc_worker_target_cap(
-        pool_cfg.max_conns_per_target, snap.runtime.workers,
-    );
-    var sel_cluster = proxy::UpstreamCluster { .. };
-    guard dataplane_internal::init_masked_retry_cluster(
-        pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
-    ) else {
-        return false;
-    }
-
-    var raw:     u8[>..]  = [];
-    var m_buf:   u8[..16] = [];
-    var uri_buf: u8[>..]  = [];
-    var hdrs = http::HeaderMap { .. };
-    var arena = http::OverflowArena { .. };
-    defer {
-        core::secure_zeroize_slice(raw[..]);
-        raw.clear();
-        uri_buf.clear();
-        http::reset_overflow_arena(arena);
-    };
-    guard unpack_and_parse_slab_up_head(
-        w, stream.up_head_head_slab, raw, m_buf, uri_buf, hdrs, arena,
-    ) else {
-        return false;
-    }
-    var peer_ip: u8[..64] = [];
-    let hci = stream.h3_conn_slot as i64;
-    if hci >= 0 && hci < w.h3_conns.len && w.h3_conns[hci].in_use {
-        let conn .= w.h3_conns[hci];
-        let _ = peer_ip.try_set(conn.peer_ip[..]);
-    }
-    var hash_key: u8[..256] = [];
-    dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
-
-    let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
-    let ni = new_idx as i64;
-    guard ok_sel && ni >= 0 && ni < pool_cfg.cluster.targets.len && ni < pool_cfg.target_ids.len else {
-        return false;
-    }
-    stream.up_head_sent_off = 0;
-    guard commit_slab_retry_up_head(
-        w, pool_cfg.cluster.targets[ni], route_cfg.preserve_host,
-        m_buf[..], uri_buf[..], hdrs, arena,
-        stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
-    ) else {
-        proxy::release_upstream_connection(sel_cluster, new_idx);
-        return false;
-    }
-    guard pi >= 0 && pi < snap.pools.len else { return false; }
-    let pool_dst .= snap.pools[pi];
-    guard ni < pool_dst.target_ids.len else { return false; }
-    dataplane_internal::sync_selected_cluster_state(pool_dst.cluster, sel_cluster, new_idx);
-    stream.target_idx = new_idx;
-    let tid .= pool_dst.target_ids[ni];
-    let _ = stream.target_id.try_set(tid[..]);
-    stream.counted_target_active = true;
-    stream.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
-    add_h3_target_active(w, snap, stream.pool_idx, new_idx, 1);
-    return true;
-}
 
 fn handle_h3_stream_connect_failure(
     w:          dataplane::WorkerRuntime&,
@@ -121,12 +45,23 @@ fn handle_h3_stream_connect_failure(
     if can_retry {
         let live_after = dataplane::worker_live_target_conns(w, fail_pool, fail_tgt);
         stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
-        if select_h3_retry_target(w, snap, stream) {
+        var peer_ip: u8[..64] = [];
+        let hci = stream.h3_conn_slot as i64;
+        if hci >= 0 && hci < w.h3_conns.len && w.h3_conns[hci].in_use {
+            let conn .= w.h3_conns[hci];
+            let _ = peer_ip.try_set(conn.peer_ip[..]);
+        }
+        stream.up_head_sent_off = 0;
+        if select_slab_retry_target_common(
+            w, snap, stream, peer_ip[..], RetryActiveSyncMode.SyncSnapshot,
+        ) {
             dataplane_internal::emit_slot_telemetry(
                 w, fail_pool, fail_tgt, stream.req_start_ns, 0,
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
             );
-            let c_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect);
+            let c_ms = dataplane_internal::resolve_pool_timeout_ms(
+                snap, stream, dataplane::PoolTimeoutKind.Connect,
+            );
             stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, c_ms);
             stream.stage = dataplane::H2StreamStage.ConnectUpstream;
             return;
@@ -138,37 +73,6 @@ fn handle_h3_stream_connect_failure(
     );
 }
 
-fn finish_h3_stream_tcp_connect(
-    w:          dataplane::WorkerRuntime&,
-    snap:       state::RuntimeSnapshot&,
-    dec:        dataplane::CoreDecision&,
-    stream_idx: i32,
-    target:     const proxy::UpstreamTarget&,
-    write_ms:   u64,
-    now_ns:     u64,
-) {
-    let si: i64 = stream_idx;
-    guard si >= 0 && si < w.h3_streams.len else { return; }
-    let stream .= w.h3_streams[si];
-    stream.upstream_writable = false;
-    stream.upstream_use_tls = target.use_tls;
-    let eff_ms = if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS };
-    stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, eff_ms);
-    if target.use_tls {
-        let ep, ok_tls = dataplane_internal::open_client_tls_for_target(w, target);
-        guard ok_tls else {
-            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-            return;
-        }
-        stream.upstream_tls = ep;
-        stream.has_upstream_tls = true;
-        stream.stage = dataplane::H2StreamStage.UpstreamTlsHandshake;
-        step_h3_stream_upstream_tls(w, snap, dec, stream_idx, now_ns);
-    } else {
-        stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-    }
-}
-
 fn begin_fresh_h3_stream_dial(
     w:          dataplane::WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -178,49 +82,17 @@ fn begin_fresh_h3_stream_dial(
 ) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return; }
-    let stream .= w.h3_streams[si];
-    let pi = stream.pool_idx as i64;
-    let ti = stream.target_idx as i64;
-    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
+    let res = begin_fresh_stream_dial_common(w, snap, w.h3_streams[si], now_ns);
+    if res == StreamDialOutcome.BadTarget {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
         );
-        return;
-    }
-    let cl .= snap.pools[pi].cluster;
-    guard ti >= 0 && ti < cl.targets.len else {
-        fail_h3_stream_upstream(
-            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
-        );
-        return;
-    }
-    let target .= cl.targets[ti];
-    stream.upstream_use_tls = target.use_tls;
-    let write_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
-    let conn_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect);
-    let pooled_fd, pooled_cid, pool_hit = dataplane_internal::try_acquire_pooled_upstream(w, target, now_ns);
-    if pool_hit {
-        stream.upstream_fd = pooled_fd;
-        stream.upstream_pool_conn_id = pooled_cid;
-        stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
-        return;
-    }
-    var cstate: i32 = 0;
-    let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
-    if fd <= 0 || cstate < 0 {
+    } else if res == StreamDialOutcome.ConnectFail {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        return;
-    }
-    let _ = net::tcp_set_nonblocking(fd, true);
-    let _ = net::tcp_set_nodelay(fd, true);
-    stream.upstream_fd = fd;
-    stream.upstream_pool_conn_id = -1;
-    stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, conn_ms);
-    if cstate == 0 {
-        finish_h3_stream_tcp_connect(w, snap, dec, stream_idx, target, write_ms, now_ns);
+    } else if res == StreamDialOutcome.DialConnected && si < w.h3_streams.len &&
+              w.h3_streams[si].stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
+        step_h3_stream_upstream_tls(w, snap, dec, stream_idx, now_ns);
     }
 }
 
@@ -233,36 +105,17 @@ fn step_h3_stream_connect(
 ) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return; }
-    let stream .= w.h3_streams[si];
-    if stream.upstream_fd < 0 {
+    if w.h3_streams[si].upstream_fd < 0 {
         begin_fresh_h3_stream_dial(w, snap, dec, stream_idx, now_ns);
         return;
     }
-    guard !stream.upstream_hup else {
+    let st = step_stream_connect_common(w, snap, w.h3_streams[si], now_ns);
+    if st == StreamConnectStep.ConnectFail || st == StreamConnectStep.BadTarget {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        return;
+    } else if st == StreamConnectStep.Ready && si < w.h3_streams.len &&
+              w.h3_streams[si].stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
+        step_h3_stream_upstream_tls(w, snap, dec, stream_idx, now_ns);
     }
-    guard stream.upstream_writable else { return; }
-    let poll_rc = net::tcp_connect_poll(stream.upstream_fd);
-    if poll_rc < 0 {
-        handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        return;
-    }
-    guard poll_rc == 0 else { return; }
-    let pi = stream.pool_idx as i64;
-    let ti = stream.target_idx as i64;
-    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
-        handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        return;
-    }
-    let cl .= snap.pools[pi].cluster;
-    guard ti >= 0 && ti < cl.targets.len else {
-        handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        return;
-    }
-    let target .= cl.targets[ti];
-    let w_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
-    finish_h3_stream_tcp_connect(w, snap, dec, stream_idx, target, w_ms, now_ns);
 }
 
 fn step_h3_stream_upstream_tls(
@@ -277,31 +130,24 @@ fn step_h3_stream_upstream_tls(
     let stream .= w.h3_streams[si];
     for _ in 4 {
         let st = tls::tls_endpoint_step_handshake(stream.upstream_tls);
-        guard dataplane_internal::drain_tls_to_wire_buf(stream.upstream_tls, stream.upstream_tls_tx) else {
+        guard flush_stream_upstream_tls_tx(stream) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
-        guard dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, stream.upstream_tls_tx) else {
-            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-            return;
-        }
-        let ok_st = st == tls::TlsBackendStatus.Ok || st == tls::TlsBackendStatus.WantRead ||
-            st == tls::TlsBackendStatus.WantWrite;
-        guard ok_st else {
+        guard dataplane_internal::is_tls_rx_recoverable(st) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
         if tls::tls_endpoint_is_established(stream.upstream_tls) {
             stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-            let w_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
+            let w_ms = dataplane_internal::resolve_pool_timeout_ms(
+                snap, stream, dataplane::PoolTimeoutKind.Write,
+            );
             stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, w_ms);
             return;
         }
         let prev_len = stream.upstream_tls_rx.len;
-        guard dataplane_internal::pump_tls_side_rx(
-            stream.upstream_fd, stream.upstream_tls, stream.upstream_rx, stream.upstream_tls_rx,
-            stream.upstream_tls_tx, stream.upstream_eof, stream.upstream_tls_more_in,
-        ) else {
+        guard pump_stream_upstream_rx_common(stream) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
@@ -365,15 +211,7 @@ fn pump_h3_stream_tx_to_upstream(stream: dataplane::H3StreamSlot&) -> bool {
 fn pump_h3_stream_upstream_rx(stream: dataplane::H3StreamSlot&) -> bool {
     guard !stream.upstream_eof else { return true; }
     let prev_rx_len = stream.upstream_rx.len;
-    var ok = true;
-    if !stream.has_upstream_tls {
-        ok = dataplane_internal::pump_plain_side_rx(stream.upstream_fd, stream.upstream_rx, stream.upstream_eof);
-    } else {
-        ok = dataplane_internal::pump_tls_side_rx(
-            stream.upstream_fd, stream.upstream_tls, stream.upstream_rx, stream.upstream_tls_rx,
-            stream.upstream_tls_tx, stream.upstream_eof, stream.upstream_tls_more_in,
-        );
-    }
+    let ok = pump_stream_upstream_rx_common(stream);
     if ok && (stream.upstream_rx.len > prev_rx_len || stream.upstream_eof) {
         stream.resp_chunk_stalled = false;
     }
@@ -451,7 +289,9 @@ fn step_h3_stream_send_head(
         );
         stream.up_head_sent_off = 0;
         stream.stage = dataplane::H2StreamStage.RelayBody;
-        let r_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Read);
+        let r_ms = dataplane_internal::resolve_pool_timeout_ms(
+            snap, stream, dataplane::PoolTimeoutKind.Read,
+        );
         stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, r_ms);
     }
 }

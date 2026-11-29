@@ -10,6 +10,7 @@ import .types;
 import .runtime_types;
 import .runtime_internal;
 import .h2_slab_internal;
+import .stream_shared_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
@@ -243,7 +244,7 @@ fn h3_stream_resp_head_work(s: const dataplane::H3StreamSlot&) -> bool {
     guard !h3_stream_tx_pressured(s) else { return false; }
     if core::fast_find_crlfcrlf(s.upstream_rx[..]) >= 0 { return true; }
     if s.upstream_rx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
-    return h3_stream_upstream_plaintext_drained(s);
+    return stream_upstream_plaintext_drained(s);
 }
 
 fn h3_stream_dial_or_tls_work(s: const dataplane::H3StreamSlot&) -> bool {
@@ -286,7 +287,7 @@ fn h3_stream_resp_body_work(s: const dataplane::H3StreamSlot&, pressured: bool) 
        ring_free_space(s.relay.u2c) > 0 {
         return true;
     }
-    if !s.relay.resp_done && h3_stream_upstream_plaintext_drained(s) { return true; }
+    if !s.relay.resp_done && stream_upstream_plaintext_drained(s) { return true; }
     return !pressured && (proxy::incoming_slice(s.relay.u2c).len > 0 || s.relay.resp_done);
 }
 

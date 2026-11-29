@@ -30,11 +30,6 @@ const H2_TLS_HANDSHAKE_STEP_ITERS:   i64 = 6;
 const H2_MAX_HEADER_FRAMES_PER_HEAD: i64 = 6;
 const H2_CRLF_TERM_LEN:              i64 = 4;
 
-enum H2RespFinishPolicy {
-    EmptyBody,
-    StreamBody,
-}
-
 enum H2RxPressure {
     Normal,
     Backpressured,

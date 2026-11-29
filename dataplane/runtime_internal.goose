@@ -96,9 +96,9 @@ fn resolve_pool_timeout_ms_by_idx(
     return if raw > 0 { raw } else { dflt };
 }
 
-fn resolve_pool_timeout_ms(
+fn resolve_pool_timeout_ms<S>(
     snap: const state::RuntimeSnapshot&,
-    slot: const dataplane::ConnSlot&,
+    slot: const S&,
     kind: dataplane::PoolTimeoutKind,
 ) -> u64 {
     return resolve_pool_timeout_ms_by_idx(snap, slot.pool_idx, slot.indices_orphaned, kind);
@@ -120,7 +120,7 @@ fn slot_deregister_client(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     slot.client_interest = core::PollInterest.None;
 }
 
-fn slot_deregister_upstream(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
+fn slot_deregister_upstream<S>(w: dataplane::WorkerRuntime&, slot: S&) {
     if slot.upstream_registered && slot.upstream_fd >= 0 {
         let _ = net::deregister_socket(w.poller, slot.upstream_fd as i32);
     }
@@ -142,13 +142,14 @@ fn sync_pool_target_active_count(
     cl.targets[ti].active_conns = max(0, new_val);
 }
 
-fn release_slot_target_active(
+fn release_slot_target_active<S>(
     w:    dataplane::WorkerRuntime&,
     snap: state::RuntimeSnapshot&,
-    slot: dataplane::ConnSlot&,
+    slot: S&,
 ) {
     guard slot.counted_target_active else { return; };
     slot.counted_target_active = false;
+    guard !slot.indices_orphaned else { return; };
     let p_idx = slot.pool_idx;
     let t_idx = slot.target_idx;
     let pi = p_idx as i64;
@@ -161,10 +162,10 @@ fn release_slot_target_active(
     sync_pool_target_active_count(snap, p_idx, t_idx, nxt);
 }
 
-fn release_or_park_upstream_fd(
+fn release_or_park_upstream_fd<S>(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
+    slot:   S&,
     mode:   dataplane::UpstreamEndMode,
     now_ns: u64,
 ) {
@@ -214,10 +215,10 @@ fn release_or_park_upstream_fd(
     }
 }
 
-fn close_slot_upstream(
+fn close_slot_upstream<S>(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
+    slot:   S&,
     mode:   dataplane::UpstreamEndMode,
     now_ns: u64,
 ) {
@@ -231,17 +232,22 @@ fn close_slot_upstream(
         release_or_park_upstream_fd(w, snap, slot, mode, now_ns);
         slot.upstream_fd = -1;
     }
+    release_slot_target_active(w, snap, slot);
+    core::secure_zeroize_slice(slot.upstream_rx[..]);
+    core::secure_zeroize_slice(slot.upstream_tx[..]);
+    core::secure_zeroize_slice(slot.upstream_tls_rx[..]);
+    core::secure_zeroize_slice(slot.upstream_tls_tx[..]);
     slot.upstream_rx.clear();
     slot.upstream_tx.clear();
     slot.upstream_tls_rx.clear();
     slot.upstream_tls_tx.clear();
+    slot.upstream_tls = tls::TlsEndpoint { .. };
     slot.upstream_eof = false;
     slot.upstream_readable = false;
     slot.upstream_writable = false;
     slot.upstream_err = false;
     slot.upstream_hup = false;
     slot.upstream_tls_more_in = false;
-    release_slot_target_active(w, snap, slot);
 }
 
 fn emit_slot_telemetry(
@@ -472,7 +478,6 @@ fn reset_slot_request_state(slot: dataplane::ConnSlot&) {
 }
 
 fn reset_conn_slot_all(slot: dataplane::ConnSlot&) {
-    reset_slot_request_state(slot);
     core::secure_zeroize_slice(slot.client_rx[..]);
     core::secure_zeroize_slice(slot.client_tx[..]);
     core::secure_zeroize_slice(slot.client_tls_rx[..]);
@@ -481,49 +486,73 @@ fn reset_conn_slot_all(slot: dataplane::ConnSlot&) {
     core::secure_zeroize_slice(slot.upstream_tx[..]);
     core::secure_zeroize_slice(slot.upstream_tls_rx[..]);
     core::secure_zeroize_slice(slot.upstream_tls_tx[..]);
-    slot.in_use = false;
-    slot.stage = dataplane::ConnStage.Closing;
-    slot.listener_idx = -1;
-    slot.listener_name.clear();
-    slot.client_fd = -1;
-    slot.upstream_fd = -1;
-    slot.upstream_pool_conn_id = -1;
-    slot.has_client_tls = false;
-    slot.client_tls = tls::TlsEndpoint { .. };
-    slot.client_tls_more_in = false;
-    slot.has_upstream_tls = false;
-    slot.upstream_tls = tls::TlsEndpoint { .. };
-    slot.upstream_use_tls = false;
-    slot.client_registered = false;
-    slot.upstream_registered = false;
-    slot.client_interest = core::PollInterest.None;
-    slot.upstream_interest = core::PollInterest.None;
-    slot.client_readable = false;
-    slot.client_writable = false;
-    slot.client_err = false;
-    slot.client_hup = false;
-    slot.upstream_readable = false;
-    slot.upstream_writable = false;
-    slot.upstream_err = false;
-    slot.upstream_hup = false;
-    slot.client_eof = false;
-    slot.upstream_eof = false;
-    slot.client_rx.clear();
-    slot.client_tx.clear();
-    slot.client_tls_rx.clear();
-    slot.client_tls_tx.clear();
-    slot.upstream_rx.clear();
-    slot.upstream_tx.clear();
-    slot.upstream_tls_rx.clear();
-    slot.upstream_tls_tx.clear();
-    slot.client_ip.clear();
-    slot.h2_sess = http2::H2EdgeSession { .. };
-    slot.h2_goaway_sent = false;
-    slot.h2_needs_step = false;
-    slot.h2_tx_head_slab = -1;
-    slot.h2_tx_tail_slab = -1;
-    slot.h2_tx_bytes = 0;
-    slot.deadline_ns = 0;
+    slot = dataplane::ConnSlot { .. };
+}
+
+fn remap_slot_pool_target_indices<S>(
+    w:             dataplane::WorkerRuntime&,
+    snap:          const state::RuntimeSnapshot&,
+    slot:          S&,
+    is_tcp_stream: bool,
+) {
+    guard slot.pool_name.len > 0 else { return; }
+    let p_idx = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
+    let t_idx = if p_idx >= 0 && p_idx < snap.pools.len {
+        find_snapshot_pool_target_idx(snap.pools[p_idx], slot.target_id[..])
+    } else {
+        -1
+    };
+    let r_idx = if slot.route_name.len > 0 {
+        find_snapshot_route_idx(snap, slot.route_name[..])
+    } else {
+        -1
+    };
+    if p_idx < 0 || t_idx < 0 {
+        slot.pool_idx = -1;
+        slot.target_idx = -1;
+        slot.route_idx = -1;
+        slot.indices_orphaned = true;
+        slot.counted_target_active = false;
+        slot.upstream_keep_alive = false;
+        slot.allow_retry_connect = false;
+        slot.tried_target_mask = 0;
+        return;
+    }
+    slot.indices_orphaned = false;
+    slot.pool_idx = p_idx;
+    slot.target_idx = t_idx;
+    slot.route_idx = r_idx;
+    if !is_tcp_stream && r_idx < 0 {
+        slot.allow_retry_connect = false;
+    }
+    slot.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
+    if slot.counted_target_active && p_idx < dataplane::TARGET_INDEX_CAP &&
+       t_idx < dataplane::TARGET_INDEX_CAP {
+        w.target_active_conns[p_idx][t_idx] =
+            core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
+    }
+}
+
+fn record_stream_upstream_success(
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    p_idx:    i32,
+    t_idx:    i32,
+    orphaned: bool,
+    rstart:   u64,
+    sc:       i32,
+    now_ns:   u64,
+) {
+    let pi: i64 = p_idx;
+    let ti: i64 = t_idx;
+    guard !orphaned && pi >= 0 && pi < snap.pools.len else { return; }
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else { return; }
+    proxy::record_upstream_success(cl, t_idx);
+    let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
+    emit_slot_telemetry(
+        w, p_idx, t_idx, rstart, sc, dataplane::TelemetryOutcomeFlag.Normal, live_after, now_ns,
+    );
 }
 
 fn alloc_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
