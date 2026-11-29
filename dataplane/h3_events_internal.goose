@@ -27,23 +27,28 @@ fn init_h3_stream_from_decision(
     end_stream: bool,
     now_ns:     u64,
 ) -> i32, bool {
-    let ci:  i64 = conn_slot;
-    let dpi: i64 = dec.pool_idx;
-    let dti: i64 = dec.target_idx;
-    let dri: i64 = dec.route_idx;
+    let ci = conn_slot as i64;
+    let dpi = dec.pool_idx as i64;
+    let dti = dec.target_idx as i64;
+    let dri = dec.route_idx as i64;
     guard ci >= 0 && ci < w.h3_conns.len else { return -1, false; }
-    guard dpi >= 0 && dpi < snap.pools.len &&
-        dti >= 0 && dti < snap.pools[dpi].target_ids.len &&
-        dri >= 0 && dri < snap.routes.len else { return -1, false; }
+    guard dpi >= 0 && dpi < snap.pools.len && dri >= 0 && dri < snap.routes.len else {
+        return -1, false;
+    }
+    let pool .= snap.pools[dpi];
+    guard dti >= 0 && dti < pool.target_ids.len else { return -1, false; }
+    let tid .= pool.target_ids[dti];
+    let route .= snap.routes[dri];
+    let conn_id = w.h3_conns[ci].conn_id;
+    let listener_idx = w.h3_conns[ci].listener_idx;
     let s_idx, ok_s = alloc_h3_stream_slot(w);
-    let si: i64 = s_idx;
+    let si = s_idx as i64;
     guard ok_s && si >= 0 && si < w.h3_streams.len else { return -1, false; }
     let stream .= w.h3_streams[si];
-    let conn .= w.h3_conns[ci];
     stream.ep_slot = ep_slot;
-    stream.conn_id = conn.conn_id;
+    stream.conn_id = conn_id;
     stream.stream_id = stream_id;
-    stream.listener_idx = conn.listener_idx;
+    stream.listener_idx = listener_idx;
     stream.stage = dataplane::H2StreamStage.ConnectUpstream;
     stream.req_end_seen = end_stream;
     stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
@@ -56,14 +61,14 @@ fn init_h3_stream_from_decision(
     stream.pool_idx = dec.pool_idx;
     stream.target_idx = dec.target_idx;
     stream.route_idx = dec.route_idx;
-    let _ = stream.pool_name.try_set(snap.pools[dpi].name[..]);
-    let _ = stream.target_id.try_set(snap.pools[dpi].target_ids[dti][..]);
-    let _ = stream.route_name.try_set(snap.routes[dri].name[..]);
+    let _ = stream.pool_name.try_set(pool.name[..]);
+    let _ = stream.target_id.try_set(tid[..]);
+    let _ = stream.route_name.try_set(route.name[..]);
     stream.disable_buffering = dec.disable_buffering;
     stream.allow_retry_connect = dec.allow_retry_connect;
-    stream.max_retries = min(snap.routes[dri].retry_idempotent_on_connect_fail, 255);
+    stream.max_retries = min(route.retry_idempotent_on_connect_fail, 255);
     stream.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
-    stream.max_body_bytes = snap.routes[dri].max_body_bytes;
+    stream.max_body_bytes = route.max_body_bytes;
     stream.req_start_ns = now_ns;
     stream.deadline_ns = dataplane_internal::calc_deadline_ns(
         now_ns, h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect),
@@ -84,7 +89,9 @@ fn init_h3_stream_from_decision(
         return -1, false;
     }
     stream.h3_conn_slot = conn_slot;
-    conn.active_streams += 1;
+    if conn_slot < w.h3_conns.len {
+        w.h3_conns[conn_slot].active_streams += 1;
+    }
     stream.counted_target_active = true;
     add_h3_target_active(w, snap, dec.pool_idx, dec.target_idx, 1);
     return s_idx, true;
@@ -195,6 +202,7 @@ fn handle_h3_req_head_event(
     }
     let is_head = req_head.method[..] == "HEAD";
 
+    guard li >= 0 && li < snap.listeners.len else { return true; }
     let lcfg .= snap.listeners[li];
     let _ = dataplane_internal::evaluate_request_core_spill(
         snap, w.limiters, lcfg, req_head, req_arena, now_ns, dec,
@@ -245,7 +253,9 @@ fn reject_h3_req_stream(
     let extra_b: u64         = if !resp_sent && sent_n > 0 { sent_n as u64 } else { 0 };
     let ec:      const u8[:] = if status == 413 { "body_too_large" } else { "bad_request" };
     emit_h3_stream_access_log(w, snap, s, log_sc, extra_b, ec, now_ns);
-    http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, stream_id);
+    if ci < w.h3_conns.len {
+        http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, stream_id);
+    }
     close_h3_stream_slot(w, snap, s_idx, dataplane::UpstreamEndMode.AbortFailure, now_ns);
 }
 
@@ -298,15 +308,14 @@ fn handle_h3_req_data_event(
     now_ns:    u64,
 ) -> bool {
     let s_idx = find_h3_stream_slot(w, conn_slot, ev.stream_id);
-    let si: i64 = s_idx;
-    guard si >= 0 else { return true; }
+    guard s_idx >= 0 else { return true; }
     guard queue_h3_req_data_slice(
         w, snap, ep_slot, conn_slot, s_idx, ev.stream_id, ev.data, now_ns,
     ) else {
         return true;
     }
-    guard si < w.h3_streams.len else { return true; }
-    let stream .= w.h3_streams[si];
+    guard s_idx < w.h3_streams.len else { return true; }
+    let stream .= w.h3_streams[s_idx];
     if ev.end_stream {
         if stream.req_body_mode == proxy::StreamBodyMode.FixedLength &&
            stream.req_body_bytes != stream.req_content_length {
@@ -366,22 +375,22 @@ fn poll_and_dispatch_h3_events(
     now_ns:    u64,
 ) {
     var ev = http3::H3EdgeEventView { .. };
-    var count: i64 = 0;
-    let ci: i64 = conn_slot;
-    let ei: i64 = ep_slot;
-    while count < H3_MAX_EVENTS_PER_TICK {
-        guard ci >= 0 && ci < w.h3_conns.len &&
-            w.h3_conns[ci].in_use && w.h3_conns[ci].h3_opened else {
+    var hit_limit = true;
+    for _ in H3_MAX_EVENTS_PER_TICK {
+        guard conn_slot >= 0 && conn_slot < w.h3_conns.len &&
+            w.h3_conns[conn_slot].in_use && w.h3_conns[conn_slot].h3_opened else {
             return;
         }
-        guard http3::h3_edge_poll_event_view(w.h3_conns[ci].h3_sess, ev) else { break; }
+        if !http3::h3_edge_poll_event_view(w.h3_conns[conn_slot].h3_sess, ev) {
+            hit_limit = false;
+            break;
+        }
         guard dispatch_h3_session_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns) else {
             return;
         }
-        count += 1;
     }
-    if count == H3_MAX_EVENTS_PER_TICK && ei >= 0 && ei < w.h3_listeners.len {
-        w.h3_listeners[ei].needs_step = true;
+    if hit_limit && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
+        w.h3_listeners[ep_slot].needs_step = true;
     }
 }
 
@@ -477,15 +486,14 @@ fn handle_quic_stream_readable(
     ev:      const quic::QuicServerEvent&,
     now_ns:  u64,
 ) {
-    let ei: i64 = ep_slot;
     let c_slot = find_h3_conn_slot(w, ep_slot, ev.conn_id);
-    let ci: i64 = c_slot;
-    guard ei >= 0 && ei < w.h3_listeners.len && ci >= 0 && ci < w.h3_conns.len &&
-        w.h3_conns[ci].in_use && w.h3_conns[ci].h3_opened else {
+    guard ep_slot >= 0 && ep_slot < w.h3_listeners.len &&
+        c_slot >= 0 && c_slot < w.h3_conns.len &&
+        w.h3_conns[c_slot].in_use && w.h3_conns[c_slot].h3_opened else {
         return;
     }
-    let l .= w.h3_listeners[ei];
-    let conn .= w.h3_conns[ci];
+    let l .= w.h3_listeners[ep_slot];
+    let conn .= w.h3_conns[c_slot];
     w.h3_wire_scratch.clear();
     var fin = false;
     let nr = quic::quic_server_stream_read(
@@ -527,10 +535,9 @@ fn handle_quic_stream_reset(
     now_ns:    u64,
 ) {
     let c_slot = find_h3_conn_slot(w, ep_slot, conn_id);
-    let ci: i64 = c_slot;
-    guard ci >= 0 && ci < w.h3_conns.len && w.h3_conns[ci].in_use else { return; }
-    if w.h3_conns[ci].h3_opened {
-        http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, stream_id);
+    guard c_slot >= 0 && c_slot < w.h3_conns.len && w.h3_conns[c_slot].in_use else { return; }
+    if w.h3_conns[c_slot].h3_opened {
+        http3::h3_edge_reset_stream(w.h3_conns[c_slot].h3_sess, stream_id);
     }
     let s_idx = find_h3_stream_slot(w, c_slot, stream_id);
     if s_idx >= 0 {
@@ -579,15 +586,16 @@ fn dispatch_quic_endpoint_events(
     now_ns:  u64,
 ) {
     var ev = quic::QuicServerEvent { .. };
-    let ei: i64 = ep_slot;
-    guard ei >= 0 && ei < w.h3_listeners.len else { return; }
-    var count: i64 = 0;
-    while count < H3_MAX_EVENTS_PER_TICK &&
-          quic::quic_server_poll_event(w.h3_listeners[ei].ep, ev) {
+    var hit_limit = true;
+    for _ in H3_MAX_EVENTS_PER_TICK {
+        guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else { return; }
+        if !quic::quic_server_poll_event(w.h3_listeners[ep_slot].ep, ev) {
+            hit_limit = false;
+            break;
+        }
         dispatch_one_quic_endpoint_event(w, snap, dec, ep_slot, ev, now_ns);
-        count = core::add_sat_i64(count, 1);
     }
-    if count == H3_MAX_EVENTS_PER_TICK {
-        w.h3_listeners[ei].needs_step = true;
+    if hit_limit && ep_slot >= 0 && ep_slot < w.h3_listeners.len {
+        w.h3_listeners[ep_slot].needs_step = true;
     }
 }

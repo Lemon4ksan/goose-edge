@@ -33,7 +33,9 @@ fn select_h3_retry_target(
     }
     let pool_cfg .= snap.pools[pi];
     let route_cfg .= snap.routes[ri];
-    let worker_cap = dataplane_internal::calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
+    let worker_cap = dataplane_internal::calc_worker_target_cap(
+        pool_cfg.max_conns_per_target, snap.runtime.workers,
+    );
     var sel_cluster = proxy::UpstreamCluster { .. };
     guard dataplane_internal::init_masked_retry_cluster(
         pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
@@ -58,15 +60,16 @@ fn select_h3_retry_target(
         return false;
     }
     var peer_ip: u8[..64] = [];
-    let hci: i64 = stream.h3_conn_slot;
+    let hci = stream.h3_conn_slot as i64;
     if hci >= 0 && hci < w.h3_conns.len && w.h3_conns[hci].in_use {
-        let _ = peer_ip.try_set(w.h3_conns[hci].peer_ip[..]);
+        let conn .= w.h3_conns[hci];
+        let _ = peer_ip.try_set(conn.peer_ip[..]);
     }
     var hash_key: u8[..256] = [];
     dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
 
     let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
-    let ni: i64 = new_idx;
+    let ni = new_idx as i64;
     guard ok_sel && ni >= 0 && ni < pool_cfg.cluster.targets.len && ni < pool_cfg.target_ids.len else {
         return false;
     }
@@ -79,9 +82,13 @@ fn select_h3_retry_target(
         proxy::release_upstream_connection(sel_cluster, new_idx);
         return false;
     }
-    dataplane_internal::sync_selected_cluster_state(snap.pools[pi].cluster, sel_cluster, new_idx);
+    guard pi >= 0 && pi < snap.pools.len else { return false; }
+    let pool_dst .= snap.pools[pi];
+    guard ni < pool_dst.target_ids.len else { return false; }
+    dataplane_internal::sync_selected_cluster_state(pool_dst.cluster, sel_cluster, new_idx);
     stream.target_idx = new_idx;
-    let _ = stream.target_id.try_set(pool_cfg.target_ids[ni][..]);
+    let tid .= pool_dst.target_ids[ni];
+    let _ = stream.target_id.try_set(tid[..]);
     stream.counted_target_active = true;
     stream.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
     add_h3_target_active(w, snap, stream.pool_idx, new_idx, 1);
@@ -172,19 +179,24 @@ fn begin_fresh_h3_stream_dial(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return; }
     let stream .= w.h3_streams[si];
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
-    guard !stream.indices_orphaned
-        && pi >= 0 && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len else {
+    let pi = stream.pool_idx as i64;
+    let ti = stream.target_idx as i64;
+    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
         );
         return;
     }
-    let target .= snap.pools[pi].cluster.targets[ti];
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return;
+    }
+    let target .= cl.targets[ti];
     stream.upstream_use_tls = target.use_tls;
     let write_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
     let conn_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect);
@@ -237,16 +249,18 @@ fn step_h3_stream_connect(
         return;
     }
     guard poll_rc == 0 else { return; }
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
-    guard !stream.indices_orphaned
-        && pi >= 0 && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len else {
+    let pi = stream.pool_idx as i64;
+    let ti = stream.target_idx as i64;
+    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         return;
     }
-    let target .= snap.pools[pi].cluster.targets[ti];
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+        return;
+    }
+    let target .= cl.targets[ti];
     let w_ms = h3_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
     finish_h3_stream_tcp_connect(w, snap, dec, stream_idx, target, w_ms, now_ns);
 }
@@ -368,35 +382,37 @@ fn pump_h3_stream_upstream_rx(stream: dataplane::H3StreamSlot&) -> bool {
 
 fn copy_h3_up_head_chunk(
     chunk:  const u8[:],
-    skip:   i64&,
+    skip:   i64,
     stream: dataplane::H3StreamSlot&,
-) -> bool {
+) -> i64, bool {
+    guard skip >= 0 else { return skip, false; }
     if skip >= chunk.len {
-        skip -= chunk.len;
-        return true;
+        return skip - chunk.len, true;
     }
-    let free_sp = core::sub_sat_i64(stream.upstream_tx.cap, stream.upstream_tx.len);
-    guard free_sp > 0 else { return false; }
+    let free_sp = stream.upstream_tx.cap - stream.upstream_tx.len;
+    guard free_sp > 0 else { return skip, false; }
     let take = min(chunk.len - skip, free_sp);
-    guard stream.upstream_tx.try_append(chunk[skip..(skip + take)]) else { return false; }
+    let end = skip + take;
+    guard take > 0 && end >= skip && end <= chunk.len &&
+        stream.upstream_tx.try_append(chunk[skip..end]) else {
+        return skip, false;
+    }
     stream.up_head_sent_off = core::add_sat_i64(stream.up_head_sent_off, take);
-    skip = 0;
-    return true;
+    return 0, true;
 }
 
 fn copy_h3_up_head_to_tx(w: const dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) {
     var skip = stream.up_head_sent_off;
     var cur = stream.up_head_head_slab;
     while cur >= 0 {
-        let ci: i64 = cur;
-        guard ci < w.h2_slab_meta.len && ci < w.h2_slab_data.len else { break; }
-        let m .= w.h2_slab_meta[ci];
+        guard cur < w.h2_slab_meta.len && cur < w.h2_slab_data.len else { break; }
+        let m .= w.h2_slab_meta[cur];
         let h: i64 = m.head;
         let t: i64 = m.tail;
         if h >= 0 && t > h && t <= H2_SLAB_BYTES {
-            guard copy_h3_up_head_chunk(w.h2_slab_data[ci].bytes[h..t], skip, stream) else {
-                return;
-            }
+            let next_skip, ok = copy_h3_up_head_chunk(w.h2_slab_data[cur].bytes[h..t], skip, stream);
+            guard ok else { return; }
+            skip = next_skip;
         }
         cur = m.next;
     }
@@ -448,7 +464,7 @@ fn feed_h3_chunked_req_slice(
     var c_wire: u8[..24] = [];
     (payload.len as u64).format_u64_hex(c_wire, false);
     guard c_wire.try_append("\r\n") else { return -1; }
-    let need = core::add_sat_i64(c_wire.len, core::add_sat_i64(payload.len, 2));
+    let need = c_wire.len + payload.len + 2;
     guard free_sp >= need else { return 0; }
     let n1, o1 = proxy::relay_feed_client(stream.relay, c_wire[..]);
     let n2, o2 = proxy::relay_feed_client(stream.relay, payload);
@@ -457,14 +473,19 @@ fn feed_h3_chunked_req_slice(
     return 1;
 }
 
-fn feed_one_h3_req_body_chunk(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&, moved: bool&) -> i32 {
+fn feed_one_h3_req_body_chunk(
+    w:      dataplane::WorkerRuntime&,
+    stream: dataplane::H3StreamSlot&,
+    moved:  bool&,
+) -> i32 {
     let free_sp = ring_free_space(stream.relay.c2u);
     let is_chunked = stream.req_body_mode == proxy::StreamBodyMode.Chunked;
     let reserve = if is_chunked { H2_CHUNK_PREFIX_RESERVE } else { 0 };
     guard free_sp > reserve else { return 0; }
     let chunk = h2_slab_peek(w, stream.req_body_head_slab);
     guard chunk.len > 0 else { return 0; }
-    let take = min(chunk.len, core::sub_sat_i64(free_sp, reserve));
+    let take = min(chunk.len, free_sp - reserve);
+    guard take > 0 && take <= chunk.len else { return 0; }
     if is_chunked {
         let rc = feed_h3_chunked_req_slice(stream, chunk[..take], free_sp);
         guard rc > 0 else { return rc; }

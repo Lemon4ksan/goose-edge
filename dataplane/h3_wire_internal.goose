@@ -83,13 +83,16 @@ fn trigger_h3_conn_goaway(
     ep_slot:   i32,
     conn_slot: i32,
 ) {
-    guard ep_slot >= 0 && ep_slot < w.h3_listeners.len && w.h3_listeners[ep_slot].in_use else {
+    let ei = ep_slot as i64;
+    let ci = conn_slot as i64;
+    guard ei >= 0 && ei < w.h3_listeners.len && w.h3_listeners[ei].in_use else {
         return;
     }
-    guard conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].in_use else {
+    guard ci >= 0 && ci < w.h3_conns.len && w.h3_conns[ci].in_use else {
         return;
     }
-    let conn .= w.h3_conns[conn_slot];
+    let l .= w.h3_listeners[ei];
+    let conn .= w.h3_conns[ci];
     conn.draining = true;
     guard !conn.goaway_sent else { return; }
     var gw: u8[..32] = [];
@@ -98,7 +101,7 @@ fn trigger_h3_conn_goaway(
     guard conn.ctrl_tx.try_append(gw[..]) else { return; }
     conn.goaway_sent = true;
     let _ = flush_h3_uni_buf(
-        w.h3_listeners[ep_slot].ep, conn.conn_id, H3_CTRL_UNI_SID, conn.ctrl_tx, conn.ctrl_tx_off,
+        l.ep, conn.conn_id, H3_CTRL_UNI_SID, conn.ctrl_tx, conn.ctrl_tx_off,
     );
 }
 
@@ -250,8 +253,10 @@ fn send_h3_local_response(
             return fail_send_h3_local_response(w, conn.h3_sess, stream_id);
         }
     }
+    guard ei < w.h3_listeners.len else { return -1; }
+    let l .= w.h3_listeners[ei];
     let wn, ok_w = quic::quic_server_stream_write(
-        w.h3_listeners[ei].ep, conn.conn_id, stream_id, w.h3_wire_scratch[..], true,
+        l.ep, conn.conn_id, stream_id, w.h3_wire_scratch[..], true,
     );
     let sent_all = ok_w && wn == w.h3_wire_scratch.len;
     w.h3_wire_scratch.clear();
@@ -259,7 +264,7 @@ fn send_h3_local_response(
         http3::h3_edge_reset_stream(conn.h3_sess, stream_id);
         return -1;
     }
-    w.h3_listeners[ei].needs_step = true;
+    l.needs_step = true;
     return wn;
 }
 
@@ -330,18 +335,18 @@ fn finalize_h3_upstream_failure_response(
     let resp_sent = stream.resp_head_sent;
     let is_head = stream.req_method[..] == "HEAD";
     var sent_n: i64 = 0;
-    let ci: i64 = c_idx;
-    let ei: i64 = ep_slot;
-    let has_conn = ci >= 0 && ci < w.h3_conns.len &&
-        w.h3_conns[ci].in_use && w.h3_conns[ci].h3_opened;
-    if has_conn && !resp_sent {
-        if dec.response_headers.entries.len > 0 { dec.response_headers.clear(); }
-        sent_n = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
-        if sent_n >= 0 && ei >= 0 && ei < w.h3_listeners.len {
-            w.h3_listeners[ei].needs_step = true;
+    let ci = c_idx as i64;
+    let ei = ep_slot as i64;
+    if ci >= 0 && ci < w.h3_conns.len && w.h3_conns[ci].in_use && w.h3_conns[ci].h3_opened {
+        if !resp_sent {
+            if dec.response_headers.entries.len > 0 { dec.response_headers.clear(); }
+            sent_n = send_h3_local_status(w, snap, ep_slot, c_idx, sid, status_code, phrase, is_head);
+            if sent_n >= 0 && ei >= 0 && ei < w.h3_listeners.len {
+                w.h3_listeners[ei].needs_step = true;
+            }
+        } else {
+            http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, sid);
         }
-    } else if has_conn {
-        http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, sid);
     }
     let log_sc = if resp_sent { stream.last_resp_status } else { status_code };
     let extra_b: u64 = if !resp_sent && sent_n > 0 { sent_n as u64 } else { 0 };

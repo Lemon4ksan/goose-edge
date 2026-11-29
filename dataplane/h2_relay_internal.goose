@@ -17,8 +17,8 @@ import .h2_upstream_internal;
 // ---- H2 Stream Relay Body & Response Translation -------------------------
 
 fn ring_free_space(ring: const proxy::StreamRing&) -> i64 {
-    let unread = core::sub_sat_i64(ring.buf.len, ring.read_pos);
-    return core::sub_sat_i64(ring.buf.cap, unread);
+    let unread = max(0, ring.buf.len - ring.read_pos);
+    return max(0, ring.buf.cap - unread);
 }
 
 fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> i32 {
@@ -26,7 +26,8 @@ fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplan
     guard free_sp > H2_CHUNK_PREFIX_RESERVE else { return 0; }
     let raw = h2_slab_peek(w, stream.req_body_head_slab);
     guard raw.len > 0 else { return 0; }
-    let take = min(raw.len, core::sub_sat_i64(free_sp, H2_CHUNK_PREFIX_RESERVE));
+    let take = min(raw.len, free_sp - H2_CHUNK_PREFIX_RESERVE);
+    guard take > 0 && take <= raw.len else { return 0; }
     var framed: u8[..16384] = [];
     (take as u64).format_u64_hex(framed, false);
     guard framed.try_append("\r\n") && framed.try_append(raw[..take])
@@ -108,7 +109,10 @@ fn parse_h2_upstream_head(
         return if raw.len < H2_MAX_UPSTREAM_HEADER_BYTES { 0 } else { -1 };
     }
     let local_end = core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
-    guard local_end <= H2_MAX_UPSTREAM_HEADER_BYTES else { return -1; }
+    guard local_end >= 0 && local_end <= raw.len &&
+        local_end <= H2_MAX_UPSTREAM_HEADER_BYTES else {
+        return -1;
+    }
 
     var tmp_hdrs = http::HeaderMap { .. };
     var tmp_arena = http::OverflowArena { .. };
@@ -394,6 +398,7 @@ fn feed_one_h2_chunked_resp_slice(stream: dataplane::H2StreamSlot&, moved: bool&
     let free_sp = ring_free_space(stream.relay.u2c);
     guard free_sp > 0 else { return 0; }
     let take = min(stream.upstream_rx.len, free_sp);
+    guard take > 0 && take <= stream.upstream_rx.len else { return 0; }
     let st, cons, chunk = http_internal::chunk_fsm_feed(
         stream.resp_chunk_fsm, stream.upstream_rx[..take],
     );
@@ -434,12 +439,16 @@ fn feed_h2_stream_upstream_resp(stream: dataplane::H2StreamSlot&, moved: bool&) 
     return feed_h2_chunked_upstream_resp(stream, moved);
 }
 
-fn send_next_h2_resp_chunk(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&, stream: dataplane::H2StreamSlot&) -> i32 {
+fn send_next_h2_resp_chunk(
+    w:      dataplane::WorkerRuntime&,
+    slot:   dataplane::ConnSlot&,
+    stream: dataplane::H2StreamSlot&,
+) -> i32 {
     if h2_conn_has_tx_backpressure(slot) || stream.h2_send_window_stalled {
         return 0;
     }
     let slice = proxy::relay_drain_to_client(stream.relay);
-    let total_unread = core::sub_sat_i64(stream.relay.u2c.buf.len, stream.relay.u2c.read_pos);
+    let total_unread = max(0, stream.relay.u2c.buf.len - stream.relay.u2c.read_pos);
     let is_tail = stream.relay.resp_done && slice.len == total_unread;
     if slice.len == 0 && !is_tail { return 0; }
 
@@ -487,9 +496,11 @@ fn drain_relay_c2u_to_upstream_tx(stream: dataplane::H2StreamSlot&) -> bool {
     while stream.upstream_tx.len < stream.upstream_tx.cap {
         let to_up = proxy::relay_drain_to_upstream(stream.relay);
         guard to_up.len > 0 else { break; }
-        let rem_cap = core::sub_sat_i64(stream.upstream_tx.cap, stream.upstream_tx.len);
+        let rem_cap = stream.upstream_tx.cap - stream.upstream_tx.len;
         let take = min(to_up.len, rem_cap);
-        guard take > 0 && stream.upstream_tx.try_append(to_up[..take]) else { break; }
+        guard take > 0 && take <= to_up.len && stream.upstream_tx.try_append(to_up[..take]) else {
+            break;
+        }
         let _ = proxy::relay_advance_upstream(stream.relay, take);
         activity = true;
     }
@@ -652,8 +663,13 @@ fn step_h2_stream_relay_body(
         return;
     }
     if activity {
-        let kind = if stream.disable_buffering { dataplane::PoolTimeoutKind.Idle } else { dataplane::PoolTimeoutKind.Read };
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, h2_stream_resolve_timeout(snap, stream, kind));
+        let kind = if stream.disable_buffering {
+            dataplane::PoolTimeoutKind.Idle
+        } else {
+            dataplane::PoolTimeoutKind.Read
+        };
+        let to_ms = h2_stream_resolve_timeout(snap, stream, kind);
+        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
     }
 }
 

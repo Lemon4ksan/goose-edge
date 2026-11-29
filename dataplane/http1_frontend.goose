@@ -42,29 +42,33 @@ fn parse_http1_request_head(
         return loc_st;
     }
 
-    let head_end = core::add_sat_i64(start_off, core::add_sat_i64(hdr_rel, H1_CRLF_TERM_LEN));
+    let head_end = start_off + hdr_rel + H1_CRLF_TERM_LEN;
     guard start_off >= 0 && head_end >= start_off && head_end <= raw.len else {
         out_head.error_status = rfc::STATUS_BAD_REQUEST;
         return H1_PARSE_ERROR;
     }
-    var tmp = dataplane_internal::H1RequestParseTmp { .. };
+    var tmp = dataplane_internal::H1RequestLineTmp { .. };
     var tracker = http::HeaderPresenceTracker { .. };
-    guard dataplane_internal::parse_h1_tmp_block(raw[start_off..head_end], start_off, tmp, tracker) else {
+    guard dataplane_internal::parse_h1_head_into(
+        raw[start_off..head_end], start_off, tmp, out_head, tracker,
+    ) else {
+        reset_proxy_request_head(out_head);
         out_head.error_status = rfc::STATUS_BAD_REQUEST;
         return H1_PARSE_ERROR;
     }
     let ok_frame, body_mode, content_length = dataplane_internal::validate_h1_framing_headers(
-        tmp.headers, tracker.mask, tmp.is_http10, tracker.parsed_cl,
+        out_head.headers, tracker.mask, tmp.is_http10, tracker.parsed_cl,
     );
     guard ok_frame &&
         dataplane_internal::extract_validated_h1_host(
-            tmp.headers, tracker.mask, tmp.is_http10, out_head.host,
+            out_head.headers, tracker.mask, tmp.is_http10, out_head.host,
         ) else {
+            reset_proxy_request_head(out_head);
             out_head.error_status = rfc::STATUS_BAD_REQUEST;
             return H1_PARSE_ERROR;
         }
     let exp = dataplane_internal::validate_h1_expect_headers(
-        tmp.headers, tracker.mask, tmp.is_http10,
+        out_head.headers, tracker.mask, tmp.is_http10,
     );
     guard exp.ok else {
         reset_proxy_request_head(out_head);

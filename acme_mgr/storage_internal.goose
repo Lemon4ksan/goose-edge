@@ -92,21 +92,18 @@ fn encode_p256_pkcs8_pem(priv_key: const u8[32]&) -> u8[..512], bool {
     for i in 65 { der[73 + i] = pub65[i]; }
 
     core::base64_encode(der[..], b64);
-    guard b64.len == 184 else { return out_pem, false; }
+    let b64_s = b64[..];
+    guard b64_s.len == 184 else { return out_pem, false; }
 
     var committed = false;
     defer if !committed { core::secure_zeroize_slice(out_pem[..]); out_pem.clear(); };
-    guard out_pem.try_append("-----BEGIN PRIVATE KEY-----\n") else { return out_pem, false; }
-    var pos: i64 = 0;
-    while pos < b64.len {
-        let end = min(pos + 64, b64.len);
-        guard pos >= 0 && end >= pos && end <= b64.len else { return out_pem, false; }
-        guard out_pem.try_append(b64[pos..end]) && out_pem.try_push('\n') else {
-            return out_pem, false;
-        }
-        pos = end;
+    guard out_pem.try_append("-----BEGIN PRIVATE KEY-----\n") &&
+        out_pem.try_append(b64_s[0..64]) && out_pem.try_push('\n') &&
+        out_pem.try_append(b64_s[64..128]) && out_pem.try_push('\n') &&
+        out_pem.try_append(b64_s[128..184]) && out_pem.try_push('\n') &&
+        out_pem.try_append("-----END PRIVATE KEY-----\n") else {
+        return out_pem, false;
     }
-    guard out_pem.try_append("-----END PRIVATE KEY-----\n") else { return out_pem, false; }
     committed = true;
     return out_pem, true;
 }

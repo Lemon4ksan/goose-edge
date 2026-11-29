@@ -154,15 +154,16 @@ fn worker_accept_conn(
     guard fd > 0 else { return false; };
     let li: i64 = listener_idx;
     guard li >= 0 && li < snap.listeners.len else { return false; };
+    let lcfg .= snap.listeners[li];
     let cap_limit = min(snap.runtime.max_conns_per_worker, MAX_WORKER_CONN_SLOTS);
     guard w.active_conn_count < cap_limit else { return false; };
 
     let conn_idx, ok_alloc = dataplane_internal::alloc_conn_slot(w);
-    let ci: i64 = conn_idx;
+    let ci = conn_idx as i64;
     guard ok_alloc && ci >= 0 && ci < w.conns.len else { return false; };
     let slot .= w.conns[ci];
     slot.listener_idx = listener_idx;
-    let _ = slot.listener_name.try_set(snap.listeners[li].name[..]);
+    let _ = slot.listener_name.try_set(lcfg.name[..]);
     slot.client_fd = fd;
     let _ = net::tcp_set_nonblocking(fd, true);
     let _ = net::tcp_set_nodelay(fd, true);
@@ -170,12 +171,12 @@ fn worker_accept_conn(
         slot.client_ip.clear();
     }
 
-    if snap.listeners[li].protocol == config::ListenerProtocol.Tcp {
+    if lcfg.protocol == config::ListenerProtocol.Tcp {
         if !dataplane_internal::init_tcp_stream_accept_slot(snap, slot, listener_idx, now_ns) {
             dataplane_internal::release_aborted_accept_slot(w, conn_idx);
             return false;
         }
-    } else if snap.listeners[li].protocol == config::ListenerProtocol.Https {
+    } else if lcfg.protocol == config::ListenerProtocol.Https {
         let ep, ok_tls = dataplane_internal::open_server_tls_for_slot(snap, listener_idx);
         if !ok_tls {
             dataplane_internal::release_aborted_accept_slot(w, conn_idx);
@@ -230,23 +231,24 @@ fn worker_step_once(
 
     var stepped: i64 = 0;
     for i in w.conns.len {
+        guard i < w.conns.len else { break; }
         let cidx = i as i32;
         if w.conns[i].stage == ConnStage.H2Multiplex {
             if dataplane_internal::h2_slot_needs_step(w, cidx, w.conns[i], now_ns) {
                 dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
-                stepped = core::add_sat_i64(stepped, 1);
+                stepped += 1;
             }
             continue;
         }
         if dataplane_internal::slot_needs_step(w.conns[i], now_ns) {
             dataplane_internal::step_conn_slot(w, snap, dec, cidx, now_ns);
-            if w.conns[i].in_use && w.conns[i].stage == ConnStage.H2Multiplex {
+            if i < w.conns.len && w.conns[i].in_use && w.conns[i].stage == ConnStage.H2Multiplex {
                 dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
             }
-            stepped = core::add_sat_i64(stepped, 1);
+            stepped += 1;
         }
     }
-    stepped = core::add_sat_i64(stepped, dataplane_internal::h3_step_listeners(w, snap, dec, now_ns));
+    stepped += dataplane_internal::h3_step_listeners(w, snap, dec, now_ns);
     return stepped as i32;
 }
 

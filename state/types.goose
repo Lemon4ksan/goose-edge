@@ -288,6 +288,37 @@ fn find_snapshot_pool_index(snap: const RuntimeSnapshot&, pool_name: const u8[:]
     return -1;
 }
 
+// Extracts validated `(cert_pem, key_pem)` slices for `meta` from SNI arenas.
+//
+// Example:
+//   extract_sni_arena_creds(cert_arena, key_arena, meta) -> SniCredentials { .. }, true
+fn extract_sni_arena_creds(
+    cert_arena: const u8[:],
+    key_arena:  const u8[:],
+    meta:       const SniCertMeta&,
+) -> server::SniCredentials, bool {
+    let c_off = meta.cert_off;
+    let c_len = meta.cert_len;
+    let k_off = meta.key_off;
+    let k_len = meta.key_len;
+    guard c_off >= 0 && c_len > 0 && c_off <= cert_arena.len &&
+        c_len <= cert_arena.len - c_off &&
+        k_off >= 0 && k_len > 0 && k_off <= key_arena.len &&
+        k_len <= key_arena.len - k_off else {
+        return server::SniCredentials { .. }, false;
+    }
+    let c_end = c_off + c_len;
+    let k_end = k_off + k_len;
+    guard c_end >= c_off && c_end <= cert_arena.len &&
+        k_end >= k_off && k_end <= key_arena.len else {
+        return server::SniCredentials { .. }, false;
+    }
+    return server::SniCredentials {
+        cert_pem: cert_arena[c_off..c_end],
+        key_pem:  key_arena[k_off..k_end],
+    }, true;
+}
+
 // Resolves the default TLS certificate and key PEM pair configured on `listener_idx`.
 fn resolve_default_listener_cert(
     snap:         const RuntimeSnapshot&,
@@ -295,17 +326,9 @@ fn resolve_default_listener_cert(
 ) -> server::SniCredentials, bool {
     for &meta in snap.sni_certs {
         if meta.is_default && meta.listener_idx == listener_idx {
-            let c_end = core::add_sat_i64(meta.cert_off, meta.cert_len);
-            let k_end = core::add_sat_i64(meta.key_off, meta.key_len);
-            guard meta.cert_off >= 0 && meta.cert_len > 0 && c_end >= meta.cert_off &&
-                c_end <= snap.sni_cert_arena.len && meta.key_off >= 0 && meta.key_len > 0 &&
-                k_end >= meta.key_off && k_end <= snap.sni_key_arena.len else {
-                return server::SniCredentials { .. }, false;
-            }
-            return server::SniCredentials {
-                cert_pem: snap.sni_cert_arena[meta.cert_off..c_end],
-                key_pem:  snap.sni_key_arena[meta.key_off..k_end],
-            }, true;
+            return extract_sni_arena_creds(
+                snap.sni_cert_arena[..], snap.sni_key_arena[..], meta,
+            );
         }
     }
     return server::SniCredentials { .. }, false;

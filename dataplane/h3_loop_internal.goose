@@ -45,7 +45,7 @@ fn pump_h3_listener_rx(
     var peer_len: i32    = 0;
     var peer_pt:  u16    = 0;
     var rx_cnt:   i32    = 0;
-    while rx_cnt < H3_RX_DGRAM_BUDGET {
+    for _ in H3_RX_DGRAM_BUDGET {
         let nr = net::udp_recvfrom_dual(
             l.udp_fd, w.h3_udp_rx_buf[..], peer_ip[..], peer_len, peer_pt,
         );
@@ -90,7 +90,7 @@ fn pump_h3_listener_tx(w: dataplane::WorkerRuntime&, ep_slot: i32, now_ns: u64) 
     guard send_pending_h3_udp_pkt(l) else { return false; }
 
     var sent_cnt: i32 = 0;
-    while sent_cnt < H3_TX_DGRAM_BUDGET {
+    for _ in H3_TX_DGRAM_BUDGET {
         guard quic::quic_server_poll_transmit(
             l.ep, now_ns, l.tx_pkt, l.tx_peer_ip, l.tx_peer_port,
         ) else {
@@ -122,6 +122,7 @@ fn step_h3_conn_drain_and_uni(
     if snap.is_draining && !conn.goaway_sent {
         trigger_h3_conn_goaway(w, ep_slot, conn_slot);
     }
+    guard ei < w.h3_listeners.len else { return; }
     let _ = pump_h3_conn_uni_tx(w.h3_listeners[ei].ep, conn);
     if conn.draining && conn.active_streams == 0 {
         if conn.drain_close_at_ns == 0 {
@@ -166,10 +167,11 @@ fn step_h3_listener_streams(
 ) -> i64 {
     var work: i64 = 0;
     for si in w.h3_streams.len {
+        guard si < w.h3_streams.len else { break; }
         let s .= w.h3_streams[si];
         guard s.in_use && s.ep_slot == ep_slot else { continue; }
         step_one_h3_listener_stream(w, snap, dec, ep_slot, si as i32, now_ns);
-        work = core::add_sat_i64(work, 1);
+        work += 1;
     }
     return work;
 }
@@ -181,6 +183,7 @@ fn step_h3_listener_conns(
     now_ns:  u64,
 ) {
     for ci in w.h3_conns.len {
+        guard ci < w.h3_conns.len else { break; }
         if w.h3_conns[ci].in_use && w.h3_conns[ci].ep_slot == ep_slot {
             step_h3_conn_drain_and_uni(w, snap, ep_slot, ci as i32, now_ns);
         }
@@ -194,26 +197,25 @@ fn step_h3_listener(
     ep_slot: i32,
     now_ns:  u64,
 ) -> i64 {
-    let ei: i64 = ep_slot;
-    guard ei >= 0 && ei < w.h3_listeners.len else { return 0; }
-    let l .= w.h3_listeners[ei];
+    guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else { return 0; }
+    let l .= w.h3_listeners[ep_slot];
     guard l.in_use else { return 0; }
     l.needs_step = false;
     var work: i64 = 0;
 
     if pump_h3_listener_rx(w, snap, dec, ep_slot, now_ns) {
-        work = core::add_sat_i64(work, 1);
+        work += 1;
     }
     let q_dl = quic::quic_server_next_timeout_ns(l.ep);
     if q_dl > 0 && now_ns >= q_dl {
         quic::quic_server_on_timeout(l.ep, now_ns);
         dispatch_quic_endpoint_events(w, snap, dec, ep_slot, now_ns);
-        work = core::add_sat_i64(work, 1);
+        work += 1;
     }
-    work = core::add_sat_i64(work, step_h3_listener_streams(w, snap, dec, ep_slot, now_ns));
+    work += step_h3_listener_streams(w, snap, dec, ep_slot, now_ns);
     step_h3_listener_conns(w, snap, ep_slot, now_ns);
     if pump_h3_listener_tx(w, ep_slot, now_ns) {
-        work = core::add_sat_i64(work, 1);
+        work += 1;
     }
     l.udp_poll_ready = 0;
     h3_sync_listener_poll(w, ep_slot);
@@ -228,10 +230,9 @@ fn h3_step_listeners(
 ) -> i64 {
     var stepped: i64 = 0;
     for ei in w.h3_listeners.len {
+        guard ei < w.h3_listeners.len else { break; }
         if w.h3_listeners[ei].in_use {
-            stepped = core::add_sat_i64(
-                stepped, step_h3_listener(w, snap, dec, ei as i32, now_ns),
-            );
+            stepped += step_h3_listener(w, snap, dec, ei as i32, now_ns);
         }
     }
     return stepped;
@@ -259,8 +260,7 @@ fn h3_stream_dial_or_tls_work(s: const dataplane::H3StreamSlot&) -> bool {
         return false;
     }
     if s.stage == dataplane::H2StreamStage.SendUpstreamHead {
-        return core::sub_sat_i64(s.up_head_bytes, s.up_head_sent_off) > 0 &&
-            h3_stream_has_tx_headroom(s);
+        return s.up_head_sent_off < s.up_head_bytes && h3_stream_has_tx_headroom(s);
     }
     return false;
 }

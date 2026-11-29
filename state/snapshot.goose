@@ -56,31 +56,34 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
 }
 
 // Serializes `snap` into a self-contained binary payload for cross-thread SPSC transfer.
-// Clears and zeroizes temporary buffers on exit or failure.
+// Clears and zeroizes `out` on entry or failure.
 //
 // Example:
 //   encode_runtime_snapshot(snap, wire_out) -> true
 fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool {
     core::secure_zeroize_slice(out[..]);
     out.clear();
-    var b = core::builder_init();
-    defer core::secure_zeroize_slice(b.buf[..]);
+    var committed = false;
+    defer if !committed {
+        core::secure_zeroize_slice(out[..]);
+        out.clear();
+    };
 
-    guard state_internal::encode_snapshot_header_and_runtime(b, snap) else { return false; }
+    guard state_internal::encode_snapshot_header_and_runtime(out, snap) else { return false; }
 
-    b.put_u16(snap.listeners.len as! u16);
+    out.append_u16_be(snap.listeners.len as! u16);
     for &l in snap.listeners {
-        guard state_internal::encode_listener_cfg(b, l) else { return false; }
+        guard state_internal::encode_listener_cfg(out, l) else { return false; }
     }
 
-    b.put_u16(snap.pools.len as! u16);
+    out.append_u16_be(snap.pools.len as! u16);
     for &p in snap.pools {
-        guard state_internal::encode_snapshot_pool(b, p) else { return false; }
+        guard state_internal::encode_snapshot_pool(out, p) else { return false; }
     }
 
-    guard state_internal::encode_snapshot_routes_and_acme(b, snap) else { return false; }
-    guard state_internal::encode_snapshot_sni_certs(b, snap) else { return false; }
-    out.append(b.buf[..]);
+    guard state_internal::encode_snapshot_routes_and_acme(out, snap) else { return false; }
+    guard state_internal::encode_snapshot_sni_certs(out, snap) else { return false; }
+    committed = true;
     return true;
 }
 
@@ -94,14 +97,14 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     var committed = false;
     defer if !committed { zeroize_runtime_snapshot(out); };
 
-    var idx: i64 = 0;
-    guard state_internal::decode_snapshot_header_and_runtime(raw, idx, out) else { return false; }
-    guard state_internal::decode_snapshot_listeners(raw, idx, out) else { return false; }
-    guard state_internal::decode_snapshot_pools(raw, idx, out) else { return false; }
-    guard state_internal::decode_snapshot_routes(raw, idx, out) else { return false; }
-    guard state_internal::decode_snapshot_acme_challenges(raw, idx, out) else { return false; }
-    guard state_internal::decode_snapshot_sni_certs(raw, idx, out) else { return false; }
-    guard idx == raw.len else { return false; }
+    var c = core::cursor_from(raw);
+    guard state_internal::decode_snapshot_header_and_runtime(c, out) else { return false; }
+    guard state_internal::decode_snapshot_listeners(c, out) else { return false; }
+    guard state_internal::decode_snapshot_pools(c, out) else { return false; }
+    guard state_internal::decode_snapshot_routes(c, out) else { return false; }
+    guard state_internal::decode_snapshot_acme_challenges(c, out) else { return false; }
+    guard state_internal::decode_snapshot_sni_certs(c, out) else { return false; }
+    guard core::cursor_len(c) == 0 else { return false; }
     committed = true;
     return true;
 }

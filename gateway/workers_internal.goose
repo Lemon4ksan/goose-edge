@@ -64,7 +64,7 @@ fn count_pending_accept_fds(args: const WorkerArgs&) -> i32 {
     var pending: i64 = 0;
     for li in (config::MAX_LISTENERS as i64) {
         if li >= l_cnt { break; }
-        pending = core::add_sat_i64(pending, core::spsc_count(args.accept_rings[li]));
+        pending += core::spsc_count(args.accept_rings[li]);
     }
     return min(pending, 0x7FFFFFFF) as! i32;
 }
@@ -94,10 +94,9 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
            tls::tls_endpoint_pending_wire(slot.client_tls) == 0 {
             continue;
         }
-        total = core::add_sat_i64(total, 1) as i32;
+        total += 1;
     }
-    total = core::add_sat_i64(total, dataplane::count_inflight_h3_conns(w)) as i32;
-    return total;
+    return total + dataplane::count_inflight_h3_conns(w);
 }
 
 inline fn unpack_and_accept_conn(
@@ -123,8 +122,8 @@ inline fn accept_from_ring(
     max_pop: i64,
     now_ns:  u64,
 ) {
-    var packed: u64 = 0;
     for _ in max_pop {
+        var packed: u64 = 0;
         if !core::spsc_pop(ring, packed) { break; }
         unpack_and_accept_conn(w, snap, packed, now_ns);
     }
@@ -211,10 +210,11 @@ fn process_worker_coord_messages(
 
 fn drain_unused_accept_rings(args: const WorkerArgs&) {
     let l_cnt = min(args.num_listeners, config::MAX_LISTENERS as i32);
-    var packed: u64 = 0;
     for li in (config::MAX_LISTENERS as i64) {
         if li >= l_cnt { break; }
-        while core::spsc_pop(args.accept_rings[li], packed) {
+        while true {
+            var packed: u64 = 0;
+            if !core::spsc_pop(args.accept_rings[li], packed) { break; }
             let cfd = (packed & FD_PACK_MASK) as i64;
             if cfd > 0 { net::tcp_close(cfd); }
         }

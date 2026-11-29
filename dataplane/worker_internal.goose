@@ -58,9 +58,8 @@ fn remap_slot_snapshot_indices(
     guard slot.pool_name.len > 0 else { return; };
 
     let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
-    let pi_i: i64 = new_pi;
-    let new_ti = if pi_i >= 0 && pi_i < snap.pools.len {
-        find_snapshot_pool_target_idx(snap.pools[pi_i], slot.target_id[..])
+    let new_ti = if new_pi >= 0 && new_pi < snap.pools.len {
+        find_snapshot_pool_target_idx(snap.pools[new_pi], slot.target_id[..])
     } else {
         -1
     };
@@ -69,11 +68,18 @@ fn remap_slot_snapshot_indices(
     } else {
         -1
     };
-    let ti_i: i64 = new_ti;
-    let tgt_ok = pi_i >= 0 && pi_i < snap.pools.len &&
-        ti_i >= 0 && ti_i < snap.pools[pi_i].cluster.targets.len;
-    let tgt_unhealthy = tgt_ok && !snap.pools[pi_i].cluster.targets[ti_i].is_healthy;
-    let tcp_reselect = slot.is_tcp_stream && pi_i >= 0 &&
+    let pi = new_pi as i64;
+    let ti = new_ti as i64;
+    var tgt_ok = false;
+    var tgt_unhealthy = false;
+    if pi >= 0 && pi < snap.pools.len {
+        let cl .= snap.pools[pi].cluster;
+        if ti >= 0 && ti < cl.targets.len {
+            tgt_ok = true;
+            tgt_unhealthy = !cl.targets[ti].is_healthy;
+        }
+    }
+    let tcp_reselect = slot.is_tcp_stream && pi >= 0 &&
         slot.stage == dataplane::ConnStage.ConnectUpstream && !slot.upstream_wrote_any &&
         (!tgt_ok || tgt_unhealthy);
     if tcp_reselect {
@@ -110,18 +116,17 @@ fn remap_one_h2_stream(
     snap: const state::RuntimeSnapshot&,
     hs:   dataplane::H2StreamSlot&,
 ) {
-    let ci_i: i64 = hs.conn_idx;
-    if ci_i >= 0 && ci_i < w.conns.len && w.conns[ci_i].in_use {
-        hs.listener_idx = w.conns[ci_i].listener_idx;
+    let ci = hs.conn_idx as i64;
+    if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
+        hs.listener_idx = w.conns[ci].listener_idx;
     } else {
         hs.listener_idx = -1;
     }
     guard hs.pool_name.len > 0 else { return; }
 
     let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
-    let pi_i: i64 = p_idx;
-    let t_idx = if pi_i >= 0 && pi_i < snap.pools.len {
-        find_snapshot_pool_target_idx(snap.pools[pi_i], hs.target_id[..])
+    let t_idx = if p_idx >= 0 && p_idx < snap.pools.len {
+        find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
     } else {
         -1
     };
@@ -209,6 +214,7 @@ fn dispatch_poller_ready_events(
     let n = min(count as i64, events.len);
     guard n >= 0 && n <= events.len else { return; }
     for ei in n {
+        guard ei < events.len else { break; }
         dispatch_one_poller_event(w, events[ei]);
     }
 }

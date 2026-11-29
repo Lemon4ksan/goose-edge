@@ -158,10 +158,11 @@ fn alloc_h3_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         let last = w.free_h3_streams.len - 1;
         let idx = w.free_h3_streams[last];
         w.free_h3_streams.resize(last);
-        let si: i64 = idx;
+        let si = idx as i64;
         guard si >= 0 && si < w.h3_streams.len else { return -1, false; }
-        reset_h3_stream_slot(w, w.h3_streams[si]);
-        w.h3_streams[si].in_use = true;
+        let s .= w.h3_streams[si];
+        reset_h3_stream_slot(w, s);
+        s.in_use = true;
         return idx, true;
     }
     let idx = w.h3_streams.len as i32;
@@ -266,21 +267,24 @@ fn release_or_park_h3_stream_fd(
         stream.upstream_pool_conn_id = -1;
         return;
     }
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
+    let pi = stream.pool_idx as i64;
+    let ti = stream.target_idx as i64;
     guard mode == dataplane::UpstreamEndMode.ReleaseToPool
         && !stream.indices_orphaned
         && !stream.upstream_use_tls
         && !stream.has_upstream_tls
         && pi >= 0
-        && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len else {
+        && pi < snap.pools.len else {
         net::tcp_close(stream.upstream_fd);
         return;
     }
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        net::tcp_close(stream.upstream_fd);
+        return;
+    }
+    let key = proxy_internal::build_upstream_pool_key(cl.targets[ti]);
     let _ = net::reclaim_idle_origin_groups(w.upstream_pool);
-    let key = proxy_internal::build_upstream_pool_key(snap.pools[pi].cluster.targets[ti]);
     let cid = net::register_connection(
         w.upstream_pool,
         key,
@@ -439,13 +443,13 @@ fn close_all_h3_streams_for_conn(
     conn_slot: i32,
     now_ns:    u64,
 ) {
-    let ci: i64 = conn_slot;
     for i in w.h3_streams.len {
+        guard i < w.h3_streams.len else { break; }
         let s .= w.h3_streams[i];
         if s.in_use && s.h3_conn_slot == conn_slot {
             if s.ep_slot >= 0 && s.ep_slot < w.h3_listeners.len &&
-               ci >= 0 && ci < w.h3_conns.len && w.h3_conns[ci].h3_opened {
-                http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, s.stream_id);
+               conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
+                http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, s.stream_id);
             }
             close_h3_stream_slot(w, snap, i as i32, dataplane::UpstreamEndMode.CloseSocket, now_ns);
         }
@@ -474,8 +478,9 @@ fn close_h3_conn_and_streams(
         conn.h3_opened = false;
     }
     if !skip_quic_close && ei >= 0 && ei < w.h3_listeners.len && w.h3_listeners[ei].in_use {
-        quic::quic_server_close_conn(w.h3_listeners[ei].ep, cid, app_err, reason);
-        w.h3_listeners[ei].needs_step = true;
+        let l .= w.h3_listeners[ei];
+        quic::quic_server_close_conn(l.ep, cid, app_err, reason);
+        l.needs_step = true;
     }
     conn = dataplane::H3ConnSlot { .. };
     if w.h3_active_conn_count > 0 { w.h3_active_conn_count -= 1; }
@@ -493,6 +498,7 @@ fn close_h3_listener_slot(
     let l .= w.h3_listeners[ep_slot];
     guard l.in_use else { return; }
     for ci in w.h3_conns.len {
+        guard ci < w.h3_conns.len else { break; }
         if w.h3_conns[ci].in_use && w.h3_conns[ci].ep_slot == ep_slot {
             close_h3_conn_and_streams(
                 w, snap, ep_slot, ci as i32, false, close_err, close_reason, 0,
@@ -524,6 +530,7 @@ fn h3_close_all_listeners(w: dataplane::WorkerRuntime&, empty_snap: state::Runti
         if w.h3_streams[si].in_use {
             close_h3_stream_slot(w, empty_snap, si as i32, dataplane::UpstreamEndMode.CloseSocket, 0);
         }
+        guard si < w.h3_streams.len else { break; }
         reset_h3_stream_slot(w, w.h3_streams[si]);
     }
     core::secure_zeroize_slice(w.h3_udp_rx_buf[..]);
@@ -539,13 +546,13 @@ fn h3_close_all_listeners(w: dataplane::WorkerRuntime&, empty_snap: state::Runti
 
 fn h3_reconcile_listeners_on_snapshot(w: dataplane::WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     for ei in w.h3_listeners.len {
+        guard ei < w.h3_listeners.len else { break; }
         let l .= w.h3_listeners[ei];
         guard l.in_use else { continue; }
         let new_li = dataplane_internal::find_snapshot_listener_idx(snap, l.listener_name[..]);
-        let nli: i64 = new_li;
-        let valid = nli >= 0 && nli < snap.listeners.len &&
-            snap.listeners[nli].protocol == config::ListenerProtocol.Https &&
-            snap.listeners[nli].enable_h3;
+        let valid = new_li >= 0 && new_li < snap.listeners.len &&
+            snap.listeners[new_li].protocol == config::ListenerProtocol.Https &&
+            snap.listeners[new_li].enable_h3;
         if !valid {
             close_h3_listener_slot(w, snap, ei as i32, rfc::H3_ERR_NO_ERROR, "listener_removed");
             continue;
@@ -564,7 +571,7 @@ fn remap_one_h3_stream(
     snap: const state::RuntimeSnapshot&,
     hs:   dataplane::H3StreamSlot&,
 ) {
-    let hci: i64 = hs.h3_conn_slot;
+    let hci = hs.h3_conn_slot as i64;
     if hci >= 0 && hci < w.h3_conns.len && w.h3_conns[hci].in_use {
         hs.listener_idx = w.h3_conns[hci].listener_idx;
     } else {
@@ -573,9 +580,8 @@ fn remap_one_h3_stream(
     guard hs.pool_name.len > 0 else { return; }
 
     let p_idx = state::find_snapshot_pool_index(snap, hs.pool_name[..]);
-    let pi: i64 = p_idx;
-    let t_idx = if pi >= 0 && pi < snap.pools.len {
-        dataplane_internal::find_snapshot_pool_target_idx(snap.pools[pi], hs.target_id[..])
+    let t_idx = if p_idx >= 0 && p_idx < snap.pools.len {
+        dataplane_internal::find_snapshot_pool_target_idx(snap.pools[p_idx], hs.target_id[..])
     } else {
         -1
     };
@@ -603,11 +609,10 @@ fn remap_one_h3_stream(
         hs.allow_retry_connect = false;
     }
     hs.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
-    let ti: i64 = t_idx;
-    if hs.counted_target_active && pi >= 0 && pi < dataplane::TARGET_INDEX_CAP &&
-       ti >= 0 && ti < dataplane::TARGET_INDEX_CAP {
-        w.target_active_conns[pi][ti] =
-            core::add_sat_i64(w.target_active_conns[pi][ti], 1) as i32;
+    if hs.counted_target_active && p_idx < dataplane::TARGET_INDEX_CAP &&
+       t_idx < dataplane::TARGET_INDEX_CAP {
+        w.target_active_conns[p_idx][t_idx] =
+            core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
     }
 }
 

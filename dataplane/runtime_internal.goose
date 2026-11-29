@@ -87,13 +87,12 @@ fn resolve_pool_timeout_ms_by_idx(
         return dflt;
     }
     let to .= snap.pools[pi].timeouts;
-    var raw: u64 = 0;
-    match kind {
-        Connect => { raw = to.connect_ms; },
-        Read => { raw = to.read_ms; },
-        Write => { raw = to.write_ms; },
-        Idle => { raw = to.idle_ms; },
-    }
+    let raw: u64 = match kind {
+        Connect => to.connect_ms,
+        Read => to.read_ms,
+        Write => to.write_ms,
+        Idle => to.idle_ms,
+    };
     return if raw > 0 { raw } else { dflt };
 }
 
@@ -191,12 +190,13 @@ fn release_or_park_upstream_fd(
         net::tcp_close(slot.upstream_fd);
         return;
     }
-    guard ti >= 0 && ti < snap.pools[pi].cluster.targets.len else {
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
         net::tcp_close(slot.upstream_fd);
         return;
     }
+    let key = proxy_internal::build_upstream_pool_key(cl.targets[ti]);
     let _ = net::reclaim_idle_origin_groups(w.upstream_pool);
-    let key = proxy_internal::build_upstream_pool_key(snap.pools[pi].cluster.targets[ti]);
     let cid = net::register_connection(
         w.upstream_pool,
         key,
@@ -209,6 +209,8 @@ fn release_or_park_upstream_fd(
     );
     if cid > 0 {
         let _ = net::release_connection(w.upstream_pool, cid, now_ns as i64);
+    } else {
+        net::tcp_close(slot.upstream_fd);
     }
 }
 
@@ -291,10 +293,10 @@ fn resolve_listener_name(
     listener_idx: i32,
     cached:       const u8[:],
 ) -> const u8[:] {
-    let li: i64 = listener_idx;
-    let n = snap.listeners.len;
-    if li >= 0 && li < n {
-        return snap.listeners[li].name[..];
+    let li = listener_idx as i64;
+    if li >= 0 && li < snap.listeners.len {
+        let l .= snap.listeners[li];
+        return l.name[..];
     }
     return cached;
 }
@@ -303,10 +305,10 @@ fn resolve_snapshot_route_name(
     snap:      const state::RuntimeSnapshot&,
     route_idx: i32,
 ) -> const u8[:] {
-    let ri: i64 = route_idx;
-    let n = snap.routes.len;
-    if ri >= 0 && ri < n {
-        return snap.routes[ri].name[..];
+    let ri = route_idx as i64;
+    if ri >= 0 && ri < snap.routes.len {
+        let r .= snap.routes[ri];
+        return r.name[..];
     }
     return "";
 }
@@ -315,10 +317,10 @@ fn resolve_snapshot_pool_name(
     snap:     const state::RuntimeSnapshot&,
     pool_idx: i32,
 ) -> const u8[:] {
-    let pi: i64 = pool_idx;
-    let n = snap.pools.len;
-    if pi >= 0 && pi < n {
-        return snap.pools[pi].name[..];
+    let pi = pool_idx as i64;
+    if pi >= 0 && pi < snap.pools.len {
+        let p .= snap.pools[pi];
+        return p.name[..];
     }
     return "";
 }
@@ -526,14 +528,14 @@ fn reset_conn_slot_all(slot: dataplane::ConnSlot&) {
 
 fn alloc_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_slots.len > 0 {
-        let last_i = core::sub_sat_i64(w.free_slots.len, 1);
-        guard last_i >= 0 && last_i < w.free_slots.len else { return -1, false; }
+        let last_i = w.free_slots.len - 1;
         let idx = w.free_slots[last_i];
+        w.free_slots.resize(last_i);
         let ii = idx as i64;
         guard ii >= 0 && ii < w.conns.len else { return -1, false; }
-        w.free_slots.resize(last_i);
-        reset_conn_slot_all(w.conns[ii]);
-        w.conns[ii].in_use = true;
+        let slot .= w.conns[ii];
+        reset_conn_slot_all(slot);
+        slot.in_use = true;
         w.active_conn_count = core::add_sat_i64(w.active_conn_count, 1) as i32;
         return idx, true;
     }

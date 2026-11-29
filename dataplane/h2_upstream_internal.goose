@@ -43,7 +43,7 @@ fn dispatch_h2_upstream_fail_response(
         let _ = http2::h2_edge_reset_stream(w.conns[c_idx].h2_sess, sid, rfc::H2_ERR_CANCEL);
         send_ok = drain_h2_session_or_abort(w, snap, c_idx, now_ns);
     }
-    if send_ok && w.conns[c_idx].in_use {
+    if send_ok && c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].in_use {
         w.conns[c_idx].h2_needs_step = true;
     }
     return send_ok;
@@ -84,6 +84,7 @@ fn fail_h2_stream_upstream(
         let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
         dataplane_internal::emit_slot_telemetry(w, p_idx, t_idx, rstart, status, outcome, live_after, now_ns);
     }
+    guard si < w.h2_streams.len else { return; }
     w.h2_streams[si].conn_idx = -1;
     let send_ok = dispatch_h2_upstream_fail_response(
         w, snap, dec, c_idx, sid, status, msg, was_sent, now_ns,
@@ -119,13 +120,12 @@ fn unpack_h2_slab_chain(w: const dataplane::WorkerRuntime&, head: i32, out: u8[>
     out.clear();
     var cur = head;
     while cur >= 0 {
-        let ci: i64 = cur;
-        guard ci < w.h2_slab_meta.len && ci < w.h2_slab_data.len else { break; }
-        let m .= w.h2_slab_meta[ci];
+        guard cur < w.h2_slab_meta.len && cur < w.h2_slab_data.len else { break; }
+        let m .= w.h2_slab_meta[cur];
         let h: i64 = m.head;
         let t: i64 = m.tail;
         if h >= 0 && t > h && t <= H2_SLAB_BYTES {
-            out.append(w.h2_slab_data[ci].bytes[h..t]);
+            out.append(w.h2_slab_data[cur].bytes[h..t]);
         }
         cur = m.next;
     }
@@ -143,7 +143,7 @@ fn unpack_and_parse_slab_up_head(
     out_uri.clear();
     unpack_h2_slab_chain(w, head_slab, raw);
     let crlf = core::find_crlf(raw[..]);
-    guard crlf > 0 else { return false; }
+    guard crlf > 0 && crlf <= raw.len else { return false; }
     let method, after_m, ok_m = raw[..crlf].split_once_byte(' ');
     let uri, _, ok_u = after_m.split_once_byte(' ');
     guard ok_m && ok_u && method.len > 0 && uri.len > 0 && out_method.try_set(method) else {
@@ -207,7 +207,9 @@ fn select_h2_retry_target(
     }
     let pool_cfg .= snap.pools[pi];
     let route_cfg .= snap.routes[ri];
-    let worker_cap = dataplane_internal::calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
+    let worker_cap = dataplane_internal::calc_worker_target_cap(
+        pool_cfg.max_conns_per_target, snap.runtime.workers,
+    );
     var sel_cluster = proxy::UpstreamCluster { .. };
     guard dataplane_internal::init_masked_retry_cluster(
         pool_cfg, stream.tried_target_mask, worker_cap, sel_cluster,
@@ -232,15 +234,16 @@ fn select_h2_retry_target(
         return false;
     }
     var peer_ip: u8[..64] = [];
-    let ci: i64 = stream.conn_idx;
+    let ci = stream.conn_idx as i64;
     if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
-        let _ = peer_ip.try_set(w.conns[ci].client_ip[..]);
+        let conn .= w.conns[ci];
+        let _ = peer_ip.try_set(conn.client_ip[..]);
     }
     var hash_key: u8[..256] = [];
     dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip[..], uri_buf[..], hdrs, arena, hash_key);
 
     let new_idx, ok_sel = proxy::select_upstream_with_key(sel_cluster, hash_key[..]);
-    let ni: i64 = new_idx;
+    let ni = new_idx as i64;
     guard ok_sel && ni >= 0 && ni < pool_cfg.cluster.targets.len && ni < pool_cfg.target_ids.len else {
         return false;
     }
@@ -252,9 +255,13 @@ fn select_h2_retry_target(
         proxy::release_upstream_connection(sel_cluster, new_idx);
         return false;
     }
-    dataplane_internal::sync_selected_cluster_state(snap.pools[pi].cluster, sel_cluster, new_idx);
+    guard pi >= 0 && pi < snap.pools.len else { return false; }
+    let pool_dst .= snap.pools[pi];
+    guard ni < pool_dst.target_ids.len else { return false; }
+    dataplane_internal::sync_selected_cluster_state(pool_dst.cluster, sel_cluster, new_idx);
     stream.target_idx = new_idx;
-    let _ = stream.target_id.try_set(pool_cfg.target_ids[ni][..]);
+    let tid .= pool_dst.target_ids[ni];
+    let _ = stream.target_id.try_set(tid[..]);
     stream.counted_target_active = true;
     stream.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
     if pi >= 0 && pi < dataplane::TARGET_INDEX_CAP && ni < dataplane::TARGET_INDEX_CAP {
@@ -349,19 +356,24 @@ fn begin_fresh_h2_stream_dial(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[si];
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
-    guard !stream.indices_orphaned
-        && pi >= 0 && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len else {
+    let pi = stream.pool_idx as i64;
+    let ti = stream.target_idx as i64;
+    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
         );
         return;
     }
-    let target .= snap.pools[pi].cluster.targets[ti];
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return;
+    }
+    let target .= cl.targets[ti];
     stream.upstream_use_tls = target.use_tls;
     let write_ms = h2_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
     let conn_ms = h2_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect);
@@ -414,39 +426,35 @@ fn step_h2_stream_connect(
         return;
     }
     guard poll_rc == 0 else { return; }
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
-    let valid_tgt = !stream.indices_orphaned
-        && pi >= 0 && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len;
-    if !valid_tgt {
+    let pi = stream.pool_idx as i64;
+    let ti = stream.target_idx as i64;
+    guard !stream.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
         );
         return;
     }
-    let target .= snap.pools[pi].cluster.targets[ti];
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return;
+    }
+    let target .= cl.targets[ti];
     let write_ms = h2_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Write);
     finish_h2_stream_tcp_connect(w, snap, dec, stream_idx, target, write_ms, now_ns);
 }
 
 fn flush_h2_stream_upstream_tls_tx(stream: dataplane::H2StreamSlot&) -> bool {
-    while stream.has_upstream_tls && tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0
-        && stream.upstream_tls_tx.len < stream.upstream_tls_tx.cap {
-        let free_cap = core::sub_sat_i64(stream.upstream_tls_tx.cap, stream.upstream_tls_tx.len);
-        guard free_cap > 0 else { break; }
-        var tmp: u8[8192] = [0; 8192];
-        let want = min(H2_TLS_WIRE_CHUNK, free_cap);
-        let n, st = tls::tls_endpoint_drain_wire(stream.upstream_tls, tmp[..want]);
-        if n > 0 {
-            guard stream.upstream_tls_tx.try_append(tmp[..n]) else { return false; }
-        }
-        guard st == tls::TlsBackendStatus.Ok || st == tls::TlsBackendStatus.WantRead else {
+    if stream.has_upstream_tls {
+        guard dataplane_internal::drain_tls_to_wire_buf(
+            stream.upstream_tls, stream.upstream_tls_tx,
+        ) else {
             return false;
         }
-        if n == 0 { break; }
     }
     return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, stream.upstream_tls_tx);
 }
@@ -507,8 +515,9 @@ fn step_h2_stream_upstream_tls(
         handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         return;
     }
-    if stream.upstream_hup ||
-       dataplane_internal::is_tls_handshake_eof_stalled(stream.upstream_tls, stream.upstream_eof, stream.upstream_tls_rx.len) {
+    if stream.upstream_hup || dataplane_internal::is_tls_handshake_eof_stalled(
+        stream.upstream_tls, stream.upstream_eof, stream.upstream_tls_rx.len,
+    ) {
         handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
     }
 }
@@ -530,9 +539,11 @@ fn feed_h2_up_head_slabs_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::
     while stream.up_head_bytes > 0 && stream.upstream_tx.len < stream.upstream_tx.cap {
         let chunk = h2_slab_peek(w, stream.up_head_head_slab);
         guard chunk.len > 0 else { break; }
-        let rem_cap = core::sub_sat_i64(stream.upstream_tx.cap, stream.upstream_tx.len);
+        let rem_cap = stream.upstream_tx.cap - stream.upstream_tx.len;
         let take = min(chunk.len, rem_cap);
-        guard take > 0 && stream.upstream_tx.try_append(chunk[..take]) else { break; }
+        guard take > 0 && take <= chunk.len && stream.upstream_tx.try_append(chunk[..take]) else {
+            break;
+        }
         h2_slab_consume(
             w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, take,
         );
@@ -569,7 +580,12 @@ fn step_h2_stream_send_head(
     };
     if stream.up_head_bytes == 0 && stream.upstream_tx.len == 0 && pending_tls == 0 {
         stream.stage = dataplane::H2StreamStage.RelayBody;
-        let kind = if stream.disable_buffering { dataplane::PoolTimeoutKind.Idle } else { dataplane::PoolTimeoutKind.Read };
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, h2_stream_resolve_timeout(snap, stream, kind));
+        let kind = if stream.disable_buffering {
+            dataplane::PoolTimeoutKind.Idle
+        } else {
+            dataplane::PoolTimeoutKind.Read
+        };
+        let to_ms = h2_stream_resolve_timeout(snap, stream, kind);
+        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
     }
 }

@@ -34,7 +34,11 @@ fn worker_attach_h3_listener(
     }
     guard net::tcp_set_nonblocking(udp_fd, true) else { return false; }
 
-    var ep = quic::quic_server_open(dataplane_internal::H3_ALPN_WIRE, dataplane_internal::H3_MAX_CONNS_PER_LISTENER, dataplane_internal::H3_IDLE_TIMEOUT_MS);
+    var ep = quic::quic_server_open(
+        dataplane_internal::H3_ALPN_WIRE,
+        dataplane_internal::H3_MAX_CONNS_PER_LISTENER,
+        dataplane_internal::H3_IDLE_TIMEOUT_MS,
+    );
     guard ep.slot_idx >= 0 else { return false; }
 
     let ep_slot = w.h3_listeners.len as i32;
@@ -67,7 +71,7 @@ fn count_inflight_h3_conns(w: const WorkerRuntime&) -> i32 {
             (c.qenc_tx_off < c.qenc_tx.len) ||
             (c.qdec_tx_off < c.qdec_tx.len);
         if c.active_streams > 0 || has_uni_pending {
-            total = core::add_sat_i64(total, 1) as i32;
+            total += 1;
         }
     }
     return total;

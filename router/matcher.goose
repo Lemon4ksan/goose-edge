@@ -104,14 +104,8 @@ fn rewrite_route_uri(
 
 fn is_valid_match_uri(uri: const u8[:]) -> bool {
     guard uri.len > 0 && uri[0] == '/' else { return false; }
-    guard core::swar_find_ctl(uri) == uri.len && !uri.contains_byte(0x7F) else { return false; }
-    guard !uri.contains_byte(' ') && !uri.contains_byte('#') else { return false; }
     let path, query, has_query = uri.split_once_byte('?');
-    guard router_internal::has_safe_uri_encoding(path, true) &&
-        router_internal::has_no_dot_segments(path) else {
-        return false;
-    }
-    return !has_query || router_internal::has_safe_uri_encoding(query, false);
+    return router_internal::validate_match_uri_parts(path, query, has_query);
 }
 
 // Selects the highest-precedence matching route (exact host > wildcard `*.dom`
@@ -128,13 +122,12 @@ fn match_route(
     out_match: RouteMatch&,
 ) -> bool {
     reset_route_match(out_match);
-    guard is_valid_match_uri(uri) else { return false; }
+    guard uri.len > 0 && uri[0] == '/' else { return false; }
+    let path, query, has_query = uri.split_once_byte('?');
+    guard router_internal::validate_match_uri_parts(path, query, has_query) else { return false; }
 
     var norm_host: u8[..255] = [];
     guard normalize_host_header(host_hdr, norm_host) else { return false; }
-
-    let path, query, has_query = uri.split_once_byte('?');
-    guard path.len > 0 && path[0] == '/' else { return false; }
 
     let best_idx = router_internal::select_best_route_idx(routes, norm_host[..], path);
     guard best_idx >= 0 && best_idx < routes.len else { return false; }

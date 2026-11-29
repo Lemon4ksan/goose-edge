@@ -194,7 +194,7 @@ fn query_workers_live_conns(
            !acked[wid] {
             acked[wid] = true;
             ack_count += 1;
-            live_sum = core::add_sat_i64(live_sum, max(ack.active_conns, 0));
+            live_sum += max(ack.active_conns, 0);
         }
     }
     let clamped = min(live_sum, 0x7FFFFFFF) as! i32;

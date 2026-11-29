@@ -74,7 +74,7 @@ fn emit_final_h3_stream_resp_head(
 
     let is_empty = stream.req_method[..] == "HEAD" || meta.status_code == 204 ||
         meta.status_code == 304 || (!meta.is_chunked && meta.content_len == 0);
-    guard encode_h3_resp_headers_wire(
+    guard ci < w.h3_conns.len && encode_h3_resp_headers_wire(
         w.h3_conns[ci].h3_sess, meta.status_code, out_hdrs, out_arena, w.h3_wire_scratch,
     ) else {
         fail_h3_stream_upstream(
@@ -247,6 +247,7 @@ fn feed_one_h3_chunked_resp_slice(stream: dataplane::H3StreamSlot&, moved: bool&
     let free_sp = ring_free_space(stream.relay.u2c);
     guard free_sp > 0 else { return 0; }
     let take = min(stream.upstream_rx.len, free_sp);
+    guard take > 0 && take <= stream.upstream_rx.len else { return 0; }
     let st, cons, chunk = http_internal::chunk_fsm_feed(
         stream.resp_chunk_fsm, stream.upstream_rx[..take],
     );
@@ -299,6 +300,7 @@ fn pump_h3_resp_u2c_to_tx_slabs(
         if u2c_unread.len == 0 { break; }
         w.h3_wire_scratch.clear();
         let take = min(u2c_unread.len, 4080);
+        guard take > 0 && take <= u2c_unread.len else { break; }
         let slice = u2c_unread[..take];
         guard http3::h3_edge_encode_data_frame(slice, w.h3_wire_scratch) else {
             w.h3_wire_scratch.clear();
@@ -356,21 +358,24 @@ fn finish_h3_stream_relay(
         && stream.upstream_tls_rx.len == 0
         && proxy::relay_drain_to_upstream(stream.relay).len == 0
         && proxy::relay_drain_to_client(stream.relay).len == 0;
-    let end_mode = if can_pool { dataplane::UpstreamEndMode.ReleaseToPool } else { dataplane::UpstreamEndMode.CloseSocket };
+    let end_mode = if can_pool {
+        dataplane::UpstreamEndMode.ReleaseToPool
+    } else {
+        dataplane::UpstreamEndMode.CloseSocket
+    };
     emit_h3_stream_access_log(w, snap, stream, sc, 0, "", now_ns);
     close_h3_stream_slot(w, snap, stream_idx, end_mode, now_ns);
-    let ci: i64 = c_idx;
-    if req_incomplete && ci >= 0 && ci < w.h3_conns.len &&
-       w.h3_conns[ci].in_use && w.h3_conns[ci].h3_opened {
-        http3::h3_edge_reset_stream(w.h3_conns[ci].h3_sess, sid);
+    if req_incomplete && c_idx >= 0 && c_idx < w.h3_conns.len &&
+       w.h3_conns[c_idx].in_use && w.h3_conns[c_idx].h3_opened {
+        http3::h3_edge_reset_stream(w.h3_conns[c_idx].h3_sess, sid);
     }
-    let pi: i64 = p_idx;
-    let ti: i64 = t_idx;
-    if !orphaned && pi >= 0 && pi < snap.pools.len &&
-       ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
-        proxy::record_upstream_success(snap.pools[pi].cluster, t_idx);
+    if !orphaned && p_idx >= 0 && p_idx < snap.pools.len &&
+       t_idx >= 0 && t_idx < snap.pools[p_idx].cluster.targets.len {
+        proxy::record_upstream_success(snap.pools[p_idx].cluster, t_idx);
         let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
-        dataplane_internal::emit_slot_telemetry(w, p_idx, t_idx, rstart, sc, dataplane::TelemetryOutcomeFlag.Normal, live_after, now_ns);
+        dataplane_internal::emit_slot_telemetry(
+            w, p_idx, t_idx, rstart, sc, dataplane::TelemetryOutcomeFlag.Normal, live_after, now_ns,
+        );
     }
 }
 
@@ -382,9 +387,8 @@ fn pump_h3_c2u_upstream_phase(
     req_moved:  bool&,
     now_ns:     u64,
 ) -> bool {
-    let si: i64 = stream_idx;
-    guard si >= 0 && si < w.h3_streams.len else { return false; }
-    let stream .= w.h3_streams[si];
+    guard stream_idx >= 0 && stream_idx < w.h3_streams.len else { return false; }
+    let stream .= w.h3_streams[stream_idx];
     guard drain_h3_req_body_to_relay(w, stream, req_moved) else {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
@@ -393,10 +397,10 @@ fn pump_h3_c2u_upstream_phase(
         return false;
     }
     let c2u_unread = proxy::relay_drain_to_upstream(stream.relay);
-    let tx_free = core::sub_sat_i64(stream.upstream_tx.cap, stream.upstream_tx.len);
+    let tx_free = stream.upstream_tx.cap - stream.upstream_tx.len;
     if c2u_unread.len > 0 && tx_free > 0 {
         let take = min(c2u_unread.len, tx_free);
-        if stream.upstream_tx.try_append(c2u_unread[..take]) {
+        if take > 0 && take <= c2u_unread.len && stream.upstream_tx.try_append(c2u_unread[..take]) {
             let _ = proxy::relay_advance_upstream(stream.relay, take);
             req_moved = true;
         }
@@ -487,7 +491,11 @@ fn step_h3_stream_relay_body(
     guard si >= 0 && si < w.h3_streams.len else { return; }
     let stream .= w.h3_streams[si];
     if req_moved || resp_moved {
-        let kind = if stream.disable_buffering { dataplane::PoolTimeoutKind.Idle } else { dataplane::PoolTimeoutKind.Read };
+        let kind = if stream.disable_buffering {
+            dataplane::PoolTimeoutKind.Idle
+        } else {
+            dataplane::PoolTimeoutKind.Read
+        };
         let r_ms = h3_stream_resolve_timeout(snap, stream, kind);
         stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, r_ms);
     }

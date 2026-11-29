@@ -23,19 +23,6 @@ fn resolve_slot_altsvc_val(
     format_listener_altsvc_value(snap.listeners[li], out);
 }
 
-fn queue_local_error_wire(
-    status_code: i32,
-    message:     const u8[:],
-    dec:         dataplane::CoreDecision&,
-    via_name:    const u8[:],
-    out_tx:      u8[..16384]&,
-    altsvc_val:  const u8[:] = "",
-) -> bool {
-    dataplane::reset_core_decision(dec);
-    emit_error_decision(dec, status_code, message, false, via_name, 0, altsvc_val);
-    return out_tx.try_append(dec.response_wire[..]);
-}
-
 fn queue_slot_local_error(
     snap:        const state::RuntimeSnapshot&,
     dec:         dataplane::CoreDecision&,
@@ -290,7 +277,7 @@ fn flush_raw_wire_buf<B>(fd: i64, wire_buf: B&) -> bool {
 fn drain_tls_to_wire_buf(ep: tls::TlsEndpoint&, wire_buf: u8[..20480]&) -> bool {
     var scratch: u8[8192] = [0; 8192];
     for _ in 4 {
-        let space = core::sub_sat_i64(wire_buf.cap, wire_buf.len);
+        let space = wire_buf.cap - wire_buf.len;
         if space <= 0 {
             return true;
         }
@@ -381,7 +368,7 @@ fn flush_upstream_tx(slot: dataplane::ConnSlot&) -> bool {
 }
 
 fn pump_plain_side_rx(fd: i64, app_rx: u8[..16384]&, eof_flag: bool&) -> bool {
-    let space = core::sub_sat_i64(app_rx.cap, app_rx.len);
+    let space = app_rx.cap - app_rx.len;
     if space <= 0 || eof_flag {
         return true;
     }
@@ -409,7 +396,7 @@ fn read_tls_app_into_rx(
     more_in = false;
     var scratch: u8[8192] = [0; 8192];
     for _ in 8 {
-        let plain_space = core::sub_sat_i64(app_rx.cap, app_rx.len);
+        let plain_space = app_rx.cap - app_rx.len;
         if plain_space <= 0 {
             more_in = true;
             return true;
@@ -447,7 +434,7 @@ fn pump_tls_feed_loop(
 ) -> bool {
     out_stalled = false;
     for _ in 4 {
-        if core::sub_sat_i64(tls_rx.cap, tls_rx.len) > 0 && !eof_flag {
+        if tls_rx.len < tls_rx.cap && !eof_flag {
             guard pump_plain_side_rx(fd, tls_rx, eof_flag) else { return false; };
         }
         guard tls_rx.len > 0 else { return true; };
@@ -738,7 +725,8 @@ fn commit_retry_upstream_target(
     }
     sync_selected_cluster_state(snap.pools[pi].cluster, rp.cluster, new_idx);
     slot.target_idx = new_idx;
-    let _ = slot.target_id.try_set(pool_cfg.target_ids[ni][..]);
+    let tid .= pool_cfg.target_ids[ni];
+    let _ = slot.target_id.try_set(tid[..]);
     slot.counted_target_active = true;
     slot.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ni < dataplane::TARGET_INDEX_CAP {

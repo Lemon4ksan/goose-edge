@@ -35,11 +35,11 @@ inline fn zeroize_control_request(req: http::Request&) {
 
 fn send_all_transport(tr: net::Transport, data: const u8[:]) -> bool {
     guard data.len > 0 else { return true; }
-    var off: i64 = 0;
-    while off >= 0 && off < data.len {
-        let sent = tr.send(data[off..]);
-        guard sent > 0 else { return false; }
-        off = core::add_sat_i64(off, sent);
+    var rest = data;
+    while rest.len > 0 {
+        let sent = tr.send(rest);
+        guard sent > 0 && sent <= rest.len else { return false; }
+        rest = rest[sent..];
     }
     return true;
 }
@@ -121,7 +121,7 @@ fn read_control_wire_request(
     for _ in 64 {
         let rem_ns = dl.remaining().nanos;
         guard rem_ns > 0 else { break; }
-        let rem_ms = min(div_euclid(core::add_sat_i64(rem_ns, 999999), 1000000), 0x7FFFFFFF) as! u32;
+        let rem_ms = min(div_euclid(min(rem_ns, 0x7FFFFFFFFF000000) + 999999, 1000000), 0x7FFFFFFF) as! u32;
         let recvd = tr.recv_slice(chunk[..], rem_ms);
         guard recvd > 0 && recvd <= chunk.len else { break; }
         let step_rc = try_parse_control_chunk(tr, chunk[..recvd], in_buf, req, wire_out);

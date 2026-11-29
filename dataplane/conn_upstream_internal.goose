@@ -183,24 +183,29 @@ fn dispatch_forward_upstream(
     let pi = dec.pool_idx as i64;
     let ri = dec.route_idx as i64;
     let ti = dec.target_idx as i64;
-    guard pi >= 0 && pi < snap.pools.len &&
-        ri >= 0 && ri < snap.routes.len &&
-        ti >= 0 && ti < snap.pools[pi].target_ids.len else {
+    guard pi >= 0 && pi < snap.pools.len && ri >= 0 && ri < snap.routes.len else {
         let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "bad_gateway", now_ns);
         slot.close_after_client_tx = true;
         enter_closing_stage(slot, now_ns);
         return;
     }
-
     let pool_ref .= snap.pools[pi];
+    guard ti >= 0 && ti < pool_ref.target_ids.len else {
+        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        emit_h1_slot_access_log(w, snap, slot, 502, "bad_gateway", now_ns);
+        slot.close_after_client_tx = true;
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
     let rcfg .= snap.routes[ri];
+    let tid .= pool_ref.target_ids[ti];
     slot.pool_idx = dec.pool_idx;
     slot.target_idx = dec.target_idx;
     slot.route_idx = dec.route_idx;
     slot.indices_orphaned = false;
     let _ = slot.pool_name.try_set(pool_ref.name[..]);
-    let _ = slot.target_id.try_set(pool_ref.target_ids[ti][..]);
+    let _ = slot.target_id.try_set(tid[..]);
     let _ = slot.route_name.try_set(rcfg.name[..]);
     slot.counted_target_active = true;
     slot.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
@@ -297,6 +302,10 @@ fn step_stage_read_client_head(
     slot.client_rx.compact_wire_buffer(body_off);
     slot.req_start_ns = now_ns;
     dataplane::reset_core_decision(dec);
+    guard li < snap.listeners.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
     let _ = dataplane::evaluate_request_core(
         snap, w.limiters, snap.listeners[li], slot.req_head, now_ns, dec,
     );
@@ -376,9 +385,10 @@ fn select_tcp_stream_target(
         return false;
     }
 
-    sync_selected_cluster_state(snap.pools[pi].cluster, sel_cluster, chosen);
+    sync_selected_cluster_state(pool_cfg.cluster, sel_cluster, chosen);
     slot.target_idx = chosen;
-    let _ = slot.target_id.try_set(pool_cfg.target_ids[ti][..]);
+    let tid .= pool_cfg.target_ids[ti];
+    let _ = slot.target_id.try_set(tid[..]);
     slot.counted_target_active = true;
     slot.tried_target_mask |= core::shl_sat_u64(1, chosen as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ti < dataplane::TARGET_INDEX_CAP {
@@ -577,6 +587,10 @@ fn step_stage_connect_upstream(
             enter_closing_stage(slot, now_ns);
             return;
         }
+    }
+    guard pi < snap.pools.len else {
+        handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
+        return;
     }
     let pool_cfg .= snap.pools[pi];
     let ti = slot.target_idx as i64;

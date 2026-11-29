@@ -17,7 +17,8 @@ fn parse_leaf_cert_expiry_unix(cert_pem: const u8[:]) -> i64, bool {
     var idx:   i64        = 0;
     var label: u8[..64]   = [];
     var der:   u8[..4096] = [];
-    while idx >= 0 && idx < cert_pem.len {
+    for _ in 64 {
+        guard idx >= 0 && idx < cert_pem.len else { break; }
         let rel = core::find(cert_pem[idx..], "-----BEGIN ");
         if rel < 0 { break; }
         guard tls::pem_next_block(cert_pem, idx, label, der) else { return 0, false; }
@@ -52,11 +53,10 @@ fn find_sni_meta_index(
 }
 
 inline fn zeroize_arena_span(arena: u8[>..]&, off: i64, len: i64) {
-    guard off >= 0 && len > 0 else { return; }
-    let end = core::add_sat_i64(off, len);
-    if end >= off && end <= arena.len {
-        core::secure_zeroize_slice(arena[off..end]);
-    }
+    guard off >= 0 && len > 0 && off <= arena.len && len <= arena.len - off else { return; }
+    let end = off + len;
+    guard end >= off && end <= arena.len else { return; }
+    core::secure_zeroize_slice(arena[off..end]);
 }
 
 fn init_single_pool(p_cfg: const config::PoolConfig&, out: state::CoordinatorState&) -> bool {
@@ -143,26 +143,29 @@ inline fn set_json_reply(
 fn remove_target_metadata_at(pool: state::CoordinatorPool&, target_idx: i32) {
     let n = min(pool.target_ids.len, pool.target_stats.len);
     guard target_idx >= 0 && target_idx < n else { return; }
-    var i = target_idx as i64;
-    let last = core::sub_sat_i64(n, 1);
-    while i < last {
+    let last = n - 1;
+    let start = target_idx as i64;
+    for k in (last - start) {
+        let i = start + k;
         let next_i = i + 1;
-        guard i >= 0 && next_i < pool.target_ids.len &&
-            next_i < pool.target_stats.len else {
+        guard i >= 0 && next_i >= 0 &&
+            i < pool.target_ids.len && next_i < pool.target_ids.len else {
             break;
         }
         pool.target_ids[i] = pool.target_ids[next_i];
+    }
+    for k in (last - start) {
+        let i = start + k;
+        let next_i = i + 1;
+        guard i >= 0 && next_i >= 0 &&
+            i < pool.target_stats.len && next_i < pool.target_stats.len else {
+            break;
+        }
         pool.target_stats[i] = pool.target_stats[next_i];
-        i = next_i;
     }
     pool.target_ids.resize(last);
     pool.target_stats.resize(last);
-
-    var total_active: i64 = 0;
-    for &ts in pool.target_stats {
-        total_active = core::add_sat_i64(total_active, ts.active_conns);
-    }
-    pool.stats.active_conns = min(total_active, 0x7FFFFFFF) as! i32;
+    recompute_pool_active_conns(pool);
 }
 
 fn remove_pool_target_at(pool: state::CoordinatorPool&, target_idx: i32) -> bool {
@@ -214,18 +217,11 @@ fn commit_staged_coordinator_state(
 
     for &meta in st.sni_certs {
         if meta.is_default || meta.domain.len == 0 { continue; }
-        let c_end = core::add_sat_i64(meta.cert_off, meta.cert_len);
-        let k_end = core::add_sat_i64(meta.key_off, meta.key_len);
-        guard meta.cert_off >= 0 && meta.cert_len > 0 && c_end >= meta.cert_off &&
-            c_end <= st.sni_cert_arena.len && meta.key_off >= 0 && meta.key_len > 0 &&
-            k_end >= meta.key_off && k_end <= st.sni_key_arena.len else {
-            return false;
-        }
-        guard server::add_sni_registry_entry(
-            st.sni,
-            meta.domain[..],
-            st.sni_cert_arena[meta.cert_off..c_end],
-            st.sni_key_arena[meta.key_off..k_end],
+        let creds, ok_c = state::extract_sni_arena_creds(
+            st.sni_cert_arena[..], st.sni_key_arena[..], meta,
+        );
+        guard ok_c && server::add_sni_registry_entry(
+            st.sni, meta.domain[..], creds.cert_pem, creds.key_pem,
         ) else {
             return false;
         }
@@ -250,7 +246,7 @@ inline fn add_target_telemetry_deltas(
 inline fn recompute_pool_active_conns(pool: state::CoordinatorPool&) {
     var pool_sum: i64 = 0;
     for &ts in pool.target_stats {
-        pool_sum = core::add_sat_i64(pool_sum, ts.active_conns);
+        pool_sum += ts.active_conns;
     }
     pool.stats.active_conns = min(pool_sum, 0x7FFFFFFF) as! i32;
 }
@@ -270,8 +266,9 @@ fn step_single_tcp_probe(
     checker.total_checks_dispatched = core::add_sat_u64(checker.total_checks_dispatched, 1);
     checker.slots[slot_idx].health.last_probe_time_ms = now_ms;
     let eff_timeout = min(max(timeout_ms, 1), 0xFFFFFFFF) as u32;
-    let t_host = cluster.targets[ti].host[..];
-    let t_port = cluster.targets[ti].port;
+    let tgt .= cluster.targets[ti];
+    let t_host = tgt.host[..];
+    let t_port = tgt.port;
     let start_ns = core::as_nanos(core::monotonic_now());
     let fd = net::tcp_connect(t_host, t_port, eff_timeout);
     if fd > 0 {
@@ -288,6 +285,7 @@ fn step_single_tcp_probe(
 fn step_due_tcp_health_probes(pool: state::CoordinatorPool&, now_ms: u64) -> i32 {
     var executed: i32 = 0;
     for i in pool.health_checker.slots.len {
+        guard i < pool.health_checker.slots.len else { break; }
         let slot .= pool.health_checker.slots[i];
         guard slot.in_use else { continue; }
         let t_idx = slot.target_idx;
@@ -295,13 +293,13 @@ fn step_due_tcp_health_probes(pool: state::CoordinatorPool&, now_ms: u64) -> i32
         guard ti >= 0 && ti < pool.cluster.targets.len else { continue; }
         let last_ms = slot.health.last_probe_time_ms;
         let total = slot.health.total_probes;
-        let elapsed = core::sub_sat_u64(now_ms, last_ms);
+        let elapsed = if now_ms >= last_ms { now_ms - last_ms } else { 0 };
         guard total == 0 || elapsed >= pool.health_checker.config.interval_ms else { continue; }
         step_single_tcp_probe(
             pool.health_checker, pool.cluster, i, t_idx,
             pool.health_checker.config.timeout_ms, now_ms,
         );
-        executed = (core::add_sat_u64(executed as u64, 1)) as i32;
+        executed += 1;
     }
     return executed;
 }
@@ -368,7 +366,7 @@ fn collect_unique_dns_targets(
         guard ok_id else { continue; }
         if !out_ips.try_push(ip) { break; }
         if !out_ids.try_push(tid) {
-            out_ips.resize(core::sub_sat_i64(out_ips.len, 1));
+            out_ips.resize(out_ips.len - 1);
             break;
         }
     }
@@ -388,7 +386,7 @@ fn match_existing_dns_target(
         return false;
     }
     let tgt .= pool.cluster.targets[t_idx];
-    let tid = pool.target_ids[t_idx][..];
+    let tid .= pool.target_ids[t_idx];
     guard tgt.port == upd.port &&
         tgt.weight == eff_weight &&
         tgt.use_tls == upd.use_tls &&
@@ -397,7 +395,9 @@ fn match_existing_dns_target(
     }
     for k in unique_ids.len {
         guard k < unique_ips.len && k < unique_ids.len && k < 16 else { break; }
-        if !matched[k] && tid == unique_ids[k][..] && tgt.host[..] == unique_ips[k][..] {
+        let u_id .= unique_ids[k];
+        let u_ip .= unique_ips[k];
+        if !matched[k] && tid[..] == u_id[..] && tgt.host[..] == u_ip[..] {
             matched[k] = true;
             return true;
         }
@@ -414,11 +414,12 @@ fn prune_stale_dns_targets(
     matched:    bool[16]&,
 ) -> bool {
     var removed = false;
-    var i = min(pool.cluster.targets.len, pool.target_ids.len);
-    while i > 0 {
-        i -= 1;
+    let total = min(pool.cluster.targets.len, pool.target_ids.len);
+    for step in total {
+        let i = total - 1 - step;
         guard i >= 0 && i < pool.target_ids.len else { break; }
-        if !core::starts_with(pool.target_ids[i][..], "dns:") { continue; }
+        let tid .= pool.target_ids[i];
+        if !core::starts_with(tid[..], "dns:") { continue; }
         if match_existing_dns_target(pool, i, unique_ips, unique_ids, upd, eff_weight, matched) {
             continue;
         }
@@ -442,15 +443,17 @@ fn append_new_dns_targets(
         guard k < unique_ips.len && k < unique_ids.len && k < 16 else { break; }
         if matched[k] { continue; }
         guard pool.cluster.targets.len < config::MAX_TARGETS_PER_POOL else { break; }
-        if state::find_target_index(pool, unique_ids[k][..]) >= 0 { continue; }
+        let u_id .= unique_ids[k];
+        let u_ip .= unique_ips[k];
+        if state::find_target_index(pool, u_id[..]) >= 0 { continue; }
         let saved_len = pool.cluster.targets.len;
         guard proxy::add_upstream_target_tls(
-            pool.cluster, unique_ips[k][..], upd.port, eff_weight, upd.use_tls, upd.sni_host[..],
+            pool.cluster, u_ip[..], upd.port, eff_weight, upd.use_tls, upd.sni_host[..],
         ) else {
             continue;
         }
         let new_idx = saved_len as i32;
-        guard pool.target_ids.try_push(unique_ids[k]) &&
+        guard pool.target_ids.try_push(u_id) &&
             pool.target_stats.try_push(state::TargetStats { .. }) &&
             proxy::register_target_for_probing(pool.health_checker, new_idx) else {
             let _ = proxy::remove_upstream_target(pool.cluster, new_idx);

@@ -16,7 +16,7 @@ import .conn_upstream_internal;
 fn drain_relay_to_upstream_tx(slot: dataplane::ConnSlot&) -> bool {
     for _ in 2 {
         let d = proxy::relay_drain_to_upstream(slot.relay);
-        let space = core::sub_sat_i64(slot.upstream_tx.cap, slot.upstream_tx.len);
+        let space = slot.upstream_tx.cap - slot.upstream_tx.len;
         if d.len == 0 || space <= 0 {
             break;
         }
@@ -29,17 +29,21 @@ fn drain_relay_to_upstream_tx(slot: dataplane::ConnSlot&) -> bool {
 }
 
 fn drain_relay_to_client_tx(slot: dataplane::ConnSlot&) -> bool {
+    var added: i64 = 0;
     for _ in 2 {
         let d = proxy::relay_drain_to_client(slot.relay);
-        let space = core::sub_sat_i64(slot.client_tx.cap, slot.client_tx.len);
+        let space = slot.client_tx.cap - slot.client_tx.len;
         if d.len == 0 || space <= 0 {
             break;
         }
         let step = min(d.len, space);
         guard step > 0 && step <= d.len else { break; }
         guard slot.client_tx.try_append(d[..step]) else { return false; };
-        slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, step as u64);
+        added += step;
         let _ = proxy::relay_advance_client(slot.relay, step);
+    }
+    if added > 0 {
+        slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, added as u64);
     }
     return true;
 }
@@ -371,29 +375,20 @@ fn close_ws_tunnel_and_sync(
     enter_closing_stage(slot, now_ns);
 }
 
-inline fn maybe_shutdown_tcp_half_close(
-    slot:    dataplane::ConnSlot&,
-    u_empty: bool,
-    c_empty: bool,
-) {
-    guard slot.is_tcp_stream else { return; }
-    if slot.client_eof && u_empty && !slot.tcp_upstream_shutwr && slot.upstream_fd >= 0 {
-        let _ = net::tcp_shutdown(slot.upstream_fd, net::SHUT_WR);
-        slot.tcp_upstream_shutwr = true;
-    }
-    if slot.upstream_eof && c_empty && !slot.tcp_client_shutwr && slot.client_fd >= 0 {
-        let _ = net::tcp_shutdown(slot.client_fd, net::SHUT_WR);
-        slot.tcp_client_shutwr = true;
-    }
-}
-
 inline fn is_ws_tunnel_eof(slot: dataplane::ConnSlot&) -> bool {
     let u_empty = !slot_has_upstream_tx_pending(slot) &&
         proxy::relay_drain_to_upstream(slot.relay).len == 0;
     let c_empty = !slot_has_client_tx_pending(slot) &&
         proxy::relay_drain_to_client(slot.relay).len == 0;
-    maybe_shutdown_tcp_half_close(slot, u_empty, c_empty);
     if slot.is_tcp_stream {
+        if slot.client_eof && u_empty && !slot.tcp_upstream_shutwr && slot.upstream_fd >= 0 {
+            let _ = net::tcp_shutdown(slot.upstream_fd, net::SHUT_WR);
+            slot.tcp_upstream_shutwr = true;
+        }
+        if slot.upstream_eof && c_empty && !slot.tcp_client_shutwr && slot.client_fd >= 0 {
+            let _ = net::tcp_shutdown(slot.client_fd, net::SHUT_WR);
+            slot.tcp_client_shutwr = true;
+        }
         return slot.upstream_eof && c_empty && slot.client_eof && u_empty;
     }
     return (slot.upstream_eof && c_empty) || (slot.client_eof && u_empty);

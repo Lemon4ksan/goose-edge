@@ -9,12 +9,10 @@ import config.config;
 import router.router;
 import .types;
 
-struct H1RequestParseTmp {
-    method:        u8[..16]        = [],
-    url:           u8[..2048]      = [],
-    is_http10:     bool            = false,
-    headers:       http::HeaderMap = http::HeaderMap { .. },
-    presence_mask: u32             = 0,
+struct H1RequestLineTmp {
+    method:    u8[..16]   = [],
+    url:       u8[..2048] = [],
+    is_http10: bool       = false,
 }
 
 struct H1ExpectPolicy {
@@ -69,7 +67,7 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
     let active = raw[start_off..];
     let hdr_rel = core::fast_find_crlfcrlf(active);
     let measured = if hdr_rel >= 0 {
-        core::add_sat_i64(hdr_rel, dataplane::H1_CRLF_TERM_LEN)
+        hdr_rel + dataplane::H1_CRLF_TERM_LEN
     } else {
         active.len
     };
@@ -77,7 +75,7 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
         return 0, -1, dataplane::H1_PARSE_ERROR, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
     }
     var scan_slice = active;
-    if hdr_rel >= 0 && measured <= active.len {
+    if hdr_rel >= 0 && measured >= 0 && measured <= active.len {
         scan_slice = active[..measured];
     }
     if has_bare_lf_or_cr(scan_slice) {
@@ -148,7 +146,7 @@ fn has_valid_chunked_te_header(headers: const http::HeaderMap&) -> bool {
         if !http::entry_name(headers, entry).eq_ascii_fold("transfer-encoding") {
             continue;
         }
-        te_cnt = core::add_sat_i64(te_cnt, 1);
+        te_cnt += 1;
         let te_val = http::entry_value(headers, entry).trim_lws();
         guard te_cnt == 1 && te_val.eq_ascii_fold("chunked") else { return false; }
     }
@@ -220,33 +218,34 @@ fn is_h1_websocket_upgrade(
     for &entry in headers.entries {
         let name = http::entry_name(headers, entry);
         if name.eq_ascii_fold("sec-websocket-key") {
-            key_cnt = core::add_sat_i64(key_cnt, 1);
+            key_cnt += 1;
             let k = http::entry_value(headers, entry).trim_lws();
             var decoded: u8[..24] = [];
             key_ok = k.len == dataplane::H1_WS_KEY_B64_LEN &&
                 core::base64_decode(k, decoded) &&
                 decoded.len == dataplane::H1_WS_KEY_RAW_LEN;
         } else if name.eq_ascii_fold("sec-websocket-version") {
-            ver_cnt = core::add_sat_i64(ver_cnt, 1);
+            ver_cnt += 1;
             ver_ok = http::entry_value(headers, entry).trim_lws() == "13";
         }
     }
     return key_cnt == 1 && ver_cnt == 1 && key_ok && ver_ok;
 }
 
-// Parses the request line and headers of a raw HTTP/1.x header block into `tmp` and `tracker`.
+// Parses the request line into `tmp` and headers directly into `out_head` without copying HeaderMap.
 //
 // Example:
 //   head_block = "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", start_off = 0
-//   returns: ok = true, tmp.method = "GET", tmp.url = "/ok"
-fn parse_h1_tmp_block(
+//   returns: ok = true, tmp.method = "GET", tmp.url = "/ok", out_head.headers populated
+fn parse_h1_head_into(
     head_block: const u8[:],
     start_off:  i64,
-    tmp:        H1RequestParseTmp&,
+    tmp:        H1RequestLineTmp&,
+    out_head:   dataplane::ProxyRequestHead&,
     tracker:    http::HeaderPresenceTracker&,
 ) -> bool {
     let line_end = core::find_crlf(head_block);
-    guard line_end > 0 && line_end <= head_block.len else { return false; }
+    guard line_end > 0 && line_end <= head_block.len - 2 else { return false; }
     let req_line = head_block[..line_end];
     guard !req_line.contains_byte('\n') && !req_line.contains_byte('\r') else { return false; }
     guard server::parse_http1_request_line(req_line, tmp, server::RequestTargetMode.OriginOnly) else {
@@ -256,14 +255,14 @@ fn parse_h1_tmp_block(
         router::is_valid_match_uri(tmp.url[..]) else {
         return false;
     }
-    let hdr_off = core::add_sat_i64(line_end, 2);
-    guard hdr_off <= head_block.len else { return false; }
-    let abs_off = core::add_sat_i64(start_off, hdr_off);
-    return server::parse_http1_headers_stream(head_block[hdr_off..], tmp, tracker, abs_off);
+    let hdr_off = line_end + 2;
+    return server::parse_http1_headers_stream(
+        head_block[hdr_off..], out_head, tracker, start_off + hdr_off,
+    );
 }
 
 fn commit_parsed_h1_head(
-    tmp:             const H1RequestParseTmp&,
+    tmp:             const H1RequestLineTmp&,
     body_mode:       proxy::StreamBodyMode,
     content_length:  i64,
     continue_100:    bool,
@@ -283,16 +282,15 @@ fn commit_parsed_h1_head(
         return dataplane::H1_PARSE_ERROR;
     }
 
-    let has_close = http::is_token_in_connection_header_map(tmp.headers, "close");
-    let has_ka = http::is_token_in_connection_header_map(tmp.headers, "keep-alive");
-    out_head.headers = tmp.headers;
+    let has_close = http::is_token_in_connection_header_map(out_head.headers, "close");
+    let has_ka = http::is_token_in_connection_header_map(out_head.headers, "keep-alive");
     out_head.body_mode = body_mode;
     out_head.content_length = content_length;
     out_head.is_http10 = tmp.is_http10;
     out_head.keep_alive = if tmp.is_http10 { !has_close && has_ka } else { !has_close };
     out_head.expect_continue = continue_100;
     out_head.is_ws_upgrade = is_h1_websocket_upgrade(
-        tmp.headers, out_head.method[..], tmp.is_http10, body_mode, content_length,
+        out_head.headers, out_head.method[..], tmp.is_http10, body_mode, content_length,
     );
     out_body_offset = head_end;
     return dataplane::H1_PARSE_OK;

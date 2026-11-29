@@ -21,6 +21,7 @@ struct ProxyRequestHead {
     scheme:          u8[..16]              = "http",
     client_ip:       u8[..64]              = [],
     headers:         http::HeaderMap       = http::HeaderMap { .. },
+    presence_mask:   u32                   = 0,
     body_mode:       proxy::StreamBodyMode = proxy::StreamBodyMode.FixedLength,
     content_length:  i64                   = 0,
     keep_alive:      bool                  = true,
@@ -64,6 +65,7 @@ fn reset_proxy_request_head(head: ProxyRequestHead&) {
     let _ = head.scheme.try_set("http");
     head.client_ip.clear();
     http::reset_for_keep_alive(head.headers);
+    head.presence_mask = 0;
     head.body_mode = proxy::StreamBodyMode.FixedLength;
     head.content_length = 0;
     head.keep_alive = true;

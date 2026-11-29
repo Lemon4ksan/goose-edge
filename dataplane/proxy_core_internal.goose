@@ -565,8 +565,14 @@ fn check_route_rate_limit_allowed(
 ) -> bool {
     guard rt_cfg.enabled else { return true; }
     let ri = route_idx as i64;
-    guard ensure_route_rate_limiter(limiters, route_idx, rt_cfg) &&
-        ri >= 0 && ri < limiters.len else {
+    guard ensure_route_rate_limiter(limiters, route_idx, rt_cfg) else {
+        emit_error_decision(
+            out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false,
+            via_name, 0, altsvc_val,
+        );
+        return false;
+    }
+    guard ri >= 0 && ri < limiters.len else {
         emit_error_decision(
             out_dec, rfc::STATUS_INTERNAL_SERVER_ERROR, "rate limiter unavailable", false,
             via_name, 0, altsvc_val,
@@ -714,7 +720,9 @@ fn evaluate_request_core_spill(
     }
 
     let ri = r_match.route_idx as i64;
-    let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, snap.routes[ri].pool[..]);
+    guard ri >= 0 && ri < snap.routes.len else { return false; }
+    let rcfg .= snap.routes[ri];
+    let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, rcfg.pool[..]);
     guard pool_idx >= 0 && pool_idx < snap.pools.len else {
         emit_gateway_error_decision(
             snap, head, req_arena, out_dec, rfc::STATUS_SERVICE_UNAVAILABLE,

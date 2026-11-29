@@ -69,9 +69,10 @@ fn validate_listeners(
         let l .= listeners[i];
         guard validate_listener(l, acme) else { return false; }
         for j in i {
-            if listeners[j].name[..] == l.name[..] { return false; }
-            if listeners[j].bind_port == l.bind_port &&
-               listeners[j].bind_host[..].eq_ascii_fold(l.bind_host[..]) {
+            let prev .= listeners[j];
+            if prev.name[..] == l.name[..] { return false; }
+            if prev.bind_port == l.bind_port &&
+               prev.bind_host[..].eq_ascii_fold(l.bind_host[..]) {
                 return false;
             }
         }
@@ -131,7 +132,8 @@ fn validate_pool_targets(targets: const config::TargetConfig[:]) -> bool {
             return false;
         }
         for j in i {
-            if targets[j].id[..] == t.id[..] { return false; }
+            let prev .= targets[j];
+            if prev.id[..] == t.id[..] { return false; }
         }
     }
     return true;
@@ -201,7 +203,8 @@ fn validate_pools(pools: const config::PoolConfig[:]) -> bool {
         let p .= pools[i];
         guard validate_pool(p) else { return false; }
         for j in i {
-            if pools[j].name[..] == p.name[..] { return false; }
+            let prev .= pools[j];
+            if prev.name[..] == p.name[..] { return false; }
         }
     }
     return true;

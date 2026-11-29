@@ -12,6 +12,10 @@ const HOST_TIER_CATCHALL: i32 = 1;
 const HOST_TIER_WILDCARD: i32 = 2;
 const HOST_TIER_EXACT:    i32 = 3;
 
+// ASCII 0x21..0x7E excluding '/', '\\', '@', '?', '#', '[', ']', ':', '*'.
+const VALID_HOST_LO: u64 = 0x7BFF7BF600000000;
+const VALID_HOST_HI: u64 = 0x7FFFFFFFC7FFFFFE;
+
 fn is_valid_port_str(port_str: const u8[:]) -> bool {
     guard port_str.len > 0 && port_str.len <= 5 else { return false; }
     let port, ok = port_str.parse_u32_dec();
@@ -19,9 +23,13 @@ fn is_valid_port_str(port_str: const u8[:]) -> bool {
 }
 
 inline fn is_valid_domain_char(b: u8) -> bool {
-    if b <= 0x20 || b >= 0x7F { return false; }
-    return b != '/' && b != '\\' && b != '@' && b != '?' && b != '#' &&
-        b != '[' && b != ']' && b != ':' && b != '*';
+    if b < 64 {
+        return ((VALID_HOST_LO >> b) & 1) != 0;
+    }
+    if b < 128 {
+        return ((VALID_HOST_HI >> (b - 64)) & 1) != 0;
+    }
+    return false;
 }
 
 fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
@@ -80,58 +88,68 @@ fn is_forbidden_encoded_byte(hi: i32, lo: i32, is_path: bool) -> bool {
     return is_path && (val == 0x2F || val == 0x5C);
 }
 
+inline fn is_pct_dot_at(seg: const u8[:], off: i64) -> bool {
+    guard off >= 0 && off + 2 < seg.len else { return false; }
+    return seg[off] == '%' && seg[off + 1] == '2' && ((seg[off + 2] | 0x20) == 'e');
+}
+
 fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
-    var dots: i64 = 0;
-    var i:    i64 = 0;
-    while i < seg.len {
-        if seg[i] == '.' {
-            dots += 1;
-            i += 1;
-            continue;
-        }
-        let is_pct_dot = seg[i] == '%' && i + 2 < seg.len &&
-            seg[i + 1] == '2' && (seg[i + 2] == 'e' || seg[i + 2] == 'E');
-        guard is_pct_dot else { return false; }
-        dots += 1;
-        i += 3;
-    }
-    return dots == 1 || dots == 2;
+    return match seg.len {
+        1 => seg[0] == '.',
+        2 => seg[0] == '.' && seg[1] == '.',
+        3 => is_pct_dot_at(seg, 0),
+        4 => (seg[0] == '.' && is_pct_dot_at(seg, 1)) || (is_pct_dot_at(seg, 0) && seg[3] == '.'),
+        6 => is_pct_dot_at(seg, 0) && is_pct_dot_at(seg, 3),
+        _ => false,
+    };
 }
 
-fn has_safe_uri_encoding(s: const u8[:], is_path: bool) -> bool {
-    var i: i64 = 0;
-    while i < s.len {
-        if is_path && s[i] == '\\' { return false; }
-        if s[i] != '%' {
-            i += 1;
+fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
+    guard i + 2 < s.len else { return false; }
+    let hi = core::hex_digit_to_val(s[i + 1]);
+    let lo = core::hex_digit_to_val(s[i + 2]);
+    return hi >= 0 && lo >= 0 && !is_forbidden_encoded_byte(hi, lo, is_path);
+}
+
+fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
+    var skip:        i64  = 0;
+    var seg_start:   i64  = 1;
+    var seg_suspect: bool = false;
+    for b, i in s {
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
-        guard i + 2 < s.len else { return false; }
-        let hi = core::hex_digit_to_val(s[i + 1]);
-        let lo = core::hex_digit_to_val(s[i + 2]);
-        guard hi >= 0 && lo >= 0 && !is_forbidden_encoded_byte(hi, lo, is_path) else {
-            return false;
+        guard b > 0x20 && b != 0x7F && b != '#' else { return false; }
+        if is_path {
+            guard b != '\\' else { return false; }
+            if b == '/' && i > 0 {
+                if seg_suspect && seg_start >= 0 && seg_start <= i &&
+                    is_dot_segment_encoded(s[seg_start..i]) {
+                    return false;
+                }
+                seg_start = i + 1;
+                seg_suspect = false;
+                continue;
+            }
+            if b == '.' { seg_suspect = true; }
         }
-        i += 3;
+        if b == '%' {
+            guard is_valid_pct_escape(s, i, is_path) else { return false; }
+            seg_suspect = true;
+            skip = 2;
+        }
+    }
+    if is_path && seg_suspect && seg_start >= 0 && seg_start <= s.len {
+        return !is_dot_segment_encoded(s[seg_start..]);
     }
     return true;
 }
 
-fn has_no_dot_segments(path: const u8[:]) -> bool {
-    var pos: i64 = 1;
-    while pos <= path.len {
-        guard pos >= 0 && pos <= path.len else { break; }
-        let rel = path[pos..].index_of_byte('/');
-        var end = path.len;
-        if rel >= 0 && pos + rel <= path.len {
-            end = pos + rel;
-        }
-        guard end >= pos && end <= path.len else { break; }
-        if is_dot_segment_encoded(path[pos..end]) { return false; }
-        if rel < 0 { break; }
-        pos = end + 1;
-    }
-    return true;
+fn validate_match_uri_parts(path: const u8[:], query: const u8[:], has_query: bool) -> bool {
+    guard path.len > 0 && path[0] == '/' else { return false; }
+    guard validate_uri_part(path, true) else { return false; }
+    return !has_query || validate_uri_part(query, false);
 }
 
 fn select_best_route_idx(

@@ -32,8 +32,8 @@ inline fn cert_display_domain(
     if meta.domain.len > 0 { return meta.domain[..]; }
     let li = meta.listener_idx as i64;
     if li >= 0 && li < st.listeners.len {
-        let l_name = st.listeners[li].name[..];
-        if l_name.len > 0 { return l_name; }
+        let l .= st.listeners[li];
+        if l.name.len > 0 { return l.name[..]; }
     }
     return "default";
 }
@@ -162,8 +162,9 @@ fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
                 break;
             }
             if j > 0 { out.push(','); }
+            let tid .= p.target_ids[j];
             append_status_target_json(
-                p.target_ids[j][..], p.cluster.targets[j], p.target_stats[j], out,
+                tid[..], p.cluster.targets[j], p.target_stats[j], out,
             );
         }
         out.push(']');
@@ -173,6 +174,10 @@ fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
 }
 
 fn append_prom_label_val(val: const u8[:], out: u8[>..]&) {
+    if core::find_byteset(val, "\\\"\n") < 0 {
+        out.append(val);
+        return;
+    }
     for b in val {
         if b == '\\' {
             out.append("\\\\");
@@ -235,6 +240,19 @@ inline fn append_prom_pool_class_u64(
     out.push('\n');
 }
 
+inline fn append_prom_target_prefix(
+    out:         u8[>..]&,
+    metric_name: const u8[:],
+    pool_name:   const u8[:],
+    target_id:   const u8[:],
+) {
+    out.append(metric_name);
+    out.append("{pool=\"");
+    append_prom_label_val(pool_name, out);
+    out.append("\",target=\"");
+    append_prom_label_val(target_id, out);
+}
+
 inline fn append_prom_target_i64(
     out:         u8[>..]&,
     metric_name: const u8[:],
@@ -242,11 +260,7 @@ inline fn append_prom_target_i64(
     target_id:   const u8[:],
     val:         i64,
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
-    append_prom_label_val(pool_name, out);
-    out.append("\",target=\"");
-    append_prom_label_val(target_id, out);
+    append_prom_target_prefix(out, metric_name, pool_name, target_id);
     out.append("\"} ");
     val.format_i64_dec(out);
     out.push('\n');
@@ -259,11 +273,7 @@ inline fn append_prom_target_u64(
     target_id:   const u8[:],
     val:         u64,
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
-    append_prom_label_val(pool_name, out);
-    out.append("\",target=\"");
-    append_prom_label_val(target_id, out);
+    append_prom_target_prefix(out, metric_name, pool_name, target_id);
     out.append("\"} ");
     val.format_u64_dec(out);
     out.push('\n');
@@ -277,11 +287,7 @@ inline fn append_prom_target_class_u64(
     status_class: const u8[:],
     val:          u64,
 ) {
-    out.append(metric_name);
-    out.append("{pool=\"");
-    append_prom_label_val(pool_name, out);
-    out.append("\",target=\"");
-    append_prom_label_val(target_id, out);
+    append_prom_target_prefix(out, metric_name, pool_name, target_id);
     out.append("\",status_class=\"");
     out.append(status_class);
     out.append("\"} ");
@@ -324,11 +330,12 @@ fn append_prom_target_counter_metrics(st: const state::CoordinatorState&, out: u
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             guard j < p.target_ids.len && j < p.target_stats.len else { break; }
+            let tid .= p.target_ids[j];
             append_prom_target_u64(
                 out,
                 "edge_target_requests_total",
                 p.name[..],
-                p.target_ids[j][..],
+                tid[..],
                 p.target_stats[j].requests_total,
             );
         }
@@ -341,16 +348,16 @@ fn append_prom_target_counter_metrics(st: const state::CoordinatorState&, out: u
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             guard j < p.target_ids.len && j < p.target_stats.len else { break; }
-            let tid = p.target_ids[j][..];
+            let tid .= p.target_ids[j];
             let ts .= p.target_stats[j];
             append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid, "2xx", ts.status_2xx_total,
+                out, "edge_target_responses_total", p.name[..], tid[..], "2xx", ts.status_2xx_total,
             );
             append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid, "4xx", ts.status_4xx_total,
+                out, "edge_target_responses_total", p.name[..], tid[..], "4xx", ts.status_4xx_total,
             );
             append_prom_target_class_u64(
-                out, "edge_target_responses_total", p.name[..], tid, "5xx", ts.status_5xx_total,
+                out, "edge_target_responses_total", p.name[..], tid[..], "5xx", ts.status_5xx_total,
             );
         }
     }
@@ -364,8 +371,9 @@ fn append_prom_target_health_and_drain(st: const state::CoordinatorState&, out: 
         let cnt = min(p.cluster.targets.len, p.target_ids.len);
         for j in cnt {
             guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
+            let tid .= p.target_ids[j];
             let h_val: i64 = if p.cluster.targets[j].is_healthy { 1 } else { 0 };
-            append_prom_target_i64(out, "edge_target_health", p.name[..], p.target_ids[j][..], h_val);
+            append_prom_target_i64(out, "edge_target_health", p.name[..], tid[..], h_val);
         }
     }
 
@@ -376,8 +384,9 @@ fn append_prom_target_health_and_drain(st: const state::CoordinatorState&, out: 
         let cnt = min(p.cluster.targets.len, p.target_ids.len);
         for j in cnt {
             guard j < p.cluster.targets.len && j < p.target_ids.len else { break; }
+            let tid .= p.target_ids[j];
             let d_val: i64 = if p.cluster.targets[j].draining { 1 } else { 0 };
-            append_prom_target_i64(out, "edge_target_draining", p.name[..], p.target_ids[j][..], d_val);
+            append_prom_target_i64(out, "edge_target_draining", p.name[..], tid[..], d_val);
         }
     }
 }
@@ -390,8 +399,9 @@ fn append_prom_target_conn_and_rtt(st: const state::CoordinatorState&, out: u8[>
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             guard j < p.target_ids.len && j < p.target_stats.len else { break; }
+            let tid .= p.target_ids[j];
             append_prom_target_i64(
-                out, "edge_target_active_conns", p.name[..], p.target_ids[j][..],
+                out, "edge_target_active_conns", p.name[..], tid[..],
                 p.target_stats[j].active_conns,
             );
         }
@@ -404,8 +414,9 @@ fn append_prom_target_conn_and_rtt(st: const state::CoordinatorState&, out: u8[>
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
             guard j < p.target_ids.len && j < p.target_stats.len else { break; }
+            let tid .= p.target_ids[j];
             append_prom_target_u64(
-                out, "edge_target_rtt_us", p.name[..], p.target_ids[j][..],
+                out, "edge_target_rtt_us", p.name[..], tid[..],
                 p.target_stats[j].last_rtt_us,
             );
         }

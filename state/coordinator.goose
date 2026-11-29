@@ -309,20 +309,11 @@ fn preserve_acme_state_on_reload(old_st: const CoordinatorState&, staged: Coordi
         if state_internal::find_sni_meta_index(staged.sni_certs[..], meta.domain[..], -1, false) >= 0 {
             continue;
         }
-        let c_end = core::add_sat_i64(meta.cert_off, meta.cert_len);
-        let k_end = core::add_sat_i64(meta.key_off, meta.key_len);
-        guard meta.cert_off >= 0 && meta.cert_len > 0 && c_end >= meta.cert_off &&
-            c_end <= old_st.sni_cert_arena.len && meta.key_off >= 0 && meta.key_len > 0 &&
-            k_end >= meta.key_off && k_end <= old_st.sni_key_arena.len else {
-            return false;
-        }
-        guard upsert_sni_cert_storage(
-            staged,
-            meta.domain[..],
-            old_st.sni_cert_arena[meta.cert_off..c_end],
-            old_st.sni_key_arena[meta.key_off..k_end],
-            -1,
-            SniCertKind.AcmeManaged,
+        let creds, ok_c = extract_sni_arena_creds(
+            old_st.sni_cert_arena[..], old_st.sni_key_arena[..], meta,
+        );
+        guard ok_c && upsert_sni_cert_storage(
+            staged, meta.domain[..], creds.cert_pem, creds.key_pem, -1, SniCertKind.AcmeManaged,
         ) else {
             return false;
         }
@@ -379,10 +370,9 @@ fn is_reload_topology_compatible(
         return false;
     }
     for &old_d, i in st.acme.domains {
-        guard i < new_cfg.acme.domains.len &&
-            old_d[..].eq_ascii_fold(new_cfg.acme.domains[i][..]) else {
-            return false;
-        }
+        guard i < new_cfg.acme.domains.len else { return false; }
+        let new_d .= new_cfg.acme.domains[i];
+        guard old_d[..].eq_ascii_fold(new_d[..]) else { return false; }
     }
     if st.acme.enabled {
         guard st.acme.directory_url[..] == new_cfg.acme.directory_url[..] &&
@@ -497,7 +487,7 @@ fn apply_telemetry_batch(
         ts.worker_active_conns[w_i] = max(batch.active_conns_snapshot, 0);
         var sum: i64 = 0;
         for w_idx in config::MAX_WORKERS {
-            sum = core::add_sat_i64(sum, ts.worker_active_conns[w_idx]);
+            sum += ts.worker_active_conns[w_idx];
         }
         let clamped = min(sum, 0x7FFFFFFF) as! i32;
         ts.active_conns = clamped;
@@ -537,7 +527,7 @@ fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&)
     for &ch in st.acme_challenges {
         if core::ct_eq_bytes(ch.token[..], ev.token[..]) {
             guard ch.key_auth.try_set(ev.key_auth[..]) else { return false; }
-            st.config_version = core::add_sat_u64(st.config_version, 1);
+            st.config_version += 1;
             return true;
         }
     }
@@ -562,13 +552,15 @@ fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -
     }
     guard found_idx >= 0 else { return false; }
 
-    var i = found_idx;
-    let last = core::sub_sat_i64(st.acme_challenges.len, 1);
-    while i < last {
+    let last = st.acme_challenges.len - 1;
+    for k in (last - found_idx) {
+        let i = found_idx + k;
         let next_i = i + 1;
-        guard i >= 0 && next_i < st.acme_challenges.len else { break; }
+        guard i >= 0 && next_i >= 0 &&
+            i < st.acme_challenges.len && next_i < st.acme_challenges.len else {
+            break;
+        }
         st.acme_challenges[i] = st.acme_challenges[next_i];
-        i = next_i;
     }
     st.acme_challenges.resize(last);
     st.config_version = core::add_sat_u64(st.config_version, 1);
@@ -605,12 +597,12 @@ fn sync_discovered_pool_targets(
     }
     let p_i = find_pool_index(st, upd.pool_name[..]) as i64;
     guard p_i >= 0 && p_i < st.pools.len else { return false; }
+    let pool .= st.pools[p_i];
 
     var unique_ips: u8[..64][..16] = [];
     var unique_ids: u8[..64][..16] = [];
     state_internal::collect_unique_dns_targets(upd.ips, unique_ips, unique_ids);
 
-    let pool .= st.pools[p_i];
     // Fail-safe: keep existing targets on transient empty DNS results.
     guard unique_ips.len > 0 || pool.cluster.targets.len == 0 else { return false; }
     if unique_ips.len == 0 {

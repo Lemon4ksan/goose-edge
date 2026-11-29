@@ -123,8 +123,8 @@ thread_fn control_plane_thread(args: ControlThreadArgs) {
 
 fn wait_acme_coord_ack(ack_ring: const core::SpscRing&) -> bool {
     let dl = core::deadline_after(core::millis(ACME_BRIDGE_TIMEOUT_MS));
-    var ack_val: u64 = 0;
     while dl.remaining().nanos > 0 && !gateway_acme_should_stop() {
+        var ack_val: u64 = 0;
         if core::spsc_pop(ack_ring, ack_val) {
             return ack_val == 1;
         }
@@ -283,12 +283,14 @@ fn step_dns_discovery_specs(
     guard spec_n >= 0 && spec_n <= active_sync.specs.len else { return; }
     for i in spec_n {
         if dns_should_stop(stop_ring) { return; }
+        guard i < active_sync.specs.len else { break; }
+        let spec .= active_sync.specs[i];
         let now_ms = core::as_nanos(core::monotonic_now()) / 1000000;
         guard needs_immediate[i] || now_ms >= next_due_ms[i] else { continue; }
         needs_immediate[i] = false;
-        resolve_and_push_dns_spec(stop_ring, active_sync.specs[i]);
+        resolve_and_push_dns_spec(stop_ring, spec);
         let done_ms = core::as_nanos(core::monotonic_now()) / 1000000;
-        next_due_ms[i] = core::add_sat_u64(done_ms, active_sync.specs[i].interval_ms);
+        next_due_ms[i] = done_ms + spec.interval_ms;
     }
 }
 

@@ -29,26 +29,33 @@ fn init_h2_stream_from_decision(
     end_stream: bool,
     now_ns:     u64,
 ) -> i32, bool {
-    let ci:  i64 = conn_idx;
-    let dpi: i64 = dec.pool_idx;
-    let dti: i64 = dec.target_idx;
-    let dri: i64 = dec.route_idx;
+    let ci = conn_idx as i64;
+    let dpi = dec.pool_idx as i64;
+    let dti = dec.target_idx as i64;
+    let dri = dec.route_idx as i64;
     guard ci >= 0 && ci < w.conns.len else { return -1, false; }
-    guard dpi >= 0 && dpi < snap.pools.len &&
-        dti >= 0 && dti < snap.pools[dpi].target_ids.len &&
-        dri >= 0 && dri < snap.routes.len else { return -1, false; }
+    let listener_idx = w.conns[ci].listener_idx;
+    guard dpi >= 0 && dpi < snap.pools.len && dri >= 0 && dri < snap.routes.len else {
+        return -1, false;
+    }
+    let pool .= snap.pools[dpi];
+    guard dti >= 0 && dti < pool.target_ids.len else { return -1, false; }
+    let tid .= pool.target_ids[dti];
+    let route .= snap.routes[dri];
     let stream_idx, ok_s = alloc_h2_stream_slot(w);
-    let si: i64 = stream_idx;
+    let si = stream_idx as i64;
     guard ok_s && si >= 0 && si < w.h2_streams.len else { return -1, false; }
     let stream .= w.h2_streams[si];
     stream.conn_idx = conn_idx;
     stream.stream_id = stream_id;
-    stream.listener_idx = w.conns[ci].listener_idx;
+    stream.listener_idx = listener_idx;
     stream.stage = dataplane::H2StreamStage.ConnectUpstream;
     stream.req_end_seen = end_stream;
     stream.req_end_flushed = end_stream && req_head.body_mode == proxy::StreamBodyMode.FixedLength;
     let _ = stream.req_method.try_set(req_head.method[..]);
-    dataplane_internal::set_bounded_log_str(stream.req_path, state::strip_query_for_access_log(req_head.uri[..]));
+    dataplane_internal::set_bounded_log_str(
+        stream.req_path, state::strip_query_for_access_log(req_head.uri[..]),
+    );
     stream.bytes_sent = 0;
     stream.access_logged = false;
     stream.req_body_mode = req_head.body_mode;
@@ -56,14 +63,14 @@ fn init_h2_stream_from_decision(
     stream.pool_idx = dec.pool_idx;
     stream.target_idx = dec.target_idx;
     stream.route_idx = dec.route_idx;
-    let _ = stream.pool_name.try_set(snap.pools[dpi].name[..]);
-    let _ = stream.target_id.try_set(snap.pools[dpi].target_ids[dti][..]);
-    let _ = stream.route_name.try_set(snap.routes[dri].name[..]);
+    let _ = stream.pool_name.try_set(pool.name[..]);
+    let _ = stream.target_id.try_set(tid[..]);
+    let _ = stream.route_name.try_set(route.name[..]);
     stream.disable_buffering = dec.disable_buffering;
     stream.allow_retry_connect = dec.allow_retry_connect;
-    stream.max_retries = snap.routes[dri].retry_idempotent_on_connect_fail;
+    stream.max_retries = route.retry_idempotent_on_connect_fail;
     stream.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
-    stream.max_body_bytes = snap.routes[dri].max_body_bytes;
+    stream.max_body_bytes = route.max_body_bytes;
     stream.req_start_ns = now_ns;
     stream.deadline_ns = dataplane_internal::calc_deadline_ns(
         now_ns, h2_stream_resolve_timeout(snap, stream, dataplane::PoolTimeoutKind.Connect),
@@ -76,13 +83,14 @@ fn init_h2_stream_from_decision(
     };
     stream.relay = proxy::relay_init(req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0);
     guard h2_slab_append(
-        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, dec.upstream_head[..],
+        w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
+        dec.upstream_head[..],
     ) else {
         stream.req_start_ns = 0;
         close_h2_stream_slot(w, snap, stream_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns);
         return -1, false;
     }
-    if dpi >= 0 && dpi < dataplane::TARGET_INDEX_CAP && dti >= 0 && dti < dataplane::TARGET_INDEX_CAP {
+    if dpi < dataplane::TARGET_INDEX_CAP && dti < dataplane::TARGET_INDEX_CAP {
         w.target_active_conns[dpi][dti] =
             core::add_sat_i64(w.target_active_conns[dpi][dti], 1) as i32;
         stream.counted_target_active = true;
@@ -226,9 +234,8 @@ fn handle_h2_request_data_event(
     now_ns:   u64,
 ) {
     let sidx = find_h2_stream_slot(w, conn_idx, ev.stream_id);
-    let si: i64 = sidx;
-    guard si >= 0 && si < w.h2_streams.len else { return; }
-    let stream .= w.h2_streams[si];
+    guard sidx >= 0 && sidx < w.h2_streams.len else { return; }
+    let stream .= w.h2_streams[sidx];
     let next_total = core::add_sat_i64(stream.req_body_bytes_relayed, ev.data.len);
     if stream.max_body_bytes > 0 && next_total > stream.max_body_bytes {
         fail_h2_stream_upstream(
@@ -273,8 +280,7 @@ fn dispatch_h2_session_event(
     }
     if ev.kind == http2::H2EdgeEventKind.RequestEnd {
         let sidx = find_h2_stream_slot(w, conn_idx, ev.stream_id);
-        let si: i64 = sidx;
-        if si >= 0 && si < w.h2_streams.len { w.h2_streams[si].req_end_seen = true; }
+        if sidx >= 0 && sidx < w.h2_streams.len { w.h2_streams[sidx].req_end_seen = true; }
         return true;
     }
     if ev.kind == http2::H2EdgeEventKind.StreamReset {
@@ -304,18 +310,19 @@ fn handle_h2_session_events(
     conn_idx: i32,
     now_ns:   u64,
 ) {
-    let ci: i64 = conn_idx;
-    guard ci >= 0 && ci < w.conns.len else { return; }
-    let slot .= w.conns[ci];
+    guard conn_idx >= 0 && conn_idx < w.conns.len else { return; }
+    let slot .= w.conns[conn_idx];
     var ev = http2::H2EdgeEventView { .. };
-    var processed: i64 = 0;
-    while processed < H2_MAX_EVENTS_PER_TICK {
+    var hit_limit = true;
+    for _ in H2_MAX_EVENTS_PER_TICK {
         guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
-        guard http2::h2_edge_poll_event_view(slot.h2_sess, ev) else { break; }
+        if !http2::h2_edge_poll_event_view(slot.h2_sess, ev) {
+            hit_limit = false;
+            break;
+        }
         guard dispatch_h2_session_event(w, snap, dec, conn_idx, slot, ev, now_ns) else { return; }
-        processed = core::add_sat_i64(processed, 1);
     }
-    if processed == H2_MAX_EVENTS_PER_TICK && slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex {
+    if hit_limit && slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex {
         slot.h2_needs_step = true;
     }
 }
@@ -371,7 +378,7 @@ fn h2_stream_relay_resp_work(hs: const dataplane::H2StreamSlot&, tx_pressured: b
         return true;
     }
     if h2_stream_upstream_plaintext_drained(hs) && !hs.relay.resp_done { return true; }
-    let u2c_unread = core::sub_sat_i64(hs.relay.u2c.buf.len, hs.relay.u2c.read_pos) > 0;
+    let u2c_unread = hs.relay.u2c.read_pos < hs.relay.u2c.buf.len;
     return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || hs.relay.resp_done);
 }
 
@@ -448,7 +455,7 @@ fn h2_stream_poll_interest(stream: const dataplane::H2StreamSlot&, tx_pressured:
     };
     let want_write = stream.upstream_tx.len > 0 || stream.upstream_tls_tx.len > 0 ||
         pend_tls > 0 || stream.up_head_bytes > 0 ||
-        core::sub_sat_i64(stream.relay.c2u.buf.len, stream.relay.c2u.read_pos) > 0;
+        stream.relay.c2u.read_pos < stream.relay.c2u.buf.len;
     let rx_room = stream.upstream_rx.len < stream.upstream_rx.cap &&
         (!stream.has_upstream_tls || stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap);
     let want_read = !stream.upstream_eof && !tx_pressured &&
@@ -504,6 +511,7 @@ fn sync_h2_conn_poll_interests(
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
     var ok_all = ok_c;
     for si in w.h2_streams.len {
+        guard si < w.h2_streams.len else { break; }
         if w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx {
             if !sync_h2_stream_upstream_poll(w, si as i32, w.h2_streams[si], tx_pressured) {
                 ok_all = false;
@@ -628,6 +636,7 @@ fn step_h2_multiplex_conn(
     handle_h2_session_events(w, snap, dec, conn_idx, now_ns);
     guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
     for si in w.h2_streams.len {
+        guard si < w.h2_streams.len else { break; }
         guard w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx else { continue; }
         step_h2_stream_slot(w, snap, dec, slot, si as i32, now_ns);
         guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }

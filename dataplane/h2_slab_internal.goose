@@ -66,11 +66,13 @@ fn free_h2_slab_chain(
     bytes: i64&,
 ) {
     var cur = head;
-    while cur >= 0 && cur < w.h2_slab_meta.len && cur < w.h2_slab_data.len {
-        let ci: i64 = cur;
-        let nxt = w.h2_slab_meta[ci].next;
+    for _ in (H2_MAX_WORKER_TX_SLABS + 1) {
+        let ci = cur as i64;
+        guard ci >= 0 && ci < w.h2_slab_meta.len && ci < w.h2_slab_data.len else { break; }
+        let m .= w.h2_slab_meta[ci];
+        let nxt = m.next;
         core::secure_zeroize_slice(w.h2_slab_data[ci].bytes[..]);
-        w.h2_slab_meta[ci] = dataplane::H2TxSlabMeta { .. };
+        m = dataplane::H2TxSlabMeta { .. };
         w.free_h2_slabs.push(cur);
         cur = nxt;
     }
@@ -89,11 +91,11 @@ fn rollback_h2_slab_append(
     saved_total: i64,
     saved_pos:   u16,
 ) {
-    let sti: i64 = saved_tail;
-    if sti >= 0 && sti < w.h2_slab_meta.len {
-        var extra_head = w.h2_slab_meta[sti].next;
-        w.h2_slab_meta[sti].next = -1;
-        w.h2_slab_meta[sti].tail = saved_pos;
+    if saved_tail >= 0 && saved_tail < w.h2_slab_meta.len {
+        let m .= w.h2_slab_meta[saved_tail];
+        var extra_head = m.next;
+        m.next = -1;
+        m.tail = saved_pos;
         var dummy_tail:  i32 = -1;
         var dummy_bytes: i64 = 0;
         free_h2_slab_chain(w, extra_head, dummy_tail, dummy_bytes);
@@ -110,7 +112,7 @@ fn ensure_h2_tail_slab(
     head: i32&,
     tail: i32&,
 ) -> bool {
-    let ti: i64 = tail;
+    let ti = tail as i64;
     if ti >= 0 && ti < w.h2_slab_meta.len && w.h2_slab_meta[ti].tail < H2_SLAB_BYTES {
         return true;
     }
@@ -136,35 +138,42 @@ fn h2_slab_append(
     let saved_head = head;
     let saved_tail = tail;
     let saved_total = total;
-    let sti:       i64 = saved_tail;
-    let saved_pos: u16 = if sti >= 0 && sti < w.h2_slab_meta.len { w.h2_slab_meta[sti].tail } else { 0 };
+    let sti = saved_tail as i64;
+    let saved_pos: u16 = if sti >= 0 && sti < w.h2_slab_meta.len {
+        w.h2_slab_meta[sti].tail
+    } else {
+        0
+    };
     var off: i64 = 0;
-    while off >= 0 && off < src.len {
+    var rem = src.len;
+    while rem > 0 {
         if !ensure_h2_tail_slab(w, head, tail) {
             rollback_h2_slab_append(
                 w, head, tail, total, saved_head, saved_tail, saved_total, saved_pos,
             );
             return false;
         }
-        let nti: i64 = tail;
-        guard nti >= 0 && nti < w.h2_slab_meta.len && nti < w.h2_slab_data.len else { return false; }
-        let m .= w.h2_slab_meta[nti];
-        let d .= w.h2_slab_data[nti];
-        let t_off: i64 = m.tail;
-        guard t_off >= 0 && t_off < H2_SLAB_BYTES else { return false; }
-        let take = min(H2_SLAB_BYTES - t_off, src.len - off);
-        guard take > 0 && t_off + take <= H2_SLAB_BYTES && off + take <= src.len else {
+        let nti = tail as i64;
+        guard nti >= 0 && nti < w.h2_slab_meta.len && nti < w.h2_slab_data.len else {
             return false;
         }
+        let m .= w.h2_slab_meta[nti];
+        let d .= w.h2_slab_data[nti];
+        let t_off = m.tail as i64;
+        guard t_off >= 0 && t_off < H2_SLAB_BYTES && off >= 0 && off <= src.len else {
+            return false;
+        }
+        let take = min(H2_SLAB_BYTES - t_off, rem);
         let dst = d.bytes[t_off..H2_SLAB_BYTES];
         let src_s = src[off..];
-        guard take <= dst.len && take <= src_s.len else { return false; }
+        guard take > 0 && take <= dst.len && take <= src_s.len else { return false; }
         for i in take {
             dst[i] = src_s[i];
         }
         m.tail = (t_off + take) as u16;
-        total = core::add_sat_i64(total, take);
+        total += take;
         off += take;
+        rem -= take;
     }
     return true;
 }
@@ -174,13 +183,12 @@ inline fn h2_conn_has_tx_backpressure(slot: const dataplane::ConnSlot&) -> bool 
 }
 
 fn h2_slab_peek(w: const dataplane::WorkerRuntime&, head: i32) -> const u8[:] {
-    let hi: i64 = head;
-    guard hi >= 0 && hi < w.h2_slab_meta.len && hi < w.h2_slab_data.len else { return ""; }
-    let m .= w.h2_slab_meta[hi];
+    guard head >= 0 && head < w.h2_slab_meta.len && head < w.h2_slab_data.len else { return ""; }
+    let m .= w.h2_slab_meta[head];
     let h: i64 = m.head;
     let t: i64 = m.tail;
     guard h >= 0 && t > h && t <= H2_SLAB_BYTES else { return ""; }
-    return w.h2_slab_data[hi].bytes[h..t];
+    return w.h2_slab_data[head].bytes[h..t];
 }
 
 fn h2_slab_consume(
@@ -193,19 +201,18 @@ fn h2_slab_consume(
     var rem = n;
     while rem > 0 {
         let cur = head;
-        let ci: i64 = cur;
-        guard ci >= 0 && ci < w.h2_slab_meta.len && ci < w.h2_slab_data.len else { break; }
-        let mh: i64 = w.h2_slab_meta[ci].head;
-        let mt: i64 = w.h2_slab_meta[ci].tail;
-        let avail = max(0, mt - mh);
-        let take = min(avail, rem);
-        w.h2_slab_meta[ci].head = (mh + take) as u16;
-        total = core::sub_sat_i64(total, take);
+        guard cur >= 0 && cur < w.h2_slab_meta.len && cur < w.h2_slab_data.len else { break; }
+        let m .= w.h2_slab_meta[cur];
+        let mh: i64 = m.head;
+        let mt: i64 = m.tail;
+        let take = min(max(0, mt - mh), rem);
+        m.head = (mh + take) as u16;
+        total = max(0, total - take);
         rem -= take;
-        if w.h2_slab_meta[ci].head >= w.h2_slab_meta[ci].tail {
-            let nxt = w.h2_slab_meta[ci].next;
-            core::secure_zeroize_slice(w.h2_slab_data[ci].bytes[..]);
-            w.h2_slab_meta[ci] = dataplane::H2TxSlabMeta { .. };
+        if m.head >= m.tail {
+            let nxt = m.next;
+            core::secure_zeroize_slice(w.h2_slab_data[cur].bytes[..]);
+            m = dataplane::H2TxSlabMeta { .. };
             w.free_h2_slabs.push(cur);
             head = nxt;
             if head < 0 { tail = -1; }
@@ -376,7 +383,7 @@ fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::Co
     guard slot.h2_sess.slot_idx >= 0 else { return true; }
     w.h2_drain_scratch.clear();
     let n = http2::h2_edge_drain_wire(slot.h2_sess, w.h2_drain_scratch);
-    guard n > 0 else { return true; }
+    guard n > 0 && n <= w.h2_drain_scratch.len else { return true; }
     let ok = h2_slab_append(
         w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, w.h2_drain_scratch[..n],
     );
@@ -403,16 +410,18 @@ fn pump_one_h2_tx_slab_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::Con
 
 fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard drain_h2_session_into_slabs(w, slot) else { return false; }
-    var iters: i64 = 0;
-    while iters < H2_TX_SLAB_PUMP_ITERS {
+    var pumped_all = true;
+    for _ in H2_TX_SLAB_PUMP_ITERS {
         let rc = pump_one_h2_tx_slab_to_tls(w, slot);
         if rc < 0 { return false; }
-        if rc == 0 { break; }
-        iters = core::add_sat_i64(iters, 1);
+        if rc == 0 {
+            pumped_all = false;
+            break;
+        }
     }
     guard dataplane_internal::drain_tls_to_wire_buf(slot.client_tls, slot.client_tls_tx) else { return false; }
     guard dataplane_internal::flush_raw_wire_buf(slot.client_fd, slot.client_tls_tx) else { return false; }
-    if iters == H2_TX_SLAB_PUMP_ITERS && slot.h2_tx_bytes > 0 && slot.client_tls_tx.len == 0 {
+    if pumped_all && slot.h2_tx_bytes > 0 && slot.client_tls_tx.len == 0 {
         slot.h2_needs_step = true;
     }
     return true;

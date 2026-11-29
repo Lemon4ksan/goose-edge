@@ -106,6 +106,7 @@ fn alloc_h2_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         let si: i64 = idx;
         guard si >= 0 && si < w.h2_streams.len else { return -1, false; }
         reset_h2_stream_slot(w, w.h2_streams[si]);
+        guard si < w.h2_streams.len else { return -1, false; }
         w.h2_streams[si].in_use = true;
         return idx, true;
     }
@@ -160,14 +161,17 @@ fn release_or_park_h2_stream_fd(
         && !stream.upstream_use_tls
         && !stream.has_upstream_tls
         && pi >= 0
-        && pi < snap.pools.len
-        && ti >= 0
-        && ti < snap.pools[pi].cluster.targets.len else {
+        && pi < snap.pools.len else {
         net::tcp_close(stream.upstream_fd);
         return;
     }
+    let cl .= snap.pools[pi].cluster;
+    guard ti >= 0 && ti < cl.targets.len else {
+        net::tcp_close(stream.upstream_fd);
+        return;
+    }
+    let key = proxy_internal::build_upstream_pool_key(cl.targets[ti]);
     let _ = net::reclaim_idle_origin_groups(w.upstream_pool);
-    let key = proxy_internal::build_upstream_pool_key(snap.pools[pi].cluster.targets[ti]);
     let cid = net::register_connection(
         w.upstream_pool,
         key,
@@ -341,6 +345,7 @@ fn close_all_h2_streams_for_conn(
     now_ns:   u64,
 ) {
     for si in w.h2_streams.len {
+        guard si < w.h2_streams.len else { break; }
         if w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx {
             close_h2_stream_slot(w, snap, si as i32, dataplane::UpstreamEndMode.CloseSocket, now_ns);
         }
@@ -430,6 +435,8 @@ fn send_h2_local_status(
     var altsvc: u8[..64] = [];
     dataplane_internal::resolve_slot_altsvc_val(snap, w.conns[ci], altsvc);
     dataplane::reset_core_decision(dec);
-    dataplane_internal::emit_error_decision(dec, status, msg, true, dataplane_internal::resolve_via_name(snap), 0, altsvc[..]);
+    dataplane_internal::emit_error_decision(
+        dec, status, msg, true, dataplane_internal::resolve_via_name(snap), 0, altsvc[..],
+    );
     return send_h2_local_decision(w, snap, conn_idx, stream_id, dec, now_ns);
 }
