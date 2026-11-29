@@ -5,4 +5,4 @@ c_libs_windows = ["ws2_32", "mswsock"];
 c_flags_cc = ["-mstackrealign"];
 c_flags_cc_windows = ["-mstackrealign"];
 c_flags_msvc = ["/std:c11"];
-exclude = ["build", "docs"];
+exclude = ["build", "docs", "bench"];

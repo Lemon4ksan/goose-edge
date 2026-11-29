@@ -1,0 +1,10 @@
+# scope_name | kind (bench|stage) | path_prefixes [| bench_file]
+Router_Match_Exact_Strip | bench | router/ | bench/edge_hotpath_bench.goose
+H1_Parse_Request_Head | bench | dataplane/http1_frontend.goose,dataplane/http1_parse_internal.goose,dataplane/types.goose | bench/edge_hotpath_bench.goose
+ProxyCore_Evaluate_Forward | bench | dataplane/proxy_core.goose,dataplane/proxy_core_internal.goose,router/ | bench/edge_hotpath_bench.goose
+ProxyCore_Evaluate_Error | bench | dataplane/proxy_core.goose,dataplane/proxy_core_internal.goose | bench/edge_hotpath_bench.goose
+Snapshot_Encode_Decode | bench | state/snapshot.goose,state/snapshot_wire_internal.goose,state/types.goose | bench/edge_hotpath_bench.goose
+Spsc_Send_Recv_Frame | bench | state/spsc.goose | bench/edge_hotpath_bench.goose
+ProxyV2_Encode_IPv4 | bench | dataplane/conn_fsm.goose,dataplane/conn_io_internal.goose | bench/edge_hotpath_bench.goose
+Metrics_Render_Prom_Status | bench | state/metrics.goose,state/metrics_internal.goose | bench/edge_hotpath_bench.goose
+AccessLog_Format_NDJSON | bench | state/access_log.goose | bench/edge_hotpath_bench.goose
