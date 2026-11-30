@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -185,14 +185,6 @@ fn init_stream_common_from_decision<S>(
         now_ns,
         dataplane_internal::resolve_pool_timeout_ms(snap, stream, dataplane::PoolTimeoutKind.Connect),
     );
-    let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
-        proxy::StreamBodyMode.RawTunnel
-    } else {
-        proxy::StreamBodyMode.FixedLength
-    };
-    stream.relay = proxy::relay_init(
-        req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
-    );
     return h2_slab_append(
         w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
         dec.upstream_head[..],
@@ -280,7 +272,7 @@ fn select_slab_retry_target_common<S>(
 }
 
 fn finish_stream_tcp_connect_common<S>(
-    w:        const dataplane::WorkerRuntime&,
+    w:        dataplane::WorkerRuntime&,
     stream:   S&,
     target:   const proxy::UpstreamTarget&,
     write_ms: u64,
@@ -293,8 +285,15 @@ fn finish_stream_tcp_connect_common<S>(
     if target.use_tls {
         let ep, ok_tls = dataplane_internal::open_client_tls_for_target(w, target);
         guard ok_tls else { return false; }
+        let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
+        if !ok_tb {
+            tls::tls_endpoint_close(ep);
+            return false;
+        }
         stream.has_upstream_tls = true;
         stream.upstream_tls = ep;
+        stream.upstream_tls_buf_idx = tbi;
+        stream.upstream_tls_wire_pending = false;
         stream.stage = dataplane::H2StreamStage.UpstreamTlsHandshake;
     } else {
         stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
@@ -303,10 +302,12 @@ fn finish_stream_tcp_connect_common<S>(
 }
 
 fn begin_fresh_stream_dial_common<S>(
-    w:      dataplane::WorkerRuntime&,
-    snap:   const state::RuntimeSnapshot&,
-    stream: S&,
-    now_ns: u64,
+    w:          dataplane::WorkerRuntime&,
+    snap:       const state::RuntimeSnapshot&,
+    stream:     S&,
+    owner_kind: dataplane::UpstreamOwnerKind,
+    owner_idx:  i32,
+    now_ns:     u64,
 ) -> StreamDialOutcome {
     let pi = stream.pool_idx as i64;
     let ti = stream.target_idx as i64;
@@ -324,11 +325,16 @@ fn begin_fresh_stream_dial_common<S>(
         snap, stream, dataplane::PoolTimeoutKind.Connect,
     );
     let pooled_fd, pooled_cid, pool_hit = dataplane_internal::try_acquire_pooled_upstream(
-        w, target, now_ns,
+        w, target, owner_kind, owner_idx, now_ns,
     );
     if pool_hit {
         stream.upstream_fd = pooled_fd;
         stream.upstream_pool_conn_id = pooled_cid;
+        let ui = pooled_cid as i64;
+        if ui >= 0 && ui < w.up_conns.len {
+            stream.upstream_registered = w.up_conns[ui].registered;
+            stream.upstream_interest = w.up_conns[ui].interest;
+        }
         stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
         stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
         return StreamDialOutcome.PoolHit;
@@ -353,7 +359,7 @@ fn begin_fresh_stream_dial_common<S>(
 }
 
 fn step_stream_connect_common<S>(
-    w:      const dataplane::WorkerRuntime&,
+    w:      dataplane::WorkerRuntime&,
     snap:   const state::RuntimeSnapshot&,
     stream: S&,
     now_ns: u64,
@@ -380,47 +386,66 @@ fn step_stream_connect_common<S>(
     return StreamConnectStep.Ready;
 }
 
-fn flush_stream_upstream_tls_tx<S>(stream: S&) -> bool {
-    if stream.has_upstream_tls {
+fn flush_stream_upstream_tls_tx<S>(w: dataplane::WorkerRuntime&, stream: S&) -> bool {
+    let ti = stream.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return !stream.has_upstream_tls; }
+    if stream.has_upstream_tls && stream.upstream_tls_wire_pending {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            stream.upstream_tls, stream.upstream_tls_tx,
+            stream.upstream_tls, w.tls_bufs[ti].tx, w.io_scratch[..], stream.upstream_tls_wire_pending,
         ) else {
             return false;
         }
     }
-    return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, stream.upstream_tls_tx);
+    return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, w.tls_bufs[ti].tx);
 }
 
-fn pump_stream_upstream_rx_common<S>(stream: S&) -> bool {
+fn pump_stream_upstream_rx_buf<S>(
+    w:      dataplane::WorkerRuntime&,
+    stream: S&,
+    app_rx: u8[..16384]&,
+) -> bool {
     if !stream.has_upstream_tls {
         return dataplane_internal::pump_plain_side_rx(
-            stream.upstream_fd, stream.upstream_rx, stream.upstream_eof,
+            stream.upstream_fd, app_rx, stream.upstream_eof, w.io_scratch[..],
         );
     }
+    let ti = stream.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     return dataplane_internal::pump_tls_side_rx(
-        stream.upstream_fd, stream.upstream_tls, stream.upstream_rx,
-        stream.upstream_tls_rx, stream.upstream_tls_tx, stream.upstream_eof,
-        stream.upstream_tls_more_in,
+        stream.upstream_fd, stream.upstream_tls, app_rx,
+        w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, stream.upstream_eof,
+        stream.upstream_tls_more_in, stream.upstream_tls_wire_pending, w.io_scratch[..],
     );
 }
 
-inline fn stream_upstream_plaintext_drained<S>(s: const S&) -> bool {
-    return s.upstream_eof && s.upstream_rx.len == 0 &&
-        (!s.has_upstream_tls || !s.upstream_tls_more_in) && s.upstream_tls_rx.len == 0;
+inline fn stream_upstream_plaintext_drained_len<S>(
+    w:       const dataplane::WorkerRuntime&,
+    s:       const S&,
+    urx_len: i64,
+) -> bool {
+    return s.upstream_eof && urx_len == 0 &&
+        (!s.has_upstream_tls || !s.upstream_tls_more_in) &&
+        dataplane_internal::tls_side_rx_len(w, s.upstream_tls_buf_idx) == 0;
 }
 
-fn feed_stream_unframed_resp<S>(stream: S&, moved: bool&) -> bool {
-    if stream.upstream_rx.len > 0 {
-        let acc, ok = proxy::relay_feed_upstream(stream.relay, stream.upstream_rx[..]);
+fn feed_stream_unframed_resp_buf<S>(
+    w:      const dataplane::WorkerRuntime&,
+    stream: S&,
+    urx:    u8[..16384]&,
+    rel:    proxy::StreamRelayState&,
+    moved:  bool&,
+) -> bool {
+    if urx.len > 0 {
+        let acc, ok = proxy::relay_feed_upstream(rel, urx[..]);
         guard ok else { return false; }
         if acc > 0 {
-            stream.upstream_rx.compact_wire_buffer(acc);
+            urx.compact_wire_buffer(acc);
             moved = true;
         }
     }
-    if stream_upstream_plaintext_drained(stream) && !stream.relay.resp_done {
-        guard stream.relay.resp_mode == proxy::StreamBodyMode.UntilEof else { return false; }
-        stream.relay.resp_done = true;
+    if stream_upstream_plaintext_drained_len(w, stream, urx.len) && !rel.resp_done {
+        guard rel.resp_mode == proxy::StreamBodyMode.UntilEof else { return false; }
+        rel.resp_done = true;
         moved = true;
     }
     return true;
@@ -431,26 +456,31 @@ inline fn ring_free_space(ring: const proxy::StreamRing&) -> i64 {
     return max(0, ring.buf.cap - unread);
 }
 
-fn feed_one_stream_chunked_resp_slice<S>(stream: S&, moved: bool&) -> i32 {
-    let free_sp = ring_free_space(stream.relay.u2c);
+fn feed_one_stream_chunked_resp_slice_buf<S>(
+    stream: S&,
+    urx:    u8[..16384]&,
+    rel:    proxy::StreamRelayState&,
+    moved:  bool&,
+) -> i32 {
+    let free_sp = ring_free_space(rel.u2c);
     guard free_sp > 0 else { return 0; }
-    let take = min(stream.upstream_rx.len, free_sp);
-    guard take > 0 && take <= stream.upstream_rx.len else { return 0; }
+    let take = min(urx.len, free_sp);
+    guard take > 0 && take <= urx.len else { return 0; }
     let st, cons, chunk = http_internal::chunk_fsm_feed(
-        stream.resp_chunk_fsm, stream.upstream_rx[..take],
+        stream.resp_chunk_fsm, urx[..take],
     );
     guard st != http_internal::ChunkFsmStatus.Error else { return -1; }
     if chunk.len > 0 {
-        let acc, ok = proxy::relay_feed_upstream(stream.relay, chunk);
+        let acc, ok = proxy::relay_feed_upstream(rel, chunk);
         guard ok && acc == chunk.len else { return -1; }
         moved = true;
     }
     if cons > 0 {
-        stream.upstream_rx.compact_wire_buffer(cons);
+        urx.compact_wire_buffer(cons);
         moved = true;
     }
     if st == http_internal::ChunkFsmStatus.Complete {
-        stream.relay.resp_done = true;
+        rel.resp_done = true;
         return 2;
     }
     return if cons == 0 && chunk.len == 0 { 0 } else { 1 };
@@ -458,6 +488,7 @@ fn feed_one_stream_chunked_resp_slice<S>(stream: S&, moved: bool&) -> i32 {
 
 fn apply_stream_resp_body_framing_common<S>(
     stream:   S&,
+    rel:      proxy::StreamRelayState&,
     meta:     const dataplane_internal::UpstreamSpillHeadMeta&,
     is_empty: bool,
 ) {
@@ -467,50 +498,58 @@ fn apply_stream_resp_body_framing_common<S>(
     let ka_ok = meta.keep_alive && !stream.upstream_use_tls && !stream.indices_orphaned;
     if is_empty {
         stream.resp_is_chunked = false;
-        stream.relay.resp_mode = proxy::StreamBodyMode.FixedLength;
-        stream.relay.resp_remaining = 0;
-        stream.relay.resp_done = true;
+        rel.resp_mode = proxy::StreamBodyMode.FixedLength;
+        rel.resp_remaining = 0;
+        rel.resp_done = true;
         stream.upstream_keep_alive = ka_ok;
         return;
     }
     if meta.is_chunked {
         stream.resp_is_chunked = true;
         stream.resp_chunk_fsm = http_internal::new_chunk_fsm_decoder();
-        stream.relay.resp_mode = proxy::StreamBodyMode.RawTunnel;
-        stream.relay.resp_done = false;
+        rel.resp_mode = proxy::StreamBodyMode.RawTunnel;
+        rel.resp_done = false;
         stream.upstream_keep_alive = ka_ok;
         return;
     }
     if meta.content_len > 0 {
         stream.resp_is_chunked = false;
-        stream.relay.resp_mode = proxy::StreamBodyMode.FixedLength;
-        stream.relay.resp_remaining = meta.content_len;
-        stream.relay.resp_done = false;
+        rel.resp_mode = proxy::StreamBodyMode.FixedLength;
+        rel.resp_remaining = meta.content_len;
+        rel.resp_done = false;
         stream.upstream_keep_alive = ka_ok;
         return;
     }
     stream.resp_is_chunked = false;
-    stream.relay.resp_mode = proxy::StreamBodyMode.UntilEof;
-    stream.relay.resp_done = false;
+    rel.resp_mode = proxy::StreamBodyMode.UntilEof;
+    rel.resp_done = false;
     stream.upstream_keep_alive = false;
 }
 
-fn stream_can_pool_upstream_common<S>(stream: const S&, req_body_empty: bool) -> bool {
+fn stream_can_pool_upstream_flags<S>(
+    w:              const dataplane::WorkerRuntime&,
+    stream:         const S&,
+    req_body_empty: bool,
+    req_done:       bool,
+    resp_done:      bool,
+    urx_empty:      bool,
+    utx_empty:      bool,
+    rings_empty:    bool,
+) -> bool {
     return stream.upstream_keep_alive
         && !stream.indices_orphaned
         && !stream.has_upstream_tls
         && !stream.upstream_use_tls
         && stream.req_end_seen
         && req_body_empty
-        && stream.relay.req_done
-        && stream.relay.resp_done
+        && req_done
+        && resp_done
         && !stream.upstream_eof
         && !stream.upstream_err
         && !stream.upstream_hup
-        && stream.upstream_rx.len == 0
-        && stream.upstream_tx.len == 0
-        && stream.upstream_tls_tx.len == 0
-        && stream.upstream_tls_rx.len == 0
-        && proxy::relay_drain_to_upstream(stream.relay).len == 0
-        && proxy::relay_drain_to_client(stream.relay).len == 0;
+        && urx_empty
+        && utx_empty
+        && dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) == 0
+        && dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx) == 0
+        && rings_empty;
 }

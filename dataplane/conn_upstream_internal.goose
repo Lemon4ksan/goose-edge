@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -36,22 +36,29 @@ fn apply_server_sni_credentials(
 }
 
 fn step_server_tls_handshake_iter(
+    w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     slot: dataplane::ConnSlot&,
 ) -> i32 {
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
     let hs = tls::tls_endpoint_step_handshake(slot.client_tls);
+    slot.client_tls_wire_pending = true;
     if hs == tls::TlsBackendStatus.NeedSniCredentials {
         if !apply_server_sni_credentials(snap, slot) {
-            let _ = drain_tls_to_wire_buf(slot.client_tls, slot.client_tls_tx);
+            let _ = drain_tls_to_wire_buf(
+                slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+            );
             return -1;
         }
         return 2;
     }
-    guard drain_tls_to_wire_buf(slot.client_tls, slot.client_tls_tx) &&
-        flush_raw_wire_buf(slot.client_fd, slot.client_tls_tx) else {
+    guard drain_tls_to_wire_buf(
+        slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+    ) && flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx) else {
         return -1;
     }
-    if slot.client_tls_rx.len > 0 && !pump_client_rx(slot) {
+    if w.tls_bufs[ti].rx.len > 0 && !pump_client_rx(w, slot) {
         return -1;
     }
     if tls::tls_endpoint_is_established(slot.client_tls) {
@@ -85,16 +92,23 @@ fn maybe_enter_h2_multiplex(
 }
 
 fn step_stage_tls_handshake(
+    w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) {
-    guard flush_raw_wire_buf(slot.client_fd, slot.client_tls_tx) && pump_client_rx(slot) else {
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    guard flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx) &&
+        pump_client_rx(w, slot) else {
         enter_closing_stage(slot, now_ns);
         return;
     }
     for _ in 6 {
-        let rc = step_server_tls_handshake_iter(snap, slot);
+        let rc = step_server_tls_handshake_iter(w, snap, slot);
         if rc == 2 { continue; }
         if rc == 1 {
             if !maybe_enter_h2_multiplex(snap, slot, now_ns) {
@@ -107,7 +121,9 @@ fn step_stage_tls_handshake(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    if is_tls_handshake_eof_stalled(slot.client_tls, slot.client_eof, slot.client_tls_rx.len) {
+    if is_tls_handshake_eof_stalled(
+        slot.client_tls, slot.client_eof, tls_side_rx_len(w, slot.client_tls_buf_idx),
+    ) {
         enter_closing_stage(slot, now_ns);
     }
 }
@@ -119,19 +135,30 @@ fn handle_non_forward_decision(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) {
-    let keep_clean_local = slot.req_head.keep_alive &&
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    let keep_clean_local = w.h1_bufs[bi].req_head.keep_alive &&
         !snap.is_draining &&
         dec.status_code < 400 &&
-        slot.req_head.body_mode == proxy::StreamBodyMode.FixedLength &&
-        slot.req_head.content_length == 0;
+        w.h1_bufs[bi].req_head.body_mode == proxy::StreamBodyMode.FixedLength &&
+        w.h1_bufs[bi].req_head.content_length == 0;
     let r_name = resolve_snapshot_route_name(snap, dec.route_idx);
     let p_name = resolve_snapshot_pool_name(snap, dec.pool_idx);
     let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
-    guard slot.client_tx.try_append(dec.response_wire[..]) else {
+    var m_buf:   u8[..16]   = [];
+    var uri_buf: u8[..2048] = [];
+    if state::should_emit_access_log(snap.runtime.log_level[..], dec.status_code, true) {
+        let _ = m_buf.try_set(w.h1_bufs[bi].req_head.method[..]);
+        let _ = uri_buf.try_set(w.h1_bufs[bi].req_head.uri[..]);
+    }
+    guard w.h1_bufs[bi].client_tx.try_append(dec.response_wire[..]) else {
         slot.access_logged = true;
         emit_access_log(
             w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
-            slot.req_head.method[..], slot.req_head.uri[..], dec.status_code,
+            m_buf[..], uri_buf[..], dec.status_code,
             r_name, p_name, "", slot.bytes_sent, slot.req_start_ns, now_ns, "tx_overflow",
         );
         enter_closing_stage(slot, now_ns);
@@ -141,7 +168,7 @@ fn handle_non_forward_decision(
     slot.access_logged = true;
     emit_access_log(
         w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
-        slot.req_head.method[..], slot.req_head.uri[..], dec.status_code,
+        m_buf[..], uri_buf[..], dec.status_code,
         r_name, p_name, "", slot.bytes_sent, slot.req_start_ns, now_ns,
         resolve_local_err_code(dec.action, dec.status_code),
     );
@@ -163,15 +190,24 @@ fn dispatch_forward_upstream(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
     if snap.is_draining {
         let live_cur = dataplane::worker_live_target_conns(w, dec.pool_idx, dec.target_idx);
         sync_pool_target_active_count(snap, dec.pool_idx, dec.target_idx, live_cur);
-        let _ = queue_slot_local_error(snap, dec, slot, 503, "Service Unavailable");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 503, "Service Unavailable");
         let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
+        var m_buf:   u8[..16]   = [];
+        var uri_buf: u8[..2048] = [];
+        let _ = m_buf.try_set(w.h1_bufs[bi].req_head.method[..]);
+        let _ = uri_buf.try_set(w.h1_bufs[bi].req_head.uri[..]);
         slot.access_logged = true;
         emit_access_log(
             w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
-            slot.req_head.method[..], slot.req_head.uri[..], 503,
+            m_buf[..], uri_buf[..], 503,
             resolve_snapshot_route_name(snap, dec.route_idx),
             resolve_snapshot_pool_name(snap, dec.pool_idx),
             "", slot.bytes_sent, slot.req_start_ns, now_ns, "draining",
@@ -184,7 +220,7 @@ fn dispatch_forward_upstream(
     let ri = dec.route_idx as i64;
     let ti = dec.target_idx as i64;
     guard pi >= 0 && pi < snap.pools.len && ri >= 0 && ri < snap.routes.len else {
-        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "bad_gateway", now_ns);
         slot.close_after_client_tx = true;
         enter_closing_stage(slot, now_ns);
@@ -192,7 +228,7 @@ fn dispatch_forward_upstream(
     }
     let pool_ref .= snap.pools[pi];
     guard ti >= 0 && ti < pool_ref.target_ids.len else {
-        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "bad_gateway", now_ns);
         slot.close_after_client_tx = true;
         enter_closing_stage(slot, now_ns);
@@ -214,13 +250,15 @@ fn dispatch_forward_upstream(
         w.target_active_conns[pi][ti] = core::add_sat_i64(cur, 1) as i32;
     }
 
+    let req_body_mode = w.h1_bufs[bi].req_head.body_mode;
+    let req_cl = w.h1_bufs[bi].req_head.content_length;
+    let req_ka = w.h1_bufs[bi].req_head.keep_alive;
     slot.max_body_bytes = rcfg.max_body_bytes;
-    if slot.req_head.body_mode == proxy::StreamBodyMode.FixedLength &&
-        slot.max_body_bytes > 0 &&
-        slot.req_head.content_length > slot.max_body_bytes {
+    if req_body_mode == proxy::StreamBodyMode.FixedLength &&
+        slot.max_body_bytes > 0 && req_cl > slot.max_body_bytes {
         release_slot_target_active(w, snap, slot);
         let live_after = dataplane::worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
-        let _ = queue_slot_local_error(snap, dec, slot, 413, "Content Too Large");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 413, "Content Too Large");
         emit_h1_slot_access_log(w, snap, slot, 413, "body_too_large", now_ns);
         emit_slot_telemetry(
             w, slot.pool_idx, slot.target_idx, slot.req_start_ns, 413,
@@ -231,7 +269,7 @@ fn dispatch_forward_upstream(
         return;
     }
 
-    guard slot.upstream_tx.try_append(dec.upstream_head[..]) else {
+    guard w.h1_bufs[bi].upstream_tx.try_append(dec.upstream_head[..]) else {
         release_slot_target_active(w, snap, slot);
         emit_h1_slot_access_log(w, snap, slot, 502, "upstream_tx_full", now_ns);
         enter_closing_stage(slot, now_ns);
@@ -244,14 +282,29 @@ fn dispatch_forward_upstream(
     slot.upstream_wrote_any = false;
     slot.resp_head_parsed = false;
     slot.resp_head_sent = false;
-    slot.client_keep_alive = slot.req_head.keep_alive && !snap.is_draining;
+    slot.client_keep_alive = req_ka && !snap.is_draining;
     slot.upstream_keep_alive = false;
     slot.is_ws_upgrade = dec.is_ws_upgrade;
     slot.disable_buffering = dec.disable_buffering;
     slot.req_body_bytes_relayed = 0;
-    slot.relay = proxy::relay_init(
-        slot.req_head.body_mode, slot.req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
-    );
+    slot.req_mode = req_body_mode;
+    slot.resp_mode = proxy::StreamBodyMode.UntilEof;
+    slot.req_remaining = if req_body_mode == proxy::StreamBodyMode.FixedLength { max(req_cl, 0) } else { 0 };
+    slot.resp_remaining = 0;
+    slot.req_done = req_body_mode == proxy::StreamBodyMode.FixedLength && req_cl == 0;
+    slot.resp_done = false;
+    if !slot.req_done {
+        let ridx, ok_r = alloc_relay_buf(w);
+        guard ok_r && ridx >= 0 && ridx < w.relay_bufs.len else {
+            release_slot_target_active(w, snap, slot);
+            enter_closing_stage(slot, now_ns);
+            return;
+        }
+        slot.relay_buf_idx = ridx;
+        w.relay_bufs[ridx] = proxy::relay_init(
+            req_body_mode, req_cl, proxy::StreamBodyMode.UntilEof, 0,
+        );
+    }
     let c_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Connect);
     slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
     slot.stage = dataplane::ConnStage.ConnectUpstream;
@@ -269,17 +322,22 @@ fn step_stage_read_client_head(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    if slot.client_rx.len == 0 && slot.client_eof {
+    let bi = slot.h1_buf_idx as i64;
+    if bi < 0 || bi >= w.h1_bufs.len {
+        if slot.client_eof { enter_closing_stage(slot, now_ns); }
+        return;
+    }
+    if w.h1_bufs[bi].client_rx.len == 0 && slot.client_eof {
         enter_closing_stage(slot, now_ns);
         return;
     }
     var body_off: i64 = 0;
     let parse_rc = dataplane::parse_http1_request_head(
-        slot.client_rx[..],
+        w.h1_bufs[bi].client_rx[..],
         snap.runtime.max_header_bytes,
         slot.client_ip[..],
         slot.has_client_tls,
-        slot.req_head,
+        w.h1_bufs[bi].req_head,
         body_off,
     );
     if parse_rc == dataplane::H1_PARSE_INCOMPLETE {
@@ -289,8 +347,9 @@ fn step_stage_read_client_head(
         return;
     }
     if parse_rc == dataplane::H1_PARSE_ERROR {
-        let sc = if slot.req_head.error_status > 0 { slot.req_head.error_status } else { 400 };
-        let _ = queue_slot_local_error(snap, dec, slot, sc, rfc::status_phrase(sc));
+        let es = w.h1_bufs[bi].req_head.error_status;
+        let sc = if es > 0 { es } else { 400 };
+        let _ = queue_slot_local_error(w, snap, dec, slot, sc, rfc::status_phrase(sc));
         emit_h1_slot_access_log(
             w, snap, slot, sc, resolve_local_err_code(dataplane::CoreAction.RespondError, sc), now_ns,
         );
@@ -299,14 +358,14 @@ fn step_stage_read_client_head(
         return;
     }
 
-    slot.client_rx.compact_wire_buffer(body_off);
+    w.h1_bufs[bi].client_rx.compact_wire_buffer(body_off);
     slot.req_start_ns = now_ns;
     guard li < snap.listeners.len else {
         enter_closing_stage(slot, now_ns);
         return;
     }
     let _ = dataplane::evaluate_request_core(
-        snap, w.limiters, snap.listeners[li], slot.req_head, now_ns, dec,
+        snap, w.limiters, snap.listeners[li], w.h1_bufs[bi].req_head, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         handle_non_forward_decision(w, snap, dec, slot, now_ns);
@@ -316,6 +375,7 @@ fn step_stage_read_client_head(
 }
 
 fn init_tcp_stream_accept_slot(
+    w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     slot:         dataplane::ConnSlot&,
     listener_idx: i32,
@@ -332,6 +392,9 @@ fn init_tcp_stream_accept_slot(
     let pool .= snap.pools[pi];
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
     guard has_selectable_target_masked(pool.cluster, 0, worker_cap) else { return false; }
+    guard ensure_conn_h1_buf(w, slot) else { return false; }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
 
     slot.is_tcp_stream = true;
     slot.send_proxy_v2 = lcfg.proxy_protocol_v2;
@@ -341,7 +404,7 @@ fn init_tcp_stream_accept_slot(
     slot.route_idx = -1;
     slot.indices_orphaned = false;
     let _ = slot.pool_name.try_set(pool.name[..]);
-    let _ = slot.req_head.method.try_set("TCP");
+    let _ = w.h1_bufs[bi].req_head.method.try_set("TCP");
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
     slot.allow_retry_connect = true;
@@ -405,9 +468,15 @@ fn enter_tcp_stream_tunnel(
 ) {
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
+    guard ensure_conn_h1_buf(w, slot) else {
+        close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    let bi = slot.h1_buf_idx as i64;
     if slot.send_proxy_v2 {
-        guard dataplane::encode_proxy_protocol_v2(
-            slot.client_ip[..], slot.tcp_dst_port, slot.upstream_tx,
+        guard bi >= 0 && bi < w.h1_bufs.len && dataplane::encode_proxy_protocol_v2(
+            slot.client_ip[..], slot.tcp_dst_port, w.h1_bufs[bi].upstream_tx,
         ) else {
             emit_h1_slot_access_log(w, snap, slot, 502, "proxy_v2_overflow", now_ns);
             close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
@@ -415,10 +484,19 @@ fn enter_tcp_stream_tunnel(
             return;
         }
     }
+    let ridx, ok_r = alloc_relay_buf(w);
+    guard ok_r && ridx >= 0 && ridx < w.relay_bufs.len else {
+        close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    slot.relay_buf_idx = ridx;
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
     slot.last_resp_status = 200;
-    slot.relay = proxy::relay_init(
+    slot.req_mode = proxy::StreamBodyMode.RawTunnel;
+    slot.resp_mode = proxy::StreamBodyMode.RawTunnel;
+    w.relay_bufs[ridx] = proxy::relay_init(
         proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
     );
     let pi = slot.pool_idx as i64;
@@ -467,7 +545,8 @@ fn handle_upstream_connect_failure(
         );
         slot.retry_count = core::add_sat_u64(slot.retry_count, 1) as u8;
         let retry_ok = if slot.is_tcp_stream {
-            slot.upstream_tx.clear();
+            let bi = slot.h1_buf_idx as i64;
+            if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.clear(); }
             slot.target_idx = -1;
             select_tcp_stream_target(w, snap, slot, now_ns)
         } else {
@@ -489,7 +568,7 @@ fn handle_upstream_connect_failure(
     }
     emit_h1_slot_access_log(w, snap, slot, 502, "upstream_connect_fail", now_ns);
     if !slot.is_tcp_stream {
-        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         slot.close_after_client_tx = true;
     }
     enter_closing_stage(slot, now_ns);
@@ -515,8 +594,16 @@ fn finish_upstream_tcp_connect(
             handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
             return;
         }
+        let tbi, ok_tb = alloc_tls_side_buf(w);
+        if !ok_tb {
+            tls::tls_endpoint_close(ep);
+            handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
+            return;
+        }
         slot.has_upstream_tls = true;
         slot.upstream_tls = ep;
+        slot.upstream_tls_buf_idx = tbi;
+        slot.upstream_tls_wire_pending = false;
         slot.stage = dataplane::ConnStage.UpstreamTlsHandshake;
     } else {
         slot.stage = dataplane::ConnStage.SendUpstreamHead;
@@ -530,16 +617,24 @@ fn begin_fresh_upstream_dial(
     w:        dataplane::WorkerRuntime&,
     snap:     state::RuntimeSnapshot&,
     dec:      dataplane::CoreDecision&,
+    conn_idx: i32,
     slot:     dataplane::ConnSlot&,
     target:   const proxy::UpstreamTarget&,
     write_ms: u64,
     now_ns:   u64,
 ) {
     if !slot.is_tcp_stream {
-        let pooled_fd, pooled_cid, pool_hit = try_acquire_pooled_upstream(w, target, now_ns);
+        let pooled_fd, pooled_cid, pool_hit = try_acquire_pooled_upstream(
+            w, target, dataplane::UpstreamOwnerKind.H1Conn, conn_idx, now_ns,
+        );
         if pool_hit {
             slot.upstream_fd = pooled_fd;
             slot.upstream_pool_conn_id = pooled_cid;
+            let ui = pooled_cid as i64;
+            if ui >= 0 && ui < w.up_conns.len {
+                slot.upstream_registered = w.up_conns[ui].registered;
+                slot.upstream_interest = w.up_conns[ui].interest;
+            }
             slot.stage = dataplane::ConnStage.SendUpstreamHead;
             slot.deadline_ns = calc_deadline_ns(
                 now_ns, if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS },
@@ -563,11 +658,12 @@ fn begin_fresh_upstream_dial(
 }
 
 fn step_stage_connect_upstream(
-    w:      dataplane::WorkerRuntime&,
-    snap:   state::RuntimeSnapshot&,
-    dec:    dataplane::CoreDecision&,
-    slot:   dataplane::ConnSlot&,
-    now_ns: u64,
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    dec:      dataplane::CoreDecision&,
+    conn_idx: i32,
+    slot:     dataplane::ConnSlot&,
+    now_ns:   u64,
 ) {
     let pi = slot.pool_idx as i64;
     guard !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
@@ -596,7 +692,7 @@ fn step_stage_connect_upstream(
     slot.upstream_use_tls = target.use_tls;
 
     if slot.upstream_fd < 0 {
-        begin_fresh_upstream_dial(w, snap, dec, slot, target, w_ms, now_ns);
+        begin_fresh_upstream_dial(w, snap, dec, conn_idx, slot, target, w_ms, now_ns);
         return;
     }
     if slot.upstream_err || slot.upstream_hup {
@@ -613,19 +709,22 @@ fn step_stage_connect_upstream(
     }
 }
 
-fn step_upstream_tls_handshake_iter(slot: dataplane::ConnSlot&) -> i32 {
+fn step_upstream_tls_handshake_iter(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> i32 {
+    let ti = slot.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
     if !tls::tls_endpoint_is_established(slot.upstream_tls) {
         let hs = tls::tls_endpoint_step_handshake(slot.upstream_tls);
-        guard flush_upstream_tls_handshake_tx(slot) else { return -1; };
-        if slot.upstream_tls_rx.len > 0 && !pump_upstream_rx(slot) {
+        slot.upstream_tls_wire_pending = true;
+        guard flush_upstream_tls_handshake_tx(w, slot) else { return -1; };
+        if w.tls_bufs[ti].rx.len > 0 && !pump_upstream_rx(w, slot) {
             return -1;
         }
         if !tls::tls_endpoint_is_established(slot.upstream_tls) {
             return if is_tls_rx_recoverable(hs) { 0 } else { -1 };
         }
     }
-    guard flush_upstream_tls_handshake_tx(slot) else { return -1; };
-    if slot.upstream_tls_tx.len == 0 && tls::tls_endpoint_pending_wire(slot.upstream_tls) == 0 {
+    guard flush_upstream_tls_handshake_tx(w, slot) else { return -1; };
+    if w.tls_bufs[ti].tx.len == 0 && !slot.upstream_tls_wire_pending {
         return 1;
     }
     return 0;
@@ -638,12 +737,13 @@ fn step_stage_upstream_tls_handshake(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) {
-    guard flush_upstream_tls_handshake_tx(slot) && pump_upstream_rx(slot) else {
+    guard flush_upstream_tls_handshake_tx(w, slot) &&
+        pump_upstream_rx(w, slot) else {
         handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
         return;
     }
     for _ in 6 {
-        let rc = step_upstream_tls_handshake_iter(slot);
+        let rc = step_upstream_tls_handshake_iter(w, slot);
         if rc == 1 {
             let w_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Write);
             slot.deadline_ns = calc_deadline_ns(now_ns, w_ms);
@@ -654,7 +754,9 @@ fn step_stage_upstream_tls_handshake(
         handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
         return;
     }
-    if is_tls_handshake_eof_stalled(slot.upstream_tls, slot.upstream_eof, slot.upstream_tls_rx.len) {
+    if is_tls_handshake_eof_stalled(
+        slot.upstream_tls, slot.upstream_eof, tls_side_rx_len(w, slot.upstream_tls_buf_idx),
+    ) {
         handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
     }
 }
@@ -666,7 +768,7 @@ fn step_stage_send_upstream_head(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) {
-    guard flush_upstream_tx(slot) else {
+    guard flush_upstream_tx(w, slot) else {
         let p_idx = slot.pool_idx;
         let t_idx = slot.target_idx;
         let orphaned = slot.indices_orphaned;
@@ -678,18 +780,18 @@ fn step_stage_send_upstream_head(
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
             );
         }
-        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "upstream_write_fail", now_ns);
         slot.close_after_client_tx = true;
         enter_closing_stage(slot, now_ns);
         return;
     }
-    let pending_wire = if slot.has_upstream_tls {
-        core::add_sat_i64(slot.upstream_tls_tx.len, tls::tls_endpoint_pending_wire(slot.upstream_tls))
-    } else {
-        0
-    };
-    if slot.upstream_tx.len == 0 && pending_wire == 0 {
+    let bi = slot.h1_buf_idx as i64;
+    let utx_len = if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.len } else { 0 };
+    let tls_pending = slot.has_upstream_tls && (
+        tls_side_tx_len(w, slot.upstream_tls_buf_idx) > 0 || slot.upstream_tls_wire_pending
+    );
+    if utx_len == 0 && !tls_pending {
         let r_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Read);
         slot.deadline_ns = calc_deadline_ns(now_ns, r_ms);
         slot.stage = dataplane::ConnStage.RelayBody;
@@ -719,7 +821,7 @@ fn fail_exchange_with_502(
         );
     }
     if !slot.resp_head_sent {
-        let _ = queue_slot_local_error(snap, dec, slot, 502, "Bad Gateway");
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "upstream_err", now_ns);
         slot.close_after_client_tx = true;
     } else {
@@ -736,12 +838,23 @@ fn fail_exchange_with_502(
 //   raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", method = "GET"
 //   returns: 1, out_res.status_code = 200, out_res.body_offset = 38
 fn parse_upstream_head_for_worker(
-    raw:     const u8[:],
-    method:  const u8[:],
-    out_res: proxy::UpstreamHeadResult&,
+    raw:         const u8[:],
+    method:      const u8[:],
+    tmp_hdrs:    http::HeaderMap&,
+    empty_hints: const http::EarlyHintsResponse&,
+    out_res:     proxy::UpstreamHeadResult&,
 ) -> i32 {
-    out_res = proxy::UpstreamHeadResult { .. };
-    var tmp_hdrs = http::HeaderMap { .. };
+    out_res.status_code = 0;
+    out_res.is_upgrade_101 = false;
+    out_res.is_sse = false;
+    out_res.is_chunked = false;
+    out_res.content_length = -1;
+    out_res.keep_alive = false;
+    out_res.accel = proxy::UpstreamAccelControl { .. };
+    out_res.has_early_hints = false;
+    out_res.body_offset = 0;
+    http::reset_for_keep_alive(out_res.headers);
+    http::reset_for_keep_alive(tmp_hdrs);
     var tmp_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(tmp_arena);
 
@@ -758,7 +871,6 @@ fn parse_upstream_head_for_worker(
     guard err == http::HeaderParseError.None &&
         tmp_arena.spill_entries.len == 0 &&
         tmp_arena.spill_raw.len == 0 else {
-        out_res = proxy::UpstreamHeadResult { .. };
         return -1;
     }
     let sc = tmp_hdrs.status_code;
@@ -774,11 +886,9 @@ fn parse_upstream_head_for_worker(
         return 1;
     }
 
-    let empty_hints = http::EarlyHintsResponse { .. };
     guard proxy::finalize_upstream_head(
         tmp_hdrs, sc, method, empty_hints, false, local_end, out_res,
     ) else {
-        out_res = proxy::UpstreamHeadResult { .. };
         return -1;
     }
     return 1;
@@ -792,22 +902,44 @@ fn enter_ws_tunnel_stage(
     up_res: const proxy::UpstreamHeadResult&,
     now_ns: u64,
 ) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return false;
+    }
     slot.client_keep_alive = false;
     slot.upstream_keep_alive = false;
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
-    let tx_before = slot.client_tx.len;
-    guard serialize_proxy_response_head(
-        up_res, slot.req_head, dec, resolve_via_name(snap), false, slot.client_tx, altsvc[..],
-    ) else {
+    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let ok_ser = serialize_proxy_response_head(
+        up_res, w.h1_bufs[bi].req_head, resolve_via_name(snap), false,
+        w.h1_bufs[bi].client_tx, altsvc[..],
+    );
+    guard ok_ser else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(slot.client_tx.len, tx_before);
+    let hdr_bytes = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
+    if slot.relay_buf_idx < 0 {
+        let ridx, ok_r = alloc_relay_buf(w);
+        guard ok_r else {
+            fail_exchange_with_502(w, snap, dec, slot, now_ns);
+            return false;
+        }
+        slot.relay_buf_idx = ridx;
+    }
+    let ri = slot.relay_buf_idx as i64;
+    guard ri >= 0 && ri < w.relay_bufs.len else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return false;
+    }
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
-    slot.relay = proxy::relay_init(
+    slot.req_mode = proxy::StreamBodyMode.RawTunnel;
+    slot.resp_mode = proxy::StreamBodyMode.RawTunnel;
+    w.relay_bufs[ri] = proxy::relay_init(
         proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
     );
     if !slot.indices_orphaned {
@@ -831,7 +963,12 @@ fn setup_final_upstream_relay(
     up_res: const proxy::UpstreamHeadResult&,
     now_ns: u64,
 ) -> bool {
-    let is_head = slot.req_head.method[..].eq_ascii_fold("HEAD");
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return false;
+    }
+    let is_head = w.h1_bufs[bi].req_head.method[..].eq_ascii_fold("HEAD");
     let is_empty = rfc::is_empty_body_status(up_res.status_code);
     var r_mode = proxy::StreamBodyMode.UntilEof;
     var r_len: i64 = 0;
@@ -851,21 +988,42 @@ fn setup_final_upstream_relay(
     }
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
-    let tx_before = slot.client_tx.len;
-    guard serialize_proxy_response_head(
-        up_res, slot.req_head, dec, resolve_via_name(snap), slot.client_keep_alive,
-        slot.client_tx, altsvc[..],
-    ) else {
+    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let ok_ser = serialize_proxy_response_head(
+        up_res, w.h1_bufs[bi].req_head, resolve_via_name(snap), slot.client_keep_alive,
+        w.h1_bufs[bi].client_tx, altsvc[..],
+    );
+    guard ok_ser else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(slot.client_tx.len, tx_before);
+    let hdr_bytes = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
-    slot.relay.resp_mode = r_mode;
-    slot.relay.resp_remaining = if r_mode == proxy::StreamBodyMode.FixedLength { r_len } else { 0 };
-    slot.relay.resp_done = r_mode == proxy::StreamBodyMode.FixedLength && r_len == 0;
+    slot.resp_mode = r_mode;
+    slot.resp_remaining = if r_mode == proxy::StreamBodyMode.FixedLength { r_len } else { 0 };
+    slot.resp_done = r_mode == proxy::StreamBodyMode.FixedLength && r_len == 0;
+    if r_mode != proxy::StreamBodyMode.FixedLength && slot.relay_buf_idx < 0 {
+        let ridx, ok_r = alloc_relay_buf(w);
+        guard ok_r else {
+            fail_exchange_with_502(w, snap, dec, slot, now_ns);
+            return false;
+        }
+        slot.relay_buf_idx = ridx;
+        w.relay_bufs[ridx] = proxy::relay_init(slot.req_mode, slot.req_remaining, r_mode, r_len);
+        w.relay_bufs[ridx].req_done = slot.req_done;
+    }
+    let ri = slot.relay_buf_idx as i64;
+    if ri >= 0 && ri < w.relay_bufs.len {
+        let rel .= w.relay_bufs[ri];
+        rel.resp_mode = r_mode;
+        rel.resp_remaining = slot.resp_remaining;
+        rel.resp_done = slot.resp_done;
+        if r_mode == proxy::StreamBodyMode.Chunked {
+            rel.resp_chunk_fsm = http_internal::new_chunk_fsm_decoder();
+        }
+    }
     return true;
 }
 
@@ -881,8 +1039,12 @@ fn apply_parsed_upstream_head(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-
-    slot.upstream_rx.compact_wire_buffer(up_res.body_offset);
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return false;
+    }
+    w.h1_bufs[bi].upstream_rx.compact_wire_buffer(up_res.body_offset);
     slot.last_resp_status = up_res.status_code;
     if up_res.is_upgrade_101 || up_res.is_sse || up_res.accel.disable_buffering {
         slot.disable_buffering = true;
@@ -901,37 +1063,258 @@ fn forward_interim_1xx_head(
     raw_head_len: i64,
     now_ns:       u64,
 ) -> bool {
-    guard slot.interim_1xx_count < dataplane::CONN_MAX_INTERIM_1XX else {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len &&
+        slot.interim_1xx_count < dataplane::CONN_MAX_INTERIM_1XX else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    guard raw_head_len >= 0 && raw_head_len <= slot.upstream_rx.len else {
+    guard raw_head_len >= 0 && raw_head_len <= w.h1_bufs[bi].upstream_rx.len else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
     slot.interim_1xx_count = core::add_sat_u64(slot.interim_1xx_count, 1) as u8;
-    guard slot.client_tx.try_append(slot.upstream_rx[..raw_head_len]) else {
+    guard w.h1_bufs[bi].client_tx.try_append(w.h1_bufs[bi].upstream_rx[..raw_head_len]) else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, raw_head_len as u64);
-    slot.upstream_rx.compact_wire_buffer(raw_head_len);
-    guard flush_client_tx(slot) else {
+    w.h1_bufs[bi].upstream_rx.compact_wire_buffer(raw_head_len);
+    guard flush_client_tx(w, slot) else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
     return true;
 }
 
-fn try_parse_next_upstream_head(
-    w:       dataplane::WorkerRuntime&,
-    snap:    state::RuntimeSnapshot&,
-    dec:     dataplane::CoreDecision&,
-    slot:    dataplane::ConnSlot&,
-    out_res: proxy::UpstreamHeadResult&,
-    now_ns:  u64,
+struct FastH1RespScan {
+    can_fast:   bool = true,
+    has_cl:     bool = false,
+    cl_val:     i64  = -1,
+    has_server: bool = false,
+    has_date:   bool = false,
+    has_altsvc: bool = false,
+    is_sse:     bool = false,
+    conn_close: bool = false,
+    conn_ka:    bool = false,
+}
+
+fn scan_fast_h1_upstream_headers(tmp_hdrs: const http::HeaderMap&) -> FastH1RespScan {
+    var st = FastH1RespScan { .. };
+    for &ent in tmp_hdrs.entries {
+        let hn = http::entry_name(tmp_hdrs, ent);
+        let hv = http::entry_value(tmp_hdrs, ent);
+        if !http::is_valid_header_name(hn) || !http::is_valid_header_value(hv) {
+            st.can_fast = false;
+            return st;
+        }
+        if hn.len == 14 && hn.eq_ascii_fold("content-length") {
+            if st.has_cl {
+                st.can_fast = false;
+                return st;
+            }
+            let cl_n, ok_cl = http::validate_content_length_value(hv);
+            if !ok_cl || cl_n < 0 {
+                st.can_fast = false;
+                return st;
+            }
+            st.has_cl = true;
+            st.cl_val = cl_n;
+        } else if hn.len == 10 && hn.eq_ascii_fold("connection") {
+            let tv = hv.trim_lws();
+            if tv.eq_ascii_fold("keep-alive") {
+                st.conn_ka = true;
+            } else if tv.eq_ascii_fold("close") {
+                st.conn_close = true;
+            } else {
+                st.can_fast = false;
+                return st;
+            }
+        } else if (hn.len == 17 && hn.eq_ascii_fold("transfer-encoding")) ||
+            (hn.len == 8 && hn.eq_ascii_fold("location")) ||
+            (hn.len == 16 && hn.eq_ascii_fold("content-location")) ||
+            (hn.len == 11 && hn.eq_ascii_fold("incremental")) ||
+            hn.starts_with_fold("x-accel-") {
+            st.can_fast = false;
+            return st;
+        } else if hn.len == 6 && hn.eq_ascii_fold("server") {
+            st.has_server = true;
+        } else if hn.len == 4 && hn.eq_ascii_fold("date") {
+            st.has_date = true;
+        } else if hn.len == 7 && hn.eq_ascii_fold("alt-svc") {
+            st.has_altsvc = true;
+        } else if hn.len == 12 && hn.eq_ascii_fold("content-type") && proxy::is_sse_content_type(hv) {
+            st.is_sse = true;
+        }
+    }
+    return st;
+}
+
+fn serialize_fast_h1_upstream_head(
+    tmp_hdrs:   const http::HeaderMap&,
+    scan:       const FastH1RespScan&,
+    eff_via:    const u8[:],
+    client_ka:  bool,
+    altsvc_val: const u8[:],
+    out:        u8[..16384]&,
+) -> bool {
+    let saved_len = out.len;
+    var committed = false;
+    defer if !committed { out.resize(saved_len); };
+
+    guard append_h1_status_line_fast(tmp_hdrs.status_code, out) else { return false; }
+    if !scan.has_server {
+        guard out.try_append("Server: ") && out.try_append(eff_via) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    if !scan.has_date {
+        guard out.try_append(server::get_cached_http_date_header(0)) else { return false; }
+    }
+    for &ent in tmp_hdrs.entries {
+        let hn = http::entry_name(tmp_hdrs, ent);
+        if http::is_hop_by_hop_header_name(hn) { continue; }
+        if hn.len == 14 && hn.eq_ascii_fold("content-length") {
+            guard out.try_append("Content-Length: ") &&
+                core::sub_sat_i64(out.cap, out.len) >= 24 else { return false; }
+            (scan.cl_val as u64).format_u64_dec(out);
+            guard out.try_append("\r\n") else { return false; }
+            continue;
+        }
+        let hv = http::entry_value(tmp_hdrs, ent);
+        guard out.try_append(hn) && out.try_append(": ") &&
+            out.try_append(hv) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    guard out.try_append("Via: 1.1 ") && out.try_append(eff_via) && out.try_append("\r\n") else {
+        return false;
+    }
+    if altsvc_val.len > 0 && !scan.has_altsvc {
+        guard out.try_append("Alt-Svc: ") && out.try_append(altsvc_val) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    let tail: const u8[:] = if client_ka {
+        rfc::HTTP1_CONN_KEEP_ALIVE
+    } else {
+        "Connection: close\r\n\r\n"
+    };
+    guard out.try_append(tail) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Fast single-pass parse + serialize for standard Content-Length HTTP/1.1 responses.
+// Returns `1` (handled), `0` (incomplete), `-1` (parse/tx error), or `2` (delegate to full path).
+fn try_fast_process_h1_upstream_head(
+    w:      dataplane::WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    dec:    dataplane::CoreDecision&,
+    slot:   dataplane::ConnSlot&,
+    now_ns: u64,
 ) -> i32 {
-    if slot.upstream_rx.len == 0 {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return 0; }
+    guard !slot.is_ws_upgrade && !w.h1_bufs[bi].req_head.method[..].eq_ascii_fold("HEAD") else { return 2; }
+    let urx_len = w.h1_bufs[bi].upstream_rx.len;
+    if urx_len == 0 {
+        if slot.upstream_eof {
+            fail_exchange_with_502(w, snap, dec, slot, now_ns);
+            return -1;
+        }
+        return 0;
+    }
+    let hdr_end = core::fast_find_crlfcrlf(w.h1_bufs[bi].upstream_rx[..]);
+    if hdr_end < 0 {
+        if slot.upstream_eof || urx_len >= w.h1_bufs[bi].upstream_rx.cap {
+            fail_exchange_with_502(w, snap, dec, slot, now_ns);
+            return -1;
+        }
+        return 0;
+    }
+    let local_end = core::add_sat_i64(hdr_end, 4);
+    guard local_end > 0 && local_end <= urx_len && local_end <= 16384 else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return -1;
+    }
+    http::reset_for_keep_alive(w.tmp_hdrs_scratch);
+    var tmp_arena = http::OverflowArena { .. };
+    defer http::reset_overflow_arena(tmp_arena);
+    let err = http::parse_response_headers_with_overflow(
+        w.h1_bufs[bi].upstream_rx[..local_end], w.tmp_hdrs_scratch, tmp_arena, false,
+    );
+    guard err == http::HeaderParseError.None &&
+        tmp_arena.spill_entries.len == 0 &&
+        tmp_arena.spill_raw.len == 0 else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return -1;
+    }
+    let sc = w.tmp_hdrs_scratch.status_code;
+    if sc == rfc::STATUS_SWITCHING_PROTOCOLS ||
+        proxy::is_interim_1xx_status(sc) ||
+        rfc::is_empty_body_status(sc) {
+        return 2;
+    }
+    let scan = scan_fast_h1_upstream_headers(w.tmp_hdrs_scratch);
+    if !scan.can_fast || !scan.has_cl {
+        return 2;
+    }
+    let is_h10 = w.tmp_hdrs_scratch.http_major == 1 && w.tmp_hdrs_scratch.http_minor == 0;
+    let up_ka = !scan.conn_close && (!is_h10 || scan.conn_ka);
+    slot.upstream_keep_alive = up_ka && !slot.upstream_use_tls && !slot.indices_orphaned;
+    var altsvc: u8[..64] = [];
+    resolve_slot_altsvc_val(snap, slot, altsvc);
+    let eff_via = resolve_via_name(snap);
+    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let ok_ser = serialize_fast_h1_upstream_head(
+        w.tmp_hdrs_scratch, scan, eff_via, slot.client_keep_alive, altsvc[..], w.h1_bufs[bi].client_tx,
+    );
+    guard ok_ser else {
+        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        return -1;
+    }
+    var consumed = local_end;
+    var rem_body = scan.cl_val;
+    let body_avail = urx_len - local_end;
+    if rem_body > 0 && body_avail > 0 && slot.relay_buf_idx < 0 {
+        let ctx_space = w.h1_bufs[bi].client_tx.cap - w.h1_bufs[bi].client_tx.len;
+        let take = min(min(body_avail, rem_body), ctx_space);
+        if take > 0 && local_end + take <= urx_len &&
+            w.h1_bufs[bi].client_tx.try_append(w.h1_bufs[bi].upstream_rx[local_end..(local_end + take)]) {
+            consumed += take;
+            rem_body -= take;
+        }
+    }
+    w.h1_bufs[bi].upstream_rx.compact_wire_buffer(consumed);
+    slot.last_resp_status = sc;
+    if scan.is_sse { slot.disable_buffering = true; }
+    let total_queued = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
+    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, total_queued as u64);
+    slot.resp_head_parsed = true;
+    slot.resp_head_sent = true;
+    slot.resp_mode = proxy::StreamBodyMode.FixedLength;
+    slot.resp_remaining = rem_body;
+    slot.resp_done = rem_body == 0;
+    let ri = slot.relay_buf_idx as i64;
+    if ri >= 0 && ri < w.relay_bufs.len {
+        w.relay_bufs[ri].resp_mode = proxy::StreamBodyMode.FixedLength;
+        w.relay_bufs[ri].resp_remaining = rem_body;
+        w.relay_bufs[ri].resp_done = rem_body == 0;
+    }
+    return 1;
+}
+
+fn try_parse_next_upstream_head(
+    w:      dataplane::WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    dec:    dataplane::CoreDecision&,
+    slot:   dataplane::ConnSlot&,
+    now_ns: u64,
+) -> i32 {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return 0; }
+    if w.h1_bufs[bi].upstream_rx.len == 0 {
         if slot.upstream_eof {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return -1;
@@ -939,10 +1322,11 @@ fn try_parse_next_upstream_head(
         return 0;
     }
     let n = parse_upstream_head_for_worker(
-        slot.upstream_rx[..], slot.req_head.method[..], out_res,
+        w.h1_bufs[bi].upstream_rx[..], w.h1_bufs[bi].req_head.method[..], w.tmp_hdrs_scratch,
+        w.empty_hints_scratch, w.up_head_scratch,
     );
     if n == 0 {
-        if slot.upstream_eof || slot.upstream_rx.len >= slot.upstream_rx.cap {
+        if slot.upstream_eof || w.h1_bufs[bi].upstream_rx.len >= w.h1_bufs[bi].upstream_rx.cap {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return -1;
         }
@@ -962,19 +1346,22 @@ fn process_upstream_response_head(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) -> bool {
+    let fast_rc = try_fast_process_h1_upstream_head(w, snap, dec, slot, now_ns);
+    if fast_rc != 2 {
+        return fast_rc >= 0;
+    }
     for _ in 6 {
-        var up_res = proxy::UpstreamHeadResult { .. };
-        let rc = try_parse_next_upstream_head(w, snap, dec, slot, up_res, now_ns);
+        let rc = try_parse_next_upstream_head(w, snap, dec, slot, now_ns);
         if rc <= 0 {
             return rc == 0;
         }
-        if proxy::is_interim_1xx_status(up_res.status_code) {
-            guard forward_interim_1xx_head(w, snap, dec, slot, up_res.body_offset, now_ns) else {
+        if proxy::is_interim_1xx_status(w.up_head_scratch.status_code) {
+            guard forward_interim_1xx_head(w, snap, dec, slot, w.up_head_scratch.body_offset, now_ns) else {
                 return false;
             }
             continue;
         }
-        return apply_parsed_upstream_head(w, snap, dec, slot, up_res, now_ns);
+        return apply_parsed_upstream_head(w, snap, dec, slot, w.up_head_scratch, now_ns);
     }
     fail_exchange_with_502(w, snap, dec, slot, now_ns);
     return false;

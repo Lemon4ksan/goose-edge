@@ -4,14 +4,15 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 
-const ACCEPTOR_RING_CAP:        u32 = 1024;
+const ACCEPTOR_RING_CAP:        u32 = 4096;
 const COORD_TO_WORKER_RING_CAP: u32 = 32768;
 const STOP_RING_CAP:            u32 = 4;
-const WORKER_POLL_TIMEOUT_MS:   u32 = 5;
+const WORKER_POLL_TIMEOUT_MS:   u32 = 1;
+const WORKER_TELEM_FLUSH_NS:    u64 = 5000000;
 const ACCEPTOR_POLL_TIMEOUT_MS: u32 = 50;
 const COORD_IDLE_SLEEP_MS:      i64 = 5;
 const DRAIN_CHECK_TIMEOUT_MS:   i64 = 500;

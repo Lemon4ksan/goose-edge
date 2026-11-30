@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -239,34 +239,45 @@ fn h3_step_listeners(
     return stepped;
 }
 
-fn h3_stream_resp_head_work(s: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_resp_head_work(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     guard !s.resp_head_parsed else { return false; }
     guard !h3_stream_tx_pressured(s) else { return false; }
     if core::fast_find_crlfcrlf(s.upstream_rx[..]) >= 0 { return true; }
     if s.upstream_rx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
-    return stream_upstream_plaintext_drained(s);
+    return stream_upstream_plaintext_drained_len(w, s, s.upstream_rx.len);
 }
 
-fn h3_stream_dial_or_tls_work(s: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_dial_or_tls_work(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     if s.stage == dataplane::H2StreamStage.ConnectUpstream {
         return s.upstream_fd < 0 || s.upstream_writable;
     }
     if s.stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
         if s.upstream_eof && !s.upstream_tls_more_in { return true; }
         if s.upstream_tls_more_in && s.upstream_rx.len < s.upstream_rx.cap { return true; }
-        if s.has_upstream_tls && s.upstream_tls_tx.len < s.upstream_tls_tx.cap &&
-           tls::tls_endpoint_pending_wire(s.upstream_tls) > 0 {
+        let ti = s.upstream_tls_buf_idx as i64;
+        if s.has_upstream_tls && ti >= 0 && ti < w.tls_bufs.len &&
+           w.tls_bufs[ti].tx.len < w.tls_bufs[ti].tx.cap &&
+           s.upstream_tls_wire_pending {
             return true;
         }
         return false;
     }
     if s.stage == dataplane::H2StreamStage.SendUpstreamHead {
-        return s.up_head_sent_off < s.up_head_bytes && h3_stream_has_tx_headroom(s);
+        return s.up_head_sent_off < s.up_head_bytes && h3_stream_has_tx_headroom(w, s);
     }
     return false;
 }
 
-fn h3_stream_req_body_work(s: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_req_body_work(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     let c2u_free = ring_free_space(s.relay.c2u);
     let min_body_free = if s.req_body_mode == proxy::StreamBodyMode.Chunked {
         H2_CHUNK_PREFIX_RESERVE
@@ -274,39 +285,51 @@ fn h3_stream_req_body_work(s: const dataplane::H3StreamSlot&) -> bool {
         0
     };
     if s.req_body_bytes_queued > 0 && c2u_free > min_body_free { return true; }
-    if proxy::incoming_slice(s.relay.c2u).len > 0 && h3_stream_has_tx_headroom(s) { return true; }
+    if proxy::incoming_slice(s.relay.c2u).len > 0 && h3_stream_has_tx_headroom(w, s) { return true; }
     guard s.req_end_seen && !s.req_end_flushed && s.req_body_bytes_queued == 0 else {
         return false;
     }
     return s.req_body_mode != proxy::StreamBodyMode.Chunked || c2u_free >= H2_CHUNK_EOF_LEN;
 }
 
-fn h3_stream_resp_body_work(s: const dataplane::H3StreamSlot&, pressured: bool) -> bool {
+fn h3_stream_resp_body_work(
+    w:         const dataplane::WorkerRuntime&,
+    s:         const dataplane::H3StreamSlot&,
+    pressured: bool,
+) -> bool {
     guard s.resp_head_sent && !s.resp_fin_sent else { return false; }
     if !s.relay.resp_done && s.upstream_rx.len > 0 && !s.resp_chunk_stalled &&
        ring_free_space(s.relay.u2c) > 0 {
         return true;
     }
-    if !s.relay.resp_done && stream_upstream_plaintext_drained(s) { return true; }
+    if !s.relay.resp_done && stream_upstream_plaintext_drained_len(w, s, s.upstream_rx.len) {
+        return true;
+    }
     return !pressured && (proxy::incoming_slice(s.relay.u2c).len > 0 || s.relay.resp_done);
 }
 
-fn h3_stream_has_relay_body_work(s: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_has_relay_body_work(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     guard s.stage == dataplane::H2StreamStage.RelayBody else { return false; }
-    if h3_stream_req_body_work(s) { return true; }
+    if h3_stream_req_body_work(w, s) { return true; }
     let pressured = h3_stream_tx_pressured(s);
     if !pressured && s.has_upstream_tls && s.upstream_tls_more_in &&
        s.upstream_rx.len < s.upstream_rx.cap {
         return true;
     }
-    if h3_stream_resp_head_work(s) { return true; }
-    return h3_stream_resp_body_work(s, pressured);
+    if h3_stream_resp_head_work(w, s) { return true; }
+    return h3_stream_resp_body_work(w, s, pressured);
 }
 
-fn h3_stream_has_pending_local_work(s: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_has_pending_local_work(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     guard s.in_use else { return false; }
     if s.upstream_err || s.upstream_hup { return true; }
-    return h3_stream_dial_or_tls_work(s) || h3_stream_has_relay_body_work(s);
+    return h3_stream_dial_or_tls_work(w, s) || h3_stream_has_relay_body_work(w, s);
 }
 
 fn min_h3_listener_deadline_ms(
@@ -348,7 +371,7 @@ fn min_h3_stream_deadline_ms(
 ) -> bool {
     for &s in w.h3_streams {
         guard s.in_use else { continue; }
-        if h3_stream_has_pending_local_work(s) {
+        if h3_stream_has_pending_local_work(w, s) {
             min_ms = 0;
             return false;
         }

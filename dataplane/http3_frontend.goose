@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -52,7 +52,7 @@ fn worker_attach_h3_listener(
     let _ = slot.listener_name.try_set(lcfg.name[..]);
     let tag = ((ep_slot as u64) << 3) | POLL_TAG_H3;
     if !dataplane_internal::sync_one_poll_fd(
-        w.poller, slot.udp_fd, tag, core::PollInterest.Read,
+        w.epoll_fd, slot.udp_fd, tag, core::PollInterest.Read,
         slot.udp_poll_registered, slot.udp_poll_interest,
     ) {
         quic::quic_server_close(slot.ep);

@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import router.router;
 import state.state;
 import .types;
@@ -36,7 +36,10 @@ fn select_retry_upstream_target(
         pool_cfg.cluster, slot.tried_target_mask, worker_cap,
     ) else { return false; }
 
-    let raw_path, raw_query, has_q = slot.req_head.uri[..].split_once_byte('?');
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    let h1 .= w.h1_bufs[bi];
+    let raw_path, raw_query, has_q = h1.req_head.uri[..].split_once_byte('?');
     var rewritten_uri: u8[..2048] = [];
     guard router::rewrite_route_uri(
         raw_path, raw_query, has_q, route_cfg.strip_prefix[..], rewritten_uri,
@@ -45,14 +48,14 @@ fn select_retry_upstream_target(
     var hash_key: u8[..256] = [];
     if pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash {
         let _ = router::extract_hash_key(
-            pool_cfg.hash_key, slot.req_head.client_ip[..],
-            slot.req_head.uri[..], slot.req_head.headers, hash_key,
+            pool_cfg.hash_key, h1.req_head.client_ip[..],
+            h1.req_head.uri[..], h1.req_head.headers, hash_key,
         );
     }
 
     let fallback_scheme: const u8[:] = if slot.has_client_tls { "https" } else { "http" };
-    let eff_scheme = if slot.req_head.scheme.len > 0 {
-        slot.req_head.scheme[..]
+    let eff_scheme = if h1.req_head.scheme.len > 0 {
+        h1.req_head.scheme[..]
     } else {
         fallback_scheme
     };
@@ -64,14 +67,14 @@ fn select_retry_upstream_target(
     let empty_spill = dataplane_internal::SpillSliceView { .. };
     let new_idx, prep_st = dataplane_internal::select_and_serialize_upstream_head(
         pool_cfg.cluster, pcfg, slot.tried_target_mask, worker_cap,
-        slot.req_head, empty_spill, rewritten_uri[..],
+        h1.req_head, empty_spill, rewritten_uri[..],
         slot.client_ip[..], eff_scheme, hash_key[..], new_head,
     );
     let new_idx_i: i64 = new_idx;
     guard prep_st == rfc::STATUS_OK && new_idx_i >= 0 && new_idx_i < pool_cfg.target_ids.len else {
         return false;
     }
-    guard slot.upstream_tx.try_set(new_head[..]) else {
+    guard h1.upstream_tx.try_set(new_head[..]) else {
         proxy::release_upstream_connection(pool_cfg.cluster, new_idx);
         return false;
     }
@@ -125,12 +128,14 @@ fn encode_proxy_protocol_v2(client_ip: const u8[:], dst_port: u16, out: u8[..163
 }
 
 // Returns desired Poller interest mask for the client socket of `slot`.
-fn desired_client_poll_interest(slot: const ConnSlot&) -> core::PollInterest {
-    let want_write = dataplane_internal::slot_has_client_tx_pending(slot);
+fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) -> core::PollInterest {
+    let want_write = dataplane_internal::slot_has_client_tx_pending(w, slot);
+    let bi = slot.h1_buf_idx as i64;
+    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
     let want_read = !slot.client_eof &&
         dataplane_internal::stage_pumps_client_rx(slot.stage) &&
-        slot.client_rx.len < slot.client_rx.cap &&
-        (!slot.has_client_tls || slot.client_tls_rx.len < slot.client_tls_rx.cap);
+        crx_room &&
+        (!slot.has_client_tls || dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx));
     if want_read && want_write { return core::PollInterest.ReadWrite; }
     if want_read { return core::PollInterest.Read; }
     if want_write { return core::PollInterest.Write; }
@@ -138,19 +143,21 @@ fn desired_client_poll_interest(slot: const ConnSlot&) -> core::PollInterest {
 }
 
 // Returns true when `slot` has buffered local work or state progression without waiting on I/O.
-fn conn_slot_has_pending_local_work(slot: const ConnSlot&) -> bool {
+fn conn_slot_has_pending_local_work(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
     if slot.stage == ConnStage.ConnectUpstream && slot.upstream_fd < 0 {
         return true;
     }
-    if slot.stage == ConnStage.KeepAliveIdle && slot.client_rx.len > 0 {
+    let bi = slot.h1_buf_idx as i64;
+    if slot.stage == ConnStage.KeepAliveIdle &&
+        bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_rx.len > 0 {
         return true;
     }
-    let c_pending = dataplane_internal::slot_has_client_tx_pending(slot);
+    let c_pending = dataplane_internal::slot_has_client_tx_pending(w, slot);
     if slot.stage == ConnStage.Closing {
         return !c_pending;
     }
-    if dataplane_internal::slot_tls_has_pending_local_work(slot) {
+    if dataplane_internal::slot_tls_has_pending_local_work(w, slot) {
         return true;
     }
-    return dataplane_internal::relay_buffers_have_local_work(slot, c_pending);
+    return dataplane_internal::relay_buffers_have_local_work(w, slot, c_pending);
 }

@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import router.router;
 import state.state;
@@ -23,48 +23,50 @@ import .h3_loop_internal;
 import .http3_frontend;
 import .worker_internal;
 
-const WORKER_UPSTREAM_POOL_MAX_PER_HOST: i32 = 64;
-const WORKER_UPSTREAM_POOL_SOFT_CAP:     i32 = 64;
-const WORKER_UPSTREAM_IDLE_NS:           i64 = 60000000000;
+extern fn edge_epoll_wait_events(
+    epfd:       i64,
+    out_fds:    i64[:],
+    out_udata:  u64[:],
+    out_events: u32[:],
+    timeout_ms: i32,
+) -> i32 = "wing_epoll_wait_events";
 
-// Initializes a worker event-loop runtime, OS socket poller, and upstream keep-alive pool.
+// Initializes a worker event-loop runtime, OS epoll multiplexer, and idle upstream pool.
 fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.worker_id = worker_id;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
     w.active_conn_count = 0;
+    w.earliest_deadline_ns = 0;
+    w.telem_urgent = false;
     w.conns.clear();
     w.free_slots.clear();
+    w.h1_bufs.clear();
+    w.free_h1_bufs.clear();
+    w.tls_bufs.clear();
+    w.free_tls_bufs.clear();
+    w.relay_bufs.clear();
+    w.free_relay_bufs.clear();
+    w.io_16k_bufs.clear();
+    w.free_io_16k_bufs.clear();
+    w.ready_conns.clear();
+    w.next_ready_conns.clear();
     w.h2_streams.clear();
     w.free_h2_streams.clear();
     w.h2_slab_data.clear();
     w.h2_slab_meta.clear();
     w.free_h2_slabs.clear();
     w.h2_drain_scratch.clear();
+    w.up_conns.clear();
+    w.free_up_conns.clear();
+    w.idle_upstreams.clear();
     w.limiters.clear();
     w.telem_queue.clear();
     w.access_log_queue.clear();
     w.target_active_conns = [[0; 16]; 16];
 
-    w.upstream_pool = net::new_stream_pool(
-        WORKER_UPSTREAM_POOL_MAX_PER_HOST,
-        WORKER_UPSTREAM_POOL_SOFT_CAP,
-        WORKER_UPSTREAM_POOL_SOFT_CAP,
-    );
-    net::configure_stream_pool(
-        w.upstream_pool,
-        WORKER_UPSTREAM_POOL_MAX_PER_HOST,
-        false,
-        WORKER_UPSTREAM_IDLE_NS,
-    );
-
-    let drv_cfg = net_internal::auto_transport_driver_config();
-    w.poller = net::new_poller(drv_cfg);
-    if !net::enable_os_multiplexing(w.poller) {
-        net::drain_stream_pool(w.upstream_pool);
-        net::close_poller(w.poller);
-        return false;
-    }
+    w.epoll_fd = net::epoll_create();
+    guard w.epoll_fd >= 0 else { return false; }
     return true;
 }
 
@@ -80,9 +82,10 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     }
     w.limiters.clear();
     w.target_active_conns = [[0; 16]; 16];
-    for &slot in w.conns {
-        if slot.in_use {
-            dataplane_internal::remap_slot_snapshot_indices(w, snap, slot);
+    for i in w.conns.len {
+        if w.conns[i].in_use {
+            dataplane_internal::remap_slot_snapshot_indices(w, snap, w.conns[i]);
+            dataplane_internal::enqueue_ready_conn(w, i as i32);
         }
     }
     dataplane_internal::h2_remap_streams_on_snapshot(w, snap);
@@ -116,10 +119,23 @@ fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&
         security::release_edge_rate_limiter(lim);
     }
     w.limiters.clear();
-    net::drain_stream_pool(w.upstream_pool);
-    net::close_poller(w.poller);
+    dataplane_internal::drain_idle_upstreams(w);
+    if w.epoll_fd >= 0 {
+        net::epoll_close(w.epoll_fd);
+        w.epoll_fd = -1;
+    }
     w.conns.clear();
     w.free_slots.clear();
+    w.h1_bufs.clear();
+    w.free_h1_bufs.clear();
+    w.tls_bufs.clear();
+    w.free_tls_bufs.clear();
+    w.relay_bufs.clear();
+    w.free_relay_bufs.clear();
+    w.io_16k_bufs.clear();
+    w.free_io_16k_bufs.clear();
+    w.ready_conns.clear();
+    w.next_ready_conns.clear();
     w.h2_streams.clear();
     w.free_h2_streams.clear();
     w.h2_slab_data.clear();
@@ -132,6 +148,8 @@ fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&
     w.upstream_trust_store = tls::TrustAnchorStore { .. };
     w.upstream_insecure_skip_verify = false;
     w.active_conn_count = 0;
+    w.earliest_deadline_ns = 0;
+    w.telem_urgent = false;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
 }
@@ -172,7 +190,7 @@ fn worker_accept_conn(
     }
 
     if lcfg.protocol == config::ListenerProtocol.Tcp {
-        if !dataplane_internal::init_tcp_stream_accept_slot(snap, slot, listener_idx, now_ns) {
+        if !dataplane_internal::init_tcp_stream_accept_slot(w, snap, slot, listener_idx, now_ns) {
             dataplane_internal::release_aborted_accept_slot(w, conn_idx);
             return false;
         }
@@ -182,8 +200,16 @@ fn worker_accept_conn(
             dataplane_internal::release_aborted_accept_slot(w, conn_idx);
             return false;
         }
+        let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
+        if !ok_tb {
+            tls::tls_endpoint_close(ep);
+            dataplane_internal::release_aborted_accept_slot(w, conn_idx);
+            return false;
+        }
         slot.has_client_tls = true;
         slot.client_tls = ep;
+        slot.client_tls_buf_idx = tbi;
+        slot.client_tls_wire_pending = false;
         slot.stage = ConnStage.TlsHandshake;
         slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
     } else {
@@ -195,23 +221,29 @@ fn worker_accept_conn(
         dataplane_internal::release_aborted_accept_slot(w, conn_idx);
         return false;
     }
+    dataplane_internal::note_worker_deadline(w, slot.deadline_ns);
+    dataplane_internal::enqueue_ready_conn(w, conn_idx);
     return true;
 }
 
-// Computes effective epoll/kqueue/IOCP poll timeout in milliseconds clamped by active deadlines.
+// Computes effective epoll poll timeout in milliseconds clamped by ready queue and earliest deadline.
 fn calc_effective_poll_timeout_ms(
     w:          const WorkerRuntime&,
     timeout_ms: u32,
     now_ns:     u64,
 ) -> i64 {
+    if w.ready_conns.len > 0 { return 0; }
     var min_ms: i64 = timeout_ms;
-    if !dataplane_internal::min_conn_deadline_ms(w, now_ns, min_ms) { return 0; }
-    if !dataplane_internal::min_h2_stream_deadline_ms(w, now_ns, min_ms) { return 0; }
+    if w.earliest_deadline_ns > 0 {
+        if !dataplane_internal::clamp_deadline_poll_ms(w.earliest_deadline_ns, now_ns, min_ms) {
+            return 0;
+        }
+    }
     if !dataplane_internal::calc_h3_effective_poll_timeout_ms(w, now_ns, min_ms) { return 0; }
     return max(min_ms, 0);
 }
 
-// Advances all ready or timed-out connections once and updates poller registrations.
+// Advances all ready or timed-out connections once and updates epoll registrations.
 // Returns the number of connection slots processed during this tick.
 fn worker_step_once(
     w:          WorkerRuntime&,
@@ -223,32 +255,73 @@ fn worker_step_once(
     worker_reconcile_snapshot(w, snap);
 
     let eff_timeout = calc_effective_poll_timeout_ms(w, timeout_ms, now_ns);
-    var events: core::PollReadyEvent[..64] = [];
-    let ready_n = net::poll_events(w.poller, eff_timeout, now_ns, events);
+    var raw_fds:    i64[256] = [0; 256];
+    var raw_udata:  u64[256] = [0; 256];
+    var raw_events: u32[256] = [0; 256];
+    let t_clamped = min(max(eff_timeout, 0), 2147483647) as i32;
+    let ready_n = if w.epoll_fd >= 0 {
+        edge_epoll_wait_events(
+            w.epoll_fd, raw_fds[..], raw_udata[..], raw_events[..], t_clamped,
+        )
+    } else {
+        0
+    };
     if ready_n > 0 {
-        dataplane_internal::dispatch_poller_ready_events(w, events, min(ready_n, 64));
+        dataplane_internal::dispatch_epoll_ready_events(
+            w, raw_udata[..], raw_events[..], min(ready_n, WORKER_EPOLL_BATCH_CAP as i32),
+        );
+    }
+    if w.earliest_deadline_ns > 0 && now_ns >= w.earliest_deadline_ns {
+        dataplane_internal::sweep_worker_deadlines(w, now_ns);
     }
 
     var stepped: i64 = 0;
-    for i in w.conns.len {
-        guard i < w.conns.len else { break; }
-        let cidx = i as i32;
-        if w.conns[i].stage == ConnStage.H2Multiplex {
-            if dataplane_internal::h2_slot_needs_step(w, cidx, w.conns[i], now_ns) {
-                dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
-                stepped += 1;
+    let ready_cnt = w.ready_conns.len;
+    for ri in ready_cnt {
+        guard ri < w.ready_conns.len else { break; }
+        let cidx = w.ready_conns[ri];
+        let ci: i64 = cidx;
+        guard ci >= 0 && ci < w.conns.len else { continue; }
+        w.conns[ci].in_ready_queue = false;
+        guard w.conns[ci].in_use else { continue; }
+        if w.conns[ci].stage == ConnStage.H2Multiplex {
+            dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+            stepped += 1;
+            if ci < w.conns.len && w.conns[ci].in_use {
+                dataplane_internal::note_h2_conn_deadlines(w, cidx);
+                if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[ci]) {
+                    dataplane_internal::enqueue_next_ready_conn(w, cidx);
+                }
             }
             continue;
         }
-        if dataplane_internal::slot_needs_step(w.conns[i], now_ns) {
-            dataplane_internal::step_conn_slot(w, snap, dec, cidx, now_ns);
-            if i < w.conns.len && w.conns[i].in_use && w.conns[i].stage == ConnStage.H2Multiplex {
-                dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+        dataplane_internal::step_conn_slot(w, snap, dec, cidx, now_ns);
+        stepped += 1;
+        guard ci < w.conns.len && w.conns[ci].in_use else { continue; }
+        if w.conns[ci].stage == ConnStage.H2Multiplex {
+            dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+            if ci < w.conns.len && w.conns[ci].in_use {
+                dataplane_internal::note_h2_conn_deadlines(w, cidx);
+                if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[ci]) {
+                    dataplane_internal::enqueue_next_ready_conn(w, cidx);
+                }
             }
-            stepped += 1;
+            continue;
+        }
+        dataplane_internal::note_worker_deadline(w, w.conns[ci].deadline_ns);
+        if conn_slot_has_pending_local_work(w, w.conns[ci]) {
+            dataplane_internal::enqueue_next_ready_conn(w, cidx);
         }
     }
-    stepped += dataplane_internal::h3_step_listeners(w, snap, dec, now_ns);
+    w.ready_conns.clear();
+    for ni in w.next_ready_conns.len {
+        guard ni < w.next_ready_conns.len else { break; }
+        w.ready_conns.push(w.next_ready_conns[ni]);
+    }
+    w.next_ready_conns.clear();
+    if w.h3_listeners.len > 0 {
+        stepped += dataplane_internal::h3_step_listeners(w, snap, dec, now_ns);
+    }
     return stepped as i32;
 }
 

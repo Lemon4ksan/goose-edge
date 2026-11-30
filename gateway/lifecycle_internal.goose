@@ -4,7 +4,7 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import control.control;
@@ -216,7 +216,7 @@ fn init_gateway_rings(gw: GatewayHandles&) -> bool {
 fn bind_gateway_sockets(cfg: const config::EdgeConfig&, gw: GatewayHandles&) -> bool {
     for &l, li in cfg.listeners {
         guard li >= 0 && li < config::MAX_LISTENERS else { return false; }
-        let fd = net::tcp_listen(l.bind_host[..], l.bind_port, 512);
+        let fd = net::tcp_listen(l.bind_host[..], l.bind_port, 4096);
         guard fd > 0 else {
             write_stderr("error: failed to bind dataplane listener socket\n");
             return false;

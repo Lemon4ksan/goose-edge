@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -18,25 +18,134 @@ import .stream_shared_internal;
 
 // ---- H2StreamSlot Lifecycle & Pool Management ----------------------------
 
+fn link_h2_stream_to_conn(w: dataplane::WorkerRuntime&, conn_idx: i32, stream_idx: i32) {
+    let ci: i64 = conn_idx;
+    let si: i64 = stream_idx;
+    guard ci >= 0 && ci < w.conns.len && si >= 0 && si < w.h2_streams.len else { return; }
+    let old_head = w.conns[ci].h2_stream_head;
+    w.h2_streams[si].conn_idx = conn_idx;
+    w.h2_streams[si].prev_on_conn = -1;
+    w.h2_streams[si].next_on_conn = old_head;
+    if old_head >= 0 && old_head < w.h2_streams.len {
+        w.h2_streams[old_head].prev_on_conn = stream_idx;
+    }
+    w.conns[ci].h2_stream_head = stream_idx;
+}
+
+fn unlink_h2_stream_from_conn(w: dataplane::WorkerRuntime&, stream_idx: i32) {
+    let si: i64 = stream_idx;
+    guard si >= 0 && si < w.h2_streams.len else { return; }
+    let c_idx = w.h2_streams[si].conn_idx;
+    let prev_i = w.h2_streams[si].prev_on_conn;
+    let next_i = w.h2_streams[si].next_on_conn;
+    if prev_i >= 0 && prev_i < w.h2_streams.len {
+        w.h2_streams[prev_i].next_on_conn = next_i;
+    } else if c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].h2_stream_head == stream_idx {
+        w.conns[c_idx].h2_stream_head = next_i;
+    }
+    if next_i >= 0 && next_i < w.h2_streams.len {
+        w.h2_streams[next_i].prev_on_conn = prev_i;
+    }
+    w.h2_streams[si].prev_on_conn = -1;
+    w.h2_streams[si].next_on_conn = -1;
+}
+
+fn close_h2_stream_upstream(
+    w:      dataplane::WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    stream: dataplane::H2StreamSlot&,
+    mode:   dataplane::UpstreamEndMode,
+    now_ns: u64,
+) {
+    dataplane_internal::close_slot_upstream_core(w, snap, stream, mode, now_ns);
+    if stream.upstream_rx_buf_idx >= 0 {
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_rx_buf_idx);
+    }
+    if stream.upstream_tx_buf_idx >= 0 {
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
+    }
+}
+
+fn ensure_h2_stream_rx_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    if stream.upstream_rx_buf_idx >= 0 && stream.upstream_rx_buf_idx < w.io_16k_bufs.len {
+        return true;
+    }
+    let idx, ok = dataplane_internal::alloc_stream_io_buf(w);
+    guard ok else { return false; }
+    stream.upstream_rx_buf_idx = idx;
+    return true;
+}
+
+fn ensure_h2_stream_tx_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    if stream.upstream_tx_buf_idx >= 0 && stream.upstream_tx_buf_idx < w.io_16k_bufs.len {
+        return true;
+    }
+    let idx, ok = dataplane_internal::alloc_stream_io_buf(w);
+    guard ok else { return false; }
+    stream.upstream_tx_buf_idx = idx;
+    return true;
+}
+
+fn ensure_h2_stream_relay_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    if stream.relay_buf_idx >= 0 && stream.relay_buf_idx < w.relay_bufs.len {
+        return true;
+    }
+    let idx, ok = dataplane_internal::alloc_relay_buf(w);
+    guard ok && idx >= 0 && idx < w.relay_bufs.len else { return false; }
+    let r .= w.relay_bufs[idx];
+    r.req_mode = stream.req_mode;
+    r.resp_mode = stream.resp_mode;
+    r.req_remaining = stream.req_remaining;
+    r.resp_remaining = stream.resp_remaining;
+    r.req_done = stream.req_done;
+    r.resp_done = stream.resp_done;
+    stream.relay_buf_idx = idx;
+    return true;
+}
+
 fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
+    if stream.conn_idx >= 0 && stream.conn_idx < w.conns.len && w.conns[stream.conn_idx].in_use {
+        let c .= w.conns[stream.conn_idx];
+        if stream.req_body_bytes > 0 && c.h2_req_body_streams > 0 {
+            c.h2_req_body_streams -= 1;
+        }
+        if stream.h2_send_window_stalled && c.h2_window_stalled_streams > 0 {
+            c.h2_window_stalled_streams -= 1;
+        }
+    }
     free_h2_slab_chain(
         w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
     );
     free_h2_slab_chain(
         w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes,
     );
-    core::secure_zeroize_slice(stream.upstream_rx[..]);
-    core::secure_zeroize_slice(stream.upstream_tx[..]);
-    core::secure_zeroize_slice(stream.upstream_tls_rx[..]);
-    core::secure_zeroize_slice(stream.upstream_tls_tx[..]);
+    if stream.upstream_rx_buf_idx >= 0 {
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_rx_buf_idx);
+    }
+    if stream.upstream_tx_buf_idx >= 0 {
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
+    }
+    if stream.upstream_tls_buf_idx >= 0 {
+        dataplane_internal::free_tls_side_buf(w, stream.upstream_tls_buf_idx);
+    }
+    if stream.relay_buf_idx >= 0 {
+        dataplane_internal::free_relay_buf(w, stream.relay_buf_idx);
+    }
     stream = dataplane::H2StreamSlot { .. };
 }
 
 fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream_id: u32) -> i32 {
-    for &hs, i in w.h2_streams {
-        if hs.in_use && hs.conn_idx == conn_idx && hs.stream_id == stream_id {
-            return i as i32;
+    let ci: i64 = conn_idx;
+    guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return -1; }
+    var cur = w.conns[ci].h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let hs .= w.h2_streams[cur];
+        if hs.in_use && hs.stream_id == stream_id {
+            return cur;
         }
+        cur = hs.next_on_conn;
+        guard_steps += 1;
     }
     return -1;
 }
@@ -48,8 +157,6 @@ fn alloc_h2_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         w.free_h2_streams.resize(last_i);
         let si: i64 = idx;
         guard si >= 0 && si < w.h2_streams.len else { return -1, false; }
-        reset_h2_stream_slot(w, w.h2_streams[si]);
-        guard si < w.h2_streams.len else { return -1, false; }
         w.h2_streams[si].in_use = true;
         return idx, true;
     }
@@ -153,7 +260,8 @@ fn close_h2_stream_slot(
         let sc = if stream.resp_head_sent { stream.last_resp_status } else { 0 };
         emit_h2_stream_access_log(w, snap, stream, sc, 0, "stream_reset", now_ns);
     }
-    dataplane_internal::close_slot_upstream(w, snap, stream, mode, now_ns);
+    close_h2_stream_upstream(w, snap, stream, mode, now_ns);
+    unlink_h2_stream_from_conn(w, stream_idx);
     reset_h2_stream_slot(w, stream);
     w.free_h2_streams.push(stream_idx);
 }
@@ -164,11 +272,13 @@ fn close_all_h2_streams_for_conn(
     conn_idx: i32,
     now_ns:   u64,
 ) {
-    for si in w.h2_streams.len {
-        guard si < w.h2_streams.len else { break; }
-        if w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx {
-            close_h2_stream_slot(w, snap, si as i32, dataplane::UpstreamEndMode.CloseSocket, now_ns);
-        }
+    let ci: i64 = conn_idx;
+    guard ci >= 0 && ci < w.conns.len else { return; }
+    var guard_steps: i64 = 0;
+    while w.conns[ci].h2_stream_head >= 0 && guard_steps <= w.h2_streams.len {
+        let si = w.conns[ci].h2_stream_head;
+        close_h2_stream_slot(w, snap, si, dataplane::UpstreamEndMode.CloseSocket, now_ns);
+        guard_steps += 1;
     }
 }
 

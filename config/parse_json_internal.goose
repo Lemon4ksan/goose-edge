@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import .types;
 
 fn read_json_str<B>(r: json::Reader&, dst: B&, had_err: bool&) {

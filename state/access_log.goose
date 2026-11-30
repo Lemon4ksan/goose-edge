@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 
 const MAX_ACCESS_LOG_PATH_LEN: i64 = 256;
 

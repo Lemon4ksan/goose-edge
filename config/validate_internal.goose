@@ -4,7 +4,7 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import .types;
 
 inline fn is_valid_alpn_protocol(proto: const u8[:]) -> bool {

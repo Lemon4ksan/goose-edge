@@ -4,7 +4,7 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import dataplane.dataplane;
@@ -13,17 +13,16 @@ import .types_internal;
 // ---- Acceptor & Multiplexed Dataplane Worker Threads -----------------------
 
 fn dispatch_accepted_conn(
-    args:    const AcceptorArgs&,
-    peer_ip: u8[..64]&,
-    cfd:     i64,
+    args:      const AcceptorArgs&,
+    rr_cursor: u64&,
+    cfd:       i64,
 ) {
     guard (cfd as u64) <= FD_PACK_MASK else {
         net::tcp_close(cfd);
         return;
     }
-    net::tcp_get_peer_ip(cfd, peer_ip);
-    let h = core::fnv1a_64(peer_ip[..]);
-    let w_idx = (h % (args.num_workers as u64)) as i64;
+    let w_idx = (rr_cursor % (args.num_workers as u64)) as i64;
+    rr_cursor = core::add_sat_u64(rr_cursor, 1);
     guard w_idx >= 0 && w_idx < config::MAX_WORKERS else {
         net::tcp_close(cfd);
         return;
@@ -42,8 +41,8 @@ thread_fn acceptor_thread(args: AcceptorArgs) {
         args.num_workers <= config::MAX_WORKERS else {
         return;
     }
-    var stop_val: u64      = 0;
-    var peer_ip:  u8[..64] = [];
+    var stop_val:  u64 = 0;
+    var rr_cursor: u64 = 0;
     while !core::spsc_pop(args.stop_ring, stop_val) && !net::shutdown_requested() {
         let cfd = net::tcp_accept(args.listener_fd, ACCEPTOR_POLL_TIMEOUT_MS);
         if cfd < 0 {
@@ -55,7 +54,7 @@ thread_fn acceptor_thread(args: AcceptorArgs) {
             net::tcp_close(cfd);
             break;
         }
-        dispatch_accepted_conn(args, peer_ip, cfd);
+        dispatch_accepted_conn(args, rr_cursor, cfd);
     }
 }
 
@@ -73,25 +72,31 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
     var total: i32 = 0;
     for &slot, i in w.conns {
         if !slot.in_use { continue; }
+        let bi = slot.h1_buf_idx as i64;
+        let crx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len == 0;
+        let ctx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_tx.len == 0;
+        let cti = slot.client_tls_buf_idx as i64;
+        let ctrx_empty = cti < 0 || cti >= w.tls_bufs.len || w.tls_bufs[cti].rx.len == 0;
+        let cttx_empty = cti < 0 || cti >= w.tls_bufs.len || w.tls_bufs[cti].tx.len == 0;
         if slot.stage == dataplane::ConnStage.KeepAliveIdle &&
-           slot.client_rx.len == 0 &&
-           slot.client_tx.len == 0 &&
+           crx_empty &&
+           ctx_empty &&
            slot.upstream_fd < 0 &&
            (!slot.has_client_tls ||
-            (slot.client_tls_rx.len == 0 &&
-             slot.client_tls_tx.len == 0 &&
+            (ctrx_empty &&
+             cttx_empty &&
              !slot.client_tls_more_in &&
-             tls::tls_endpoint_pending_wire(slot.client_tls) == 0)) {
+             !slot.client_tls_wire_pending)) {
                continue;
            }
         if slot.stage == dataplane::ConnStage.H2Multiplex &&
            !dataplane::h2_conn_has_active_streams(w, i as i32) &&
            slot.h2_tx_bytes == 0 &&
-           slot.client_rx.len == 0 &&
-           slot.client_tls_rx.len == 0 &&
+           crx_empty &&
+           ctrx_empty &&
            !slot.client_tls_more_in &&
-           slot.client_tls_tx.len == 0 &&
-           tls::tls_endpoint_pending_wire(slot.client_tls) == 0 {
+           cttx_empty &&
+           !slot.client_tls_wire_pending {
             continue;
         }
         total += 1;
@@ -277,20 +282,28 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
     };
     w.upstream_insecure_skip_verify = local_args.upstream_insecure;
 
-    var rx_tag:    u32                        = 0;
-    var rx_wire:   u8[>..]                    = [];
-    var telem_buf: state::TelemetryBatch[>..] = [];
-    var log_buf:   state::AccessLogEntry[>..] = [];
-    var stop_val:  u64                        = 0;
+    var rx_tag:              u32                        = 0;
+    var rx_wire:             u8[>..]                    = [];
+    var telem_buf:           state::TelemetryBatch[>..] = [];
+    var log_buf:             state::AccessLogEntry[>..] = [];
+    var stop_val:            u64                        = 0;
+    var last_telem_flush_ns: u64                        = 0;
     defer core::secure_zeroize_slice(rx_wire[..]);
 
     while !core::spsc_pop(local_args.stop_ring, stop_val) {
-        accept_worker_connections(w, snap, local_args, 64);
+        accept_worker_connections(w, snap, local_args, 256);
         process_worker_coord_messages(w, snap, local_args, rx_tag, rx_wire);
         let step_ns = core::as_nanos(core::monotonic_now());
         let _ = dataplane::worker_step_once(w, snap, dec, WORKER_POLL_TIMEOUT_MS, step_ns);
-        flush_worker_telemetry(w, telem_buf);
-        flush_worker_access_logs(w, log_buf);
+        if w.telem_urgent || w.telem_queue.len >= 16 ||
+            core::sub_sat_u64(step_ns, last_telem_flush_ns) >= WORKER_TELEM_FLUSH_NS {
+            flush_worker_telemetry(w, telem_buf);
+            w.telem_urgent = false;
+            last_telem_flush_ns = step_ns;
+        }
+        if w.access_log_queue.len > 0 {
+            flush_worker_access_logs(w, log_buf);
+        }
     }
     flush_worker_telemetry(w, telem_buf);
     flush_worker_access_logs(w, log_buf);

@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import router.router;
 import state.state;
@@ -450,6 +450,148 @@ fn serialize_upstream_head_with_synth(
     ) { rfc::STATUS_OK } else { rfc::STATUS_BAD_GATEWAY };
 }
 
+inline fn is_fast_up_head_complex_header(hn: const u8[:]) -> bool {
+    return (hn.len == 2 && hn.eq_ascii_fold("te")) ||
+        (hn.len == 3 && hn.eq_ascii_fold("via")) ||
+        (hn.len == 7 && (hn.eq_ascii_fold("upgrade") || hn.eq_ascii_fold("trailer"))) ||
+        (hn.len == 9 && hn.eq_ascii_fold("forwarded")) ||
+        (hn.len == 10 && hn.eq_ascii_fold("keep-alive")) ||
+        (hn.len == 12 && hn.eq_ascii_fold("max-forwards")) ||
+        (hn.len == 14 && hn.eq_ascii_fold("content-length")) ||
+        (hn.len == 15 && hn.eq_ascii_fold("x-forwarded-for")) ||
+        (hn.len == 16 && (hn.eq_ascii_fold("proxy-connection") || hn.eq_ascii_fold("x-forwarded-host"))) ||
+        (hn.len == 17 && (hn.eq_ascii_fold("transfer-encoding") || hn.eq_ascii_fold("x-forwarded-proto"))) ||
+        (hn.len == 18 && hn.eq_ascii_fold("proxy-authenticate")) ||
+        (hn.len == 19 && hn.eq_ascii_fold("proxy-authorization"));
+}
+
+// Fast single-pass HTTP/1.1 upstream request serializer for clean GET/HEAD requests,
+// avoiding the 10-20 KiB stack HeaderMap allocation on the hot path.
+fn try_fast_serialize_upstream_head(
+    cfg:           const proxy::Config&,
+    target:        const proxy::UpstreamTarget&,
+    head:          const dataplane::ProxyRequestHead&,
+    spill:         const SpillSliceView&,
+    rewritten_uri: const u8[:],
+    client_ip:     const u8[:],
+    eff_scheme:    const u8[:],
+    out_wire:      u8[>..]&,
+) -> bool {
+    let m = head.method[..];
+    guard spill.entries.len == 0 && spill.raw.len == 0 &&
+        (m == "GET" || m == "HEAD") &&
+        head.body_mode == proxy::StreamBodyMode.FixedLength &&
+        head.content_length == 0 &&
+        cfg.strip_hop_by_hop &&
+        cfg.append_forwarded &&
+        !cfg.emit_rfc7239_forwarded &&
+        !cfg.trust_incoming_xff &&
+        cfg.upgrade_policy == proxy::UpgradePolicy.Strip &&
+        (cfg.http_version.len == 0 || cfg.http_version[..] == "HTTP/1.1") &&
+        rewritten_uri.len > 0 && rewritten_uri[0] == '/' &&
+        wire::is_valid_h1_request_target(rewritten_uri) else {
+        return false;
+    }
+    if client_ip.len > 0 && !http::is_valid_header_value(client_ip) { return false; }
+    if eff_scheme.len > 0 && !http::is_valid_header_value(eff_scheme) { return false; }
+    if cfg.via_pseudonym.len > 0 && !http::is_valid_header_value(cfg.via_pseudonym[..]) {
+        return false;
+    }
+
+    var host_ent_idx: i64 = -1;
+    for ei in head.headers.entries.len {
+        let ent .= head.headers.entries[ei];
+        let hn = http::entry_name(head.headers, ent);
+        let hv = http::entry_value(head.headers, ent);
+        guard http::is_valid_header_name(hn) && http::is_valid_header_value(hv) else {
+            return false;
+        }
+        if hn.len == 10 && hn.eq_ascii_fold("connection") {
+            let tv = hv.trim_lws();
+            guard tv.eq_ascii_fold("keep-alive") || tv.eq_ascii_fold("close") else {
+                return false;
+            }
+            continue;
+        }
+        if hn.len == 4 && hn.eq_ascii_fold("host") {
+            let th = hv.trim_lws();
+            guard host_ent_idx < 0 && th.len > 0 && wire::is_valid_h1_host_value(th) else {
+                return false;
+            }
+            host_ent_idx = ei;
+            continue;
+        }
+        if is_fast_up_head_complex_header(hn) {
+            return false;
+        }
+    }
+    if host_ent_idx < 0 {
+        let hh = head.host[..].trim_lws();
+        guard hh.len > 0 && wire::is_valid_h1_host_value(hh) else { return false; }
+    }
+    var host_buf: u8[..160] = [];
+    if !cfg.preserve_host {
+        guard proxy_internal::format_upstream_authority(
+            target.host[..], target.port, false, host_buf,
+        ) && wire::is_valid_h1_host_value(host_buf[..]) else {
+            return false;
+        }
+    }
+
+    out_wire.clear();
+    out_wire.append(m);
+    out_wire.push(' ');
+    out_wire.append(rewritten_uri);
+    out_wire.append(" HTTP/1.1\r\n");
+    for &ent in head.headers.entries {
+        let hn = http::entry_name(head.headers, ent);
+        if hn.len == 10 && hn.eq_ascii_fold("connection") { continue; }
+        if !cfg.preserve_host && hn.len == 4 && hn.eq_ascii_fold("host") { continue; }
+        out_wire.append(hn);
+        out_wire.append(": ");
+        out_wire.append(http::entry_value(head.headers, ent));
+        out_wire.append("\r\n");
+    }
+    if cfg.preserve_host && host_ent_idx < 0 {
+        out_wire.append("Host: ");
+        out_wire.append(head.host[..].trim_lws());
+        out_wire.append("\r\n");
+    } else if !cfg.preserve_host && host_buf.len > 0 {
+        out_wire.append("Host: ");
+        out_wire.append(host_buf[..]);
+        out_wire.append("\r\n");
+    }
+    if client_ip.len > 0 {
+        out_wire.append("X-Forwarded-For: ");
+        out_wire.append(client_ip);
+        out_wire.append("\r\n");
+    }
+    if eff_scheme.len > 0 {
+        out_wire.append("X-Forwarded-Proto: ");
+        out_wire.append(eff_scheme);
+        out_wire.append("\r\n");
+    }
+    if !cfg.preserve_host {
+        let xfh = if host_ent_idx >= 0 && host_ent_idx < head.headers.entries.len {
+            http::entry_value(head.headers, head.headers.entries[host_ent_idx]).trim_lws()
+        } else {
+            head.host[..].trim_lws()
+        };
+        if xfh.len > 0 {
+            out_wire.append("X-Forwarded-Host: ");
+            out_wire.append(xfh);
+            out_wire.append("\r\n");
+        }
+    }
+    if cfg.via_pseudonym.len > 0 {
+        out_wire.append("Via: 1.1 ");
+        out_wire.append(cfg.via_pseudonym[..]);
+        out_wire.append("\r\n");
+    }
+    out_wire.append("\r\n");
+    return true;
+}
+
 fn select_and_serialize_upstream_head(
     cluster:       proxy::UpstreamCluster&,
     cfg:           const proxy::Config&,
@@ -477,6 +619,12 @@ fn select_and_serialize_upstream_head(
     guard !proxy_internal::is_target_concurrency_saturated(
         target, cfg.max_active_conns_per_target,
     ) else { return -1, rfc::STATUS_SERVICE_UNAVAILABLE; }
+    if try_fast_serialize_upstream_head(
+        cfg, target, head, spill, rewritten_uri, client_ip, eff_scheme, out_wire,
+    ) {
+        committed = true;
+        return t_idx, rfc::STATUS_OK;
+    }
     let synth_mask = calc_forwarded_header_synth_mask(head, spill);
     if synth_mask != 0 {
         let st = serialize_upstream_head_with_synth(
@@ -499,6 +647,7 @@ fn try_match_acme_http01(
     via_name: const u8[:],
     out_dec:  dataplane::CoreDecision&,
 ) -> bool {
+    guard snap.acme_challenges.len > 0 || snap.acme_storage_dir.len > 0 else { return false; }
     guard head.method[..].eq_ascii_fold("GET") else { return false; }
     let path_only, _, _ = head.uri[..].partition_byte('?');
     var key_auth: u8[..512] = [];
@@ -679,7 +828,7 @@ fn evaluate_request_core_slices(
     format_listener_altsvc_value(listener_cfg, altsvc_buf);
     let altsvc = altsvc_buf[..];
 
-    var norm_host: u8[..255] = [];
+    var norm_host_buf: u8[..255] = [];
     guard !head.method[..].eq_ascii_fold("CONNECT") else {
         emit_error_decision(
             out_dec, rfc::STATUS_METHOD_NOT_ALLOWED, "connect method not allowed", false,
@@ -688,33 +837,35 @@ fn evaluate_request_core_slices(
         return true;
     }
     let path, query, has_query = head.uri[..].split_once_byte('?');
-    guard head.method.len > 0 &&
-        path.len > 0 && path[0] == '/' &&
-        router_internal::validate_match_uri_parts(path, query, has_query) &&
-        router::normalize_host_header(head.host[..], norm_host) else {
+    let uri_ok = head.method.len > 0 && path.len > 0 && path[0] == '/' &&
+        (head.norm_host.len > 0 || router_internal::validate_match_uri_parts(path, query, has_query));
+    let host_ok = head.norm_host.len > 0 ||
+        router::normalize_host_header(head.host[..], norm_host_buf);
+    guard uri_ok && host_ok else {
         emit_error_decision(
             out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0, altsvc,
         );
         return true;
     }
-    if try_handle_pre_route_policy(snap, listener_cfg, head, norm_host[..], via_name, out_dec) {
+    let eff_norm_host: const u8[:] = if head.norm_host.len > 0 {
+        head.norm_host[..]
+    } else {
+        norm_host_buf[..]
+    };
+    if try_handle_pre_route_policy(snap, listener_cfg, head, eff_norm_host, via_name, out_dec) {
         return true;
     }
 
-    var r_match = router::RouteMatch { .. };
-    guard router::match_route_validated(
-        snap.routes[..], norm_host[..], path, query, has_query, r_match,
-    ) && r_match.route_idx >= 0 && r_match.route_idx < snap.routes.len else {
+    let best_ri = router_internal::select_best_route_idx(snap.routes[..], eff_norm_host, path);
+    guard best_ri >= 0 && best_ri < snap.routes.len else {
         emit_error_decision(
             out_dec, rfc::STATUS_NOT_FOUND, "no matching route", head.keep_alive, via_name, 0, altsvc,
         );
         return true;
     }
 
-    let ri = r_match.route_idx as i64;
-    guard ri >= 0 && ri < snap.routes.len else { return false; }
-    let rcfg .= snap.routes[ri];
-    let pool_idx = resolve_snapshot_pool_idx(snap, r_match.route_idx, rcfg.pool[..]);
+    let rcfg .= snap.routes[best_ri];
+    let pool_idx = resolve_snapshot_pool_idx(snap, best_ri as i32, rcfg.pool[..]);
     guard pool_idx >= 0 && pool_idx < snap.pools.len else {
         emit_gateway_error_decision(
             snap, head, spill, out_dec, rfc::STATUS_SERVICE_UNAVAILABLE,
@@ -722,8 +873,32 @@ fn evaluate_request_core_slices(
         );
         return true;
     }
+    if rcfg.strip_prefix.len == 0 {
+        return dispatch_matched_route(
+            snap, limiters, listener_cfg, best_ri as i32, pool_idx, head.uri[..], head,
+            spill, via_name, altsvc, eff_now, out_dec,
+        );
+    }
+    let spfx = rcfg.strip_prefix[..];
+    if spfx.len > 1 && spfx[spfx.len - 1] != '/' &&
+        path.len > spfx.len && path[spfx.len] == '/' &&
+        path.starts_with(spfx) && spfx.len <= head.uri.len {
+        return dispatch_matched_route(
+            snap, limiters, listener_cfg, best_ri as i32, pool_idx, head.uri[spfx.len..], head,
+            spill, via_name, altsvc, eff_now, out_dec,
+        );
+    }
+    var rewritten_uri: u8[..2048] = [];
+    guard router::rewrite_route_uri(
+        path, query, has_query, rcfg.strip_prefix[..], rewritten_uri,
+    ) else {
+        emit_error_decision(
+            out_dec, rfc::STATUS_BAD_REQUEST, "invalid request or host", false, via_name, 0, altsvc,
+        );
+        return true;
+    }
     return dispatch_matched_route(
-        snap, limiters, listener_cfg, r_match.route_idx, pool_idx, r_match.rewritten_uri[..], head,
+        snap, limiters, listener_cfg, best_ri as i32, pool_idx, rewritten_uri[..], head,
         spill, via_name, altsvc, eff_now, out_dec,
     );
 }

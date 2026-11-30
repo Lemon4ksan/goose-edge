@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import .types;
 import .http1_parse_internal;
@@ -53,21 +53,20 @@ fn parse_http1_request_head(
         reset_proxy_request_head(out_head);
         out_head.error_status = err_status;
     };
-    var tmp = dataplane_internal::H1RequestLineTmp { .. };
     var tracker = http::HeaderPresenceTracker { .. };
     guard dataplane_internal::parse_h1_head_into(
-        raw[start_off..head_end], start_off, tmp, out_head, tracker,
+        raw[start_off..head_end], start_off, out_head, tracker,
     ) else { return H1_PARSE_ERROR; }
     let conn_flags = dataplane_internal::scan_h1_connection_flags(out_head.headers, tracker.mask);
     let ok_frame, body_mode, content_length = dataplane_internal::validate_h1_framing_headers(
-        out_head.headers, tracker, conn_flags, tmp.is_http10,
+        out_head.headers, tracker, conn_flags, out_head.is_http10,
     );
     guard ok_frame &&
         dataplane_internal::extract_validated_h1_host(
-            out_head.headers, tracker, tmp.is_http10, out_head.host,
+            out_head.headers, tracker, out_head.is_http10, out_head.host, out_head.norm_host,
         ) else { return H1_PARSE_ERROR; }
     let ok_exp, continue_100 = dataplane_internal::validate_h1_expect_headers(
-        out_head.headers, tracker.mask, tmp.is_http10,
+        out_head.headers, tracker.mask, out_head.is_http10,
     );
     guard ok_exp else {
         err_status = rfc::STATUS_EXPECTATION_FAILED;
@@ -75,7 +74,7 @@ fn parse_http1_request_head(
     }
     committed = true;
     return dataplane_internal::commit_parsed_h1_head(
-        tmp, tracker.mask, conn_flags, body_mode, content_length, continue_100,
+        tracker.mask, conn_flags, body_mode, content_length, continue_100,
         client_ip, is_tls, head_end, out_head, out_body_offset,
     );
 }

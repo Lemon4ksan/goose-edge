@@ -1,0 +1,82 @@
+{
+  "listeners": [
+    {
+      "name": "http-bench",
+      "bind_host": "127.0.0.1",
+      "bind_port": 18000,
+      "protocol": "http",
+      "redirect_to_https": false,
+      "alpn_protocols": ["http/1.1"]
+    },
+    {
+      "name": "https-bench",
+      "bind_host": "127.0.0.1",
+      "bind_port": 18443,
+      "protocol": "https",
+      "tls": {
+        "cert_file": "/bench/certs/server.crt",
+        "key_file": "/bench/certs/server.key"
+      },
+      "acme_enabled": false,
+      "enable_h2": true,
+      "enable_h3": false,
+      "alpn_protocols": ["h2", "http/1.1"]
+    }
+  ],
+  "control": {
+    "bind_host": "127.0.0.1",
+    "bind_port": 19090,
+    "bearer_token": "bench-control-token-0123456789abcdef"
+  },
+  "acme": {
+    "enabled": false
+  },
+  "pools": [
+    {
+      "name": "origin",
+      "policy": "round_robin",
+      "max_fails": 3,
+      "max_conns_per_target": 4096,
+      "timeouts": {
+        "connect_ms": 5000,
+        "read_ms": 60000,
+        "write_ms": 60000,
+        "idle_ms": 60000
+      },
+      "health_check": {
+        "enabled": false
+      },
+      "targets": [
+        {
+          "id": "origin-1",
+          "host": "127.0.0.1",
+          "port": 18080,
+          "weight": 1,
+          "use_tls": false
+        }
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "name": "default",
+      "host": "*",
+      "path_prefix": "/",
+      "pool": "origin",
+      "preserve_host": true,
+      "allow_websocket": false,
+      "max_body_bytes": 1048576,
+      "retry_idempotent_on_connect_fail": 0
+    }
+  ],
+  "runtime": {
+    "workers": 4,
+    "max_conns_per_worker": 4096,
+    "drain_timeout_sec": 5,
+    "max_header_bytes": 8192,
+    "trust_xff": false,
+    "via_pseudonym": "goose-edge",
+    "log_level": "error",
+    "log_path": ""
+  }
+}

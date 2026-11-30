@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="842" viewBox="0 0 900 842">
+<style>
+  .bg { fill: #0f172a; }
+  .title { fill: #f8fafc; font: 700 18px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .sub { fill: #94a3b8; font: 400 12px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .grp { fill: #e2e8f0; font: 600 13px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .lbl { fill: #cbd5e1; font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .val { fill: #f8fafc; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .track { fill: #1e293b; }
+</style>
+<rect class="bg" x="0" y="0" width="900" height="842" rx="10"/>
+<text class="title" x="24" y="34">Tail Latency Comparison (p99 ms)</text>
+<text class="sub" x="24" y="54">4 workers pinned to CPUs 2-5 | 12th Gen Intel(R) Core(TM) i5-12400F</text>
+<text class="grp" x="24" y="92">S1a: HTTP/1.1 64B p99 Latency (c=128)</text>
+<rect class="track" x="155" y="102" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="102" width="92.1" height="20" rx="4"/>
+<text class="lbl" x="145" y="116" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="116">1.47 ms</text>
+<rect class="track" x="155" y="128" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="128" width="66.5" height="20" rx="4"/>
+<text class="lbl" x="145" y="142" text-anchor="end">nginx</text>
+<text class="val" x="790" y="142">1.06 ms</text>
+<rect class="track" x="155" y="154" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="154" width="62.9" height="20" rx="4"/>
+<text class="lbl" x="145" y="168" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="168">1.00 ms</text>
+<rect class="track" x="155" y="180" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="180" width="247.9" height="20" rx="4"/>
+<text class="lbl" x="145" y="194" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="194">3.95 ms</text>
+<rect class="track" x="155" y="206" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="206" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="220" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="220">9.95 ms</text>
+<text class="grp" x="24" y="268">S1b: HTTP/1.1 1KB p99 Latency (c=256)</text>
+<rect class="track" x="155" y="278" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="278" width="82.8" height="20" rx="4"/>
+<text class="lbl" x="145" y="292" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="292">2.38 ms</text>
+<rect class="track" x="155" y="304" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="304" width="78.6" height="20" rx="4"/>
+<text class="lbl" x="145" y="318" text-anchor="end">nginx</text>
+<text class="val" x="790" y="318">2.25 ms</text>
+<rect class="track" x="155" y="330" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="330" width="83.2" height="20" rx="4"/>
+<text class="lbl" x="145" y="344" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="344">2.38 ms</text>
+<rect class="track" x="155" y="356" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="356" width="248.9" height="20" rx="4"/>
+<text class="lbl" x="145" y="370" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="370">7.14 ms</text>
+<rect class="track" x="155" y="382" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="382" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="396" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="396">17.93 ms</text>
+<text class="grp" x="24" y="444">S2: HTTPS TLS 1.3 H1 p99 Latency (c=128)</text>
+<rect class="track" x="155" y="454" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="454" width="96.8" height="20" rx="4"/>
+<text class="lbl" x="145" y="468" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="468">1.68 ms</text>
+<rect class="track" x="155" y="480" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="480" width="83.5" height="20" rx="4"/>
+<text class="lbl" x="145" y="494" text-anchor="end">nginx</text>
+<text class="val" x="790" y="494">1.45 ms</text>
+<rect class="track" x="155" y="506" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="506" width="101.2" height="20" rx="4"/>
+<text class="lbl" x="145" y="520" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="520">1.76 ms</text>
+<rect class="track" x="155" y="532" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="532" width="223.7" height="20" rx="4"/>
+<text class="lbl" x="145" y="546" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="546">3.88 ms</text>
+<rect class="track" x="155" y="558" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="558" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="572" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="572">10.86 ms</text>
+<text class="grp" x="24" y="620">S5: 64-Route Strip p99 Latency (c=128)</text>
+<rect class="track" x="155" y="630" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="630" width="47.3" height="20" rx="4"/>
+<text class="lbl" x="145" y="644" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="644">0.98 ms</text>
+<rect class="track" x="155" y="656" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="656" width="66.4" height="20" rx="4"/>
+<text class="lbl" x="145" y="670" text-anchor="end">nginx</text>
+<text class="val" x="790" y="670">1.38 ms</text>
+<rect class="track" x="155" y="682" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="682" width="83.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="696" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="696">1.72 ms</text>
+<rect class="track" x="155" y="708" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="708" width="169.9" height="20" rx="4"/>
+<text class="lbl" x="145" y="722" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="722">3.53 ms</text>
+<rect class="track" x="155" y="734" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="734" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="748" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="748">12.99 ms</text>
+<text class="sub" x="876" y="828" text-anchor="end">Lower is better</text>
+</svg>

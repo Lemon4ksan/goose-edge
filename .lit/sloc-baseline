@@ -1,92 +1,93 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 71 18930 12865 144839 828 -1 89
+TOTAL 72 20730 14044 160236 822 -1 25
 DIR . 2 15 15 67 4 0
-DIR acme_mgr 5 865 689 6906 85 1
+DIR acme_mgr 5 862 680 6881 85 0
 DIR bench 1 179 139 1541 4 0
-DIR config 8 1283 1002 10211 195 0
-DIR control 4 730 546 5405 80 3
-DIR dataplane 27 10863 6879 81385 170 30
-DIR gateway 10 1728 1232 12261 56 10
-DIR router 3 305 246 2438 37 2
-DIR state 10 2953 2110 24586 196 43
+DIR config 8 1293 1001 10279 196 0
+DIR control 4 730 546 5398 80 0
+DIR dataplane 28 12863 8219 98220 184 12
+DIR gateway 10 1753 1250 12405 56 9
+DIR router 3 307 240 2609 38 0
+DIR state 10 2719 1947 22797 174 4
 DIR cmd 1 9 7 39 1 0
 FILE edge.goose 11 11 49 2 100 -1 0
 FILE workspace.goose 4 4 18 2 100 -1 0
 FILE acme_mgr/acme_mgr.goose 9 9 35 2 100 -1 0
 FILE acme_mgr/storage.goose 238 208 1858 36 87 -1 0
-FILE acme_mgr/storage_internal.goose 275 278 2658 33 101 -1 1
+FILE acme_mgr/storage_internal.goose 272 269 2633 33 99 -1 0
 FILE acme_mgr/worker.goose 231 120 1539 8 52 -1 0
 FILE acme_mgr/worker_internal.goose 112 74 816 6 66 -1 0
 FILE bench/edge_hotpath_bench.goose 179 139 1541 4 78 -1 0
-FILE config/config.goose 66 66 541 10 100 -1 0
-FILE config/env_internal.goose 56 41 377 7 73 -1 0
+FILE config/config.goose 75 66 617 11 88 -1 0
+FILE config/env_internal.goose 54 37 360 7 69 -1 0
 FILE config/parse.goose 44 40 316 13 91 -1 0
 FILE config/parse_json_internal.goose 242 197 1860 57 81 -1 0
 FILE config/parse_pools_internal.goose 322 264 2664 87 82 -1 0
 FILE config/types.goose 256 124 1794 9 48 -1 0
 FILE config/validate.goose 34 43 311 10 126 -1 0
-FILE config/validate_internal.goose 263 227 2348 2 86 -1 0
+FILE config/validate_internal.goose 266 230 2357 2 86 -1 0
 FILE control/control.goose 109 91 859 11 83 -1 0
 FILE control/handler.goose 78 51 474 4 65 -1 0
 FILE control/handler_parse_internal.goose 409 302 2997 57 74 -1 0
-FILE control/wire_internal.goose 134 102 1075 8 76 -1 3
-FILE dataplane/conn_fsm.goose 137 96 1128 11 70 -1 0
-FILE dataplane/conn_io_internal.goose 695 456 5099 12 66 -1 3
-FILE dataplane/conn_relay_internal.goose 651 427 4915 2 66 -1 3
-FILE dataplane/conn_upstream_internal.goose 923 582 6909 10 63 -1 0
-FILE dataplane/dataplane.goose 33 33 135 2 100 -1 0
-FILE dataplane/h2_loop_internal.goose 619 401 4989 4 65 -1 1
-FILE dataplane/h2_relay_internal.goose 664 435 4902 10 66 -1 1
-FILE dataplane/h2_slab_internal.goose 389 290 2930 12 75 -1 5
-FILE dataplane/h2_slot_internal.goose 411 251 3013 4 61 -1 0
-FILE dataplane/h2_upstream_internal.goose 543 359 4413 3 66 -1 2
-FILE dataplane/h3_events_internal.goose 562 308 4243 3 55 -1 1
-FILE dataplane/h3_loop_internal.goose 338 249 2514 3 74 -1 2
-FILE dataplane/h3_relay_internal.goose 527 330 3970 2 63 -1 0
-FILE dataplane/h3_slot_internal.goose 587 387 4826 4 66 -1 0
-FILE dataplane/h3_upstream_internal.goose 484 345 3802 3 71 -1 0
-FILE dataplane/h3_wire_internal.goose 357 234 2701 8 66 -1 0
-FILE dataplane/http1_frontend.goose 64 35 377 9 55 -1 0
-FILE dataplane/http1_parse_internal.goose 267 192 2057 12 72 -1 3
-FILE dataplane/http2_frontend.goose 9 8 55 3 89 -1 0
-FILE dataplane/http3_frontend.goose 64 43 428 4 67 -1 1
+FILE control/wire_internal.goose 134 102 1068 8 76 -1 0
+FILE dataplane/conn_fsm.goose 142 98 1231 11 69 -1 0
+FILE dataplane/conn_io_internal.goose 823 552 6245 12 67 -1 0
+FILE dataplane/conn_relay_internal.goose 859 594 7293 2 69 -1 0
+FILE dataplane/conn_upstream_internal.goose 1313 882 10330 12 67 -1 1
+FILE dataplane/dataplane.goose 34 34 139 2 100 -1 0
+FILE dataplane/h2_loop_internal.goose 743 467 5777 4 63 -1 5
+FILE dataplane/h2_relay_internal.goose 958 633 7253 13 66 -1 0
+FILE dataplane/h2_slab_internal.goose 419 310 3029 12 74 -1 1
+FILE dataplane/h2_slot_internal.goose 341 212 2623 4 62 -1 1
+FILE dataplane/h2_upstream_internal.goose 393 254 3106 3 65 -1 0
+FILE dataplane/h3_events_internal.goose 639 316 4416 3 49 -1 0
+FILE dataplane/h3_loop_internal.goose 362 258 2623 3 71 -1 0
+FILE dataplane/h3_relay_internal.goose 421 261 3171 2 62 -1 0
+FILE dataplane/h3_slot_internal.goose 475 318 3914 4 67 -1 0
+FILE dataplane/h3_upstream_internal.goose 367 252 2791 3 69 -1 0
+FILE dataplane/h3_wire_internal.goose 362 239 2730 8 66 -1 0
+FILE dataplane/http1_frontend.goose 66 40 385 9 61 -1 0
+FILE dataplane/http1_parse_internal.goose 279 213 2392 16 76 -1 0
+FILE dataplane/http2_frontend.goose 8 8 74 3 100 -1 0
+FILE dataplane/http3_frontend.goose 68 43 420 4 63 -1 0
 FILE dataplane/proxy_core.goose 20 10 109 3 50 -1 0
-FILE dataplane/proxy_core_internal.goose 895 497 6454 12 56 -1 5
-FILE dataplane/runtime_internal.goose 652 443 4699 5 68 -1 1
-FILE dataplane/runtime_types.goose 397 53 2666 10 13 -1 0
-FILE dataplane/types.goose 81 47 600 4 58 -1 0
-FILE dataplane/worker.goose 251 196 1768 13 78 -1 2
-FILE dataplane/worker_internal.goose 243 172 1683 2 71 -1 0
-FILE gateway/bridges_internal.goose 275 190 2009 4 69 -1 2
+FILE dataplane/proxy_core_internal.goose 1047 568 8004 11 54 -1 0
+FILE dataplane/runtime_internal.goose 1066 767 8303 5 72 -1 2
+FILE dataplane/runtime_types.goose 467 64 3122 14 14 -1 0
+FILE dataplane/stream_shared_internal.goose 527 322 3852 2 61 -1 0
+FILE dataplane/types.goose 79 42 543 4 53 -1 0
+FILE dataplane/worker.goose 324 273 2410 13 84 -1 0
+FILE dataplane/worker_internal.goose 261 189 1935 2 72 -1 2
+FILE gateway/bridges_internal.goose 277 193 2017 4 70 -1 1
 FILE gateway/cli.goose 19 16 101 8 84 -1 0
 FILE gateway/cli_internal.goose 73 56 428 3 77 -1 0
-FILE gateway/coordinator_internal.goose 416 299 2909 3 72 -1 1
+FILE gateway/coordinator_internal.goose 416 299 2902 3 72 -1 0
 FILE gateway/dns.goose 36 26 259 5 72 -1 0
-FILE gateway/gateway.goose 76 70 511 6 92 -1 1
+FILE gateway/gateway.goose 84 72 550 6 86 -1 1
 FILE gateway/lifecycle_internal.goose 422 328 2974 9 78 -1 0
 FILE gateway/types.goose 6 2 30 2 33 -1 0
-FILE gateway/types_internal.goose 133 66 1095 13 50 -1 0
-FILE gateway/workers_internal.goose 272 179 1945 3 66 -1 6
-FILE router/matcher.goose 115 90 857 17 78 -1 0
-FILE router/matcher_internal.goose 167 146 1419 12 87 -1 2
+FILE gateway/types_internal.goose 134 67 1102 13 50 -1 0
+FILE gateway/workers_internal.goose 286 191 2042 3 67 -1 7
+FILE router/matcher.goose 113 86 861 17 76 -1 0
+FILE router/matcher_internal.goose 171 144 1586 13 84 -1 0
 FILE router/router.goose 23 10 162 8 43 -1 0
-FILE state/access_log.goose 94 59 789 11 63 -1 0
-FILE state/coordinator.goose 559 381 4609 20 68 -1 4
-FILE state/coordinator_internal.goose 422 305 3574 7 72 -1 8
-FILE state/metrics.goose 68 51 509 4 75 -1 0
-FILE state/metrics_internal.goose 380 249 3061 2 66 -1 0
-FILE state/snapshot.goose 79 83 686 14 105 -1 0
-FILE state/snapshot_wire_internal.goose 737 594 6841 107 81 -1 15
-FILE state/spsc.goose 328 277 2478 19 84 -1 14
+FILE state/access_log.goose 89 54 701 11 61 -1 0
+FILE state/coordinator.goose 551 380 4536 20 69 -1 0
+FILE state/coordinator_internal.goose 426 316 3561 7 74 -1 0
+FILE state/metrics.goose 52 40 389 4 77 -1 0
+FILE state/metrics_internal.goose 336 205 2560 2 61 -1 0
+FILE state/snapshot.goose 88 92 734 14 105 -1 0
+FILE state/snapshot_wire_internal.goose 546 479 5870 81 88 -1 0
+FILE state/spsc.goose 327 262 2325 19 80 -1 4
 FILE state/state.goose 13 13 52 2 100 -1 0
-FILE state/types.goose 273 98 1987 10 36 -1 2
+FILE state/types.goose 291 106 2069 14 36 -1 0
 FILE cmd/goose-edge/main.goose 9 7 39 1 78 -1 0
-SCOPE Router_Match_Exact_Strip bench 305 246 10203 335 3111915
-SCOPE H1_Parse_Request_Head bench 412 274 125247 3040 51601764
-SCOPE ProxyCore_Evaluate_Forward bench 1220 753 214822 1761 262082840
-SCOPE ProxyCore_Evaluate_Error bench 915 507 167343 1829 153118845
-SCOPE Snapshot_Encode_Decode bench 1089 775 173659 1595 189114651
-SCOPE Spsc_Send_Recv_Frame bench 328 277 21410 653 7022480
-SCOPE ProxyV2_Encode_IPv4 bench 832 552 2238 27 1862016
-SCOPE Metrics_Render_Prom_Status bench 448 300 27728 619 12422144
-SCOPE AccessLog_Format_NDJSON bench 94 59 3357 357 315558
+SCOPE Router_Match_Exact_Strip bench 307 240 10203 332 3132321
+SCOPE H1_Parse_Request_Head bench 424 295 125247 2954 53104728
+SCOPE ProxyCore_Evaluate_Forward bench 1374 818 214822 1563 295165428
+SCOPE ProxyCore_Evaluate_Error bench 1067 578 167343 1568 178554981
+SCOPE Snapshot_Encode_Decode bench 925 677 173659 1877 160634575
+SCOPE Spsc_Send_Recv_Frame bench 327 262 21410 655 7001070
+SCOPE ProxyV2_Encode_IPv4 bench 965 650 2238 23 2159670
+SCOPE Metrics_Render_Prom_Status bench 388 245 27728 715 10758464
+SCOPE AccessLog_Format_NDJSON bench 89 54 3357 377 298773

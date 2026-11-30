@@ -5,7 +5,7 @@
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import edge from "../..";
 
 fn append_minimal_valid_json(out: u8[>..]&) {

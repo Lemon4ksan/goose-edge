@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -82,7 +82,9 @@ fn begin_fresh_h3_stream_dial(
 ) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return; }
-    let res = begin_fresh_stream_dial_common(w, snap, w.h3_streams[si], now_ns);
+    let res = begin_fresh_stream_dial_common(
+        w, snap, w.h3_streams[si], dataplane::UpstreamOwnerKind.H3Stream, stream_idx, now_ns,
+    );
     if res == StreamDialOutcome.BadTarget {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
@@ -130,7 +132,8 @@ fn step_h3_stream_upstream_tls(
     let stream .= w.h3_streams[si];
     for _ in 4 {
         let st = tls::tls_endpoint_step_handshake(stream.upstream_tls);
-        guard flush_stream_upstream_tls_tx(stream) else {
+        stream.upstream_tls_wire_pending = true;
+        guard flush_stream_upstream_tls_tx(w, stream) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
@@ -146,12 +149,12 @@ fn step_h3_stream_upstream_tls(
             stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, w_ms);
             return;
         }
-        let prev_len = stream.upstream_tls_rx.len;
-        guard pump_stream_upstream_rx_common(stream) else {
+        let prev_len = dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx);
+        guard pump_stream_upstream_rx_buf(w, stream, stream.upstream_rx) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
-        if stream.upstream_tls_rx.len == prev_len { break; }
+        if dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx) == prev_len { break; }
     }
     if stream.upstream_eof && !stream.upstream_tls_more_in {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
@@ -174,27 +177,40 @@ fn flush_h3_raw_wire_buf<B>(fd: i64, wire_buf: B&, wrote_any: bool&) -> bool {
     return true;
 }
 
-fn step_h3_tls_tx_iter(stream: dataplane::H3StreamSlot&, done: bool&) -> bool {
+fn step_h3_tls_tx_iter(
+    w:      dataplane::WorkerRuntime&,
+    stream: dataplane::H3StreamSlot&,
+    done:   bool&,
+) -> bool {
+    let ti = stream.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     if stream.upstream_tx.len > 0 && tls::tls_endpoint_is_established(stream.upstream_tls) {
         let wn, wst = tls::tls_endpoint_write_app(stream.upstream_tls, stream.upstream_tx[..]);
-        if wn > 0 { stream.upstream_tx.compact_wire_buffer(wn); }
+        if wn > 0 {
+            stream.upstream_tx.compact_wire_buffer(wn);
+            stream.upstream_tls_wire_pending = true;
+        }
         guard dataplane_internal::is_tls_rx_recoverable(wst) else { return false; }
     }
-    guard dataplane_internal::drain_tls_to_wire_buf(stream.upstream_tls, stream.upstream_tls_tx) else {
-        return false;
+    if stream.upstream_tls_wire_pending {
+        guard dataplane_internal::drain_tls_to_wire_buf(
+            stream.upstream_tls, w.tls_bufs[ti].tx, w.io_scratch[..], stream.upstream_tls_wire_pending,
+        ) else {
+            return false;
+        }
     }
     guard flush_h3_raw_wire_buf(
-        stream.upstream_fd, stream.upstream_tls_tx, stream.upstream_wrote_any,
+        stream.upstream_fd, w.tls_bufs[ti].tx, stream.upstream_wrote_any,
     ) else {
         return false;
     }
-    done = stream.upstream_tls_tx.len > 0 || (
-        stream.upstream_tx.len == 0 && tls::tls_endpoint_pending_wire(stream.upstream_tls) == 0
+    done = w.tls_bufs[ti].tx.len > 0 || (
+        stream.upstream_tx.len == 0 && !stream.upstream_tls_wire_pending
     );
     return true;
 }
 
-fn pump_h3_stream_tx_to_upstream(stream: dataplane::H3StreamSlot&) -> bool {
+fn pump_h3_stream_tx_to_upstream(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) -> bool {
     if !stream.has_upstream_tls {
         return flush_h3_raw_wire_buf(
             stream.upstream_fd, stream.upstream_tx, stream.upstream_wrote_any,
@@ -202,16 +218,16 @@ fn pump_h3_stream_tx_to_upstream(stream: dataplane::H3StreamSlot&) -> bool {
     }
     for _ in 4 {
         var done = false;
-        guard step_h3_tls_tx_iter(stream, done) else { return false; }
+        guard step_h3_tls_tx_iter(w, stream, done) else { return false; }
         if done { return true; }
     }
     return true;
 }
 
-fn pump_h3_stream_upstream_rx(stream: dataplane::H3StreamSlot&) -> bool {
+fn pump_h3_stream_upstream_rx(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) -> bool {
     guard !stream.upstream_eof else { return true; }
     let prev_rx_len = stream.upstream_rx.len;
-    let ok = pump_stream_upstream_rx_common(stream);
+    let ok = pump_stream_upstream_rx_buf(w, stream, stream.upstream_rx);
     if ok && (stream.upstream_rx.len > prev_rx_len || stream.upstream_eof) {
         stream.resp_chunk_stalled = false;
     }
@@ -269,7 +285,7 @@ fn step_h3_stream_send_head(
     if stream.up_head_sent_off < stream.up_head_bytes {
         copy_h3_up_head_to_tx(w, stream);
     }
-    guard pump_h3_stream_tx_to_upstream(stream) else {
+    guard pump_h3_stream_tx_to_upstream(w, stream) else {
         if !stream.upstream_wrote_any {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         } else {
@@ -280,10 +296,12 @@ fn step_h3_stream_send_head(
         }
         return;
     }
-    let tls_tx_pending = stream.has_upstream_tls
-        && tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0;
-    if stream.up_head_sent_off >= stream.up_head_bytes && stream.upstream_tx.len == 0
-       && stream.upstream_tls_tx.len == 0 && !tls_tx_pending {
+    let tls_tx_pending = stream.has_upstream_tls && (
+        stream.upstream_tls_wire_pending ||
+        dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
+    );
+    if stream.up_head_sent_off >= stream.up_head_bytes && stream.upstream_tx.len == 0 &&
+       !tls_tx_pending {
         free_h2_slab_chain(
             w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
         );

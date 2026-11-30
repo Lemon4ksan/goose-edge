@@ -4,7 +4,7 @@
 // CHECK: EDGE_PROXY_CORE_OK
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -598,12 +598,15 @@ fn test_max_fails_retry_mask_preserves_health() {
     wire_snapshot_routes(snap);
 
     var w = dataplane::WorkerRuntime { .. };
-    var slot = dataplane::ConnSlot { in_use: true, pool_idx: 0, route_idx: 0, target_idx: 0, .. };
-    assert(slot.req_head.method.try_set("GET"));
-    assert(slot.req_head.uri.try_set("/ping"));
-    assert(slot.req_head.host.try_set("svc.test"));
-    assert(slot.req_head.scheme.try_set("http"));
-    assert(slot.req_head.client_ip.try_set("127.0.0.1"));
+    w.h1_bufs.push(dataplane::H1ConnBufs { .. });
+    var slot = dataplane::ConnSlot {
+        in_use: true, h1_buf_idx: 0, pool_idx: 0, target_idx: 0, route_idx: 0, ..
+    };
+    assert(w.h1_bufs[0].req_head.method.try_set("GET"));
+    assert(w.h1_bufs[0].req_head.uri.try_set("/ping"));
+    assert(w.h1_bufs[0].req_head.host.try_set("svc.test"));
+    assert(w.h1_bufs[0].req_head.scheme.try_set("http"));
+    assert(w.h1_bufs[0].req_head.client_ip.try_set("127.0.0.1"));
     slot.tried_target_mask = 1;
 
     proxy::record_upstream_failure(snap.pools[0].cluster, 0);

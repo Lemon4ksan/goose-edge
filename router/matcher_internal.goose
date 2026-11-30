@@ -4,7 +4,7 @@
 namespace router_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 
 const HOST_TIER_NONE:     i32 = 0;
@@ -59,8 +59,15 @@ fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
 fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
     guard prefix.len > 0 && prefix[0] == '/' else { return false; }
     if prefix.len == 1 { return path.len > 0 && path[0] == '/'; }
-    guard path.len >= prefix.len && path.starts_with(prefix) else { return false; }
-    return prefix[prefix.len - 1] == '/' || path.len == prefix.len || path[prefix.len] == '/';
+    let plen = prefix.len;
+    guard path.len >= plen && path[plen - 1] == prefix[plen - 1] &&
+        path[plen - 2] == prefix[plen - 2] else {
+        return false;
+    }
+    if path.len > plen && prefix[plen - 1] != '/' && path[plen] != '/' {
+        return false;
+    }
+    return path.starts_with(prefix);
 }
 
 inline fn is_pct_dot_at(seg: const u8[:], off: i64) -> bool {
@@ -138,16 +145,22 @@ fn select_best_route_idx(
     var best_tier:   i32 = HOST_TIER_NONE;
     var best_pfx_ln: i64 = -1;
     for &rt, i in routes {
-        let tier = classify_host_match(rt.host[..], norm_host);
-        if tier == HOST_TIER_NONE || !matches_path_prefix(path, rt.path_prefix[..]) {
+        let pfx_len = rt.path_prefix.len;
+        let tier = if rt.host.len == 1 && rt.host[0] == '*' {
+            HOST_TIER_CATCHALL
+        } else {
+            classify_host_match(rt.host[..], norm_host)
+        };
+        if tier == HOST_TIER_NONE || tier < best_tier ||
+            (tier == best_tier && pfx_len <= best_pfx_ln) {
             continue;
         }
-        let pfx_len = rt.path_prefix.len;
-        if tier > best_tier || (tier == best_tier && pfx_len > best_pfx_ln) {
-            best_idx = i;
-            best_tier = tier;
-            best_pfx_ln = pfx_len;
+        if !matches_path_prefix(path, rt.path_prefix[..]) {
+            continue;
         }
+        best_idx = i;
+        best_tier = tier;
+        best_pfx_ln = pfx_len;
     }
     return best_idx;
 }

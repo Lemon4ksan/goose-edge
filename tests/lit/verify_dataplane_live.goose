@@ -8,7 +8,7 @@
 // CHECK: DATAPLANE_STREAM_BOUNDARY_OK
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -1861,6 +1861,7 @@ fn test_worker_idle_and_deadline_clamp() {
     assert(stepped_idle == 0 && idle_ms >= 100);
 
     w.conns[0].deadline_ns = core::as_nanos(core::monotonic_now()) + 40000000;
+    w.earliest_deadline_ns = w.conns[0].deadline_ns;
     let t_clamp0 = core::monotonic_now();
     let _ = dataplane::worker_step_once(w, snap, dec, 5000, core::as_nanos(t_clamp0));
     let clamp_ms = core::as_millis(core::duration_since(core::monotonic_now(), t_clamp0));
@@ -1924,11 +1925,15 @@ fn test_worker_reload_orphan_and_drain() {
 
     w.conns.clear();
     w.free_slots.clear();
+    let bi_orphan = w.h1_bufs.len as i32;
+    w.h1_bufs.push(dataplane::H1ConnBufs { .. });
     w.conns.push(dataplane::ConnSlot {
         in_use:                true,
+        in_ready_queue:        true,
         stage:                 dataplane::ConnStage.SendUpstreamHead,
         client_fd:             c_srv,
         upstream_fd:           u_cli,
+        h1_buf_idx:            bi_orphan,
         upstream_writable:     true,
         pool_idx:              0,
         target_idx:            0,
@@ -1937,7 +1942,8 @@ fn test_worker_reload_orphan_and_drain() {
         deadline_ns:           9999999999999999,
         ..
     });
-    assert(w.conns[0].upstream_tx.try_append("GET /orphaned HTTP/1.1\r\n\r\n"));
+    w.ready_conns.push(0);
+    assert(w.h1_bufs[bi_orphan as i64].upstream_tx.try_append("GET /orphaned HTTP/1.1\r\n\r\n"));
     assert(w.conns[0].pool_name.try_set("up") && w.conns[0].target_id.try_set("deleted_t0"));
     w.active_conn_count = 1;
     snap2.config_version = 3;
@@ -2046,21 +2052,29 @@ fn test_orphaned_tls_handshake_no_oob() {
     let uep, ust = tls::tls_endpoint_open(ucfg);
     assert(ust == tls::TlsBackendStatus.Ok);
 
+    let bi_otls = w.h1_bufs.len as i32;
+    w.h1_bufs.push(dataplane::H1ConnBufs { .. });
+    let ti_otls = w.tls_bufs.len as i32;
+    w.tls_bufs.push(dataplane::TlsSideBufs { .. });
     w.conns.push(dataplane::ConnSlot {
-        in_use:            true,
-        stage:             dataplane::ConnStage.UpstreamTlsHandshake,
-        client_fd:         c_srv,
-        upstream_fd:       u_cli,
-        has_upstream_tls:  true,
-        upstream_tls:      uep,
-        upstream_use_tls:  true,
-        upstream_writable: true,
-        pool_idx:          0,
-        target_idx:        0,
-        route_idx:         0,
-        deadline_ns:       core::as_nanos(core::monotonic_now()) + 3000000000,
+        in_use:               true,
+        in_ready_queue:       true,
+        stage:                dataplane::ConnStage.UpstreamTlsHandshake,
+        client_fd:            c_srv,
+        upstream_fd:          u_cli,
+        h1_buf_idx:           bi_otls,
+        upstream_tls_buf_idx: ti_otls,
+        has_upstream_tls:     true,
+        upstream_tls:         uep,
+        upstream_use_tls:     true,
+        upstream_writable:    true,
+        pool_idx:             0,
+        target_idx:           0,
+        route_idx:            0,
+        deadline_ns:          core::as_nanos(core::monotonic_now()) + 3000000000,
         ..
     });
+    w.ready_conns.push(0);
     assert(w.conns[0].pool_name.try_set("up") && w.conns[0].target_id.try_set("deleted_t0"));
     w.active_conn_count = 1;
     snap.config_version = 2;
@@ -2130,9 +2144,18 @@ fn verify_streaming_deadline_advances_once() {
     w.conns[0].route_idx = 0;
     w.conns[0].resp_head_parsed = true;
     w.conns[0].resp_head_sent = true;
-    w.conns[0].relay = proxy::relay_init(
+    if w.conns[0].h1_buf_idx < 0 {
+        w.conns[0].h1_buf_idx = w.h1_bufs.len as i32;
+        w.h1_bufs.push(dataplane::H1ConnBufs { .. });
+    }
+    let ri_dl = w.relay_bufs.len as i32;
+    w.relay_bufs.push(proxy::relay_init(
         proxy::StreamBodyMode.FixedLength, 0, proxy::StreamBodyMode.Chunked, 0,
-    );
+    ));
+    w.conns[0].relay_buf_idx = ri_dl;
+    w.conns[0].req_mode = proxy::StreamBodyMode.FixedLength;
+    w.conns[0].req_done = true;
+    w.conns[0].resp_mode = proxy::StreamBodyMode.Chunked;
     let old_dl: u64 = 1000000000;
     w.conns[0].deadline_ns = old_dl;
     w.conns[0].upstream_writable = true;
@@ -2141,7 +2164,8 @@ fn verify_streaming_deadline_advances_once() {
     assert(send_all_blocking(u_srv, "5\r\nhello\r\n"));
     core::sleep(core::millis(5));
     let _ = dataplane::worker_step_once(w, snap, dec, 10, 500000000);
-    assert(w.conns[0].client_tx.len == 0 && w.conns[0].upstream_rx.len == 0);
+    let bi_dl = w.conns[0].h1_buf_idx as i64;
+    assert(bi_dl >= 0 && w.h1_bufs[bi_dl].client_tx.len == 0 && w.h1_bufs[bi_dl].upstream_rx.len == 0);
     assert(w.conns[0].deadline_ns > old_dl);
     var app_rx: u8[..131072] = [];
     assert(recv_until_pattern(c_app, app_rx, "hello"));
@@ -2203,17 +2227,20 @@ fn test_https_24k_no_spin_and_streaming_deadline() {
     defer net::tcp_close(up_srv);
 
     step_worker_n_ticks(w, snap, dec, 20);
-    assert(!dataplane::conn_slot_has_pending_local_work(w.conns[0]));
+    assert(!dataplane::conn_slot_has_pending_local_work(w, w.conns[0]));
+    var pw = dataplane::WorkerRuntime { .. };
+    pw.h1_bufs.push(dataplane::H1ConnBufs { .. });
+    assert(pw.h1_bufs[0].upstream_tx.try_append("POST /x HTTP/1.1\r\n\r\n"));
     var probe_slot = dataplane::ConnSlot {
         in_use:             true,
         stage:              dataplane::ConnStage.SendUpstreamHead,
         upstream_fd:        1,
+        h1_buf_idx:         0,
         has_client_tls:     true,
         client_tls_more_in: true,
         ..
     };
-    assert(probe_slot.upstream_tx.try_append("POST /x HTTP/1.1\r\n\r\n"));
-    assert(!dataplane::conn_slot_has_pending_local_work(probe_slot));
+    assert(!dataplane::conn_slot_has_pending_local_work(pw, probe_slot));
 
     let t_idle0 = core::monotonic_now();
     let stepped = dataplane::worker_step_once(w, snap, dec, 150, core::as_nanos(t_idle0));
@@ -2258,29 +2285,39 @@ fn verify_saturated_48k_relay_drain() {
     ));
 
     let blk16: u8[16384] = ['Q'; 16384];
-    let s .= w.conns[0];
-    s.stage = dataplane::ConnStage.RelayBody;
-    s.upstream_fd = u_cli;
-    s.upstream_writable = true;
-    s.pool_idx = 0;
-    s.target_idx = 0;
-    s.route_idx = 0;
-    s.relay = proxy::relay_init(
+    if w.conns[0].h1_buf_idx < 0 {
+        w.conns[0].h1_buf_idx = w.h1_bufs.len as i32;
+        w.h1_bufs.push(dataplane::H1ConnBufs { .. });
+    }
+    let bi_sat = w.conns[0].h1_buf_idx as i64;
+    let ri_sat = w.relay_bufs.len;
+    w.relay_bufs.push(proxy::relay_init(
         proxy::StreamBodyMode.FixedLength, 32768, proxy::StreamBodyMode.UntilEof, 0,
-    );
-    assert(s.upstream_tx.try_append(blk16[..]));
-    let acc16, ok_f16 = proxy::relay_feed_client(s.relay, blk16[..]);
+    ));
+    w.conns[0].stage = dataplane::ConnStage.RelayBody;
+    w.conns[0].upstream_fd = u_cli;
+    w.conns[0].upstream_writable = true;
+    w.conns[0].pool_idx = 0;
+    w.conns[0].target_idx = 0;
+    w.conns[0].route_idx = 0;
+    w.conns[0].relay_buf_idx = ri_sat as i32;
+    w.conns[0].req_mode = proxy::StreamBodyMode.FixedLength;
+    w.conns[0].req_remaining = 32768;
+    w.conns[0].resp_mode = proxy::StreamBodyMode.UntilEof;
+    assert(w.h1_bufs[bi_sat].upstream_tx.try_append(blk16[..]));
+    let acc16, ok_f16 = proxy::relay_feed_client(w.relay_bufs[ri_sat], blk16[..]);
     assert(ok_f16 && acc16 == 16384);
-    assert(s.client_rx.try_append(blk16[..]));
+    assert(w.h1_bufs[bi_sat].client_rx.try_append(blk16[..]));
 
     step_worker_n_ticks(w, snap, dec, 10);
-    assert(s.relay.req_done && s.upstream_tx.len == 0 && s.client_rx.len == 0);
-    assert(proxy::relay_drain_to_upstream(s.relay).len == 0);
+    assert(w.relay_bufs[ri_sat].req_done && w.h1_bufs[bi_sat].upstream_tx.len == 0 && w.h1_bufs[bi_sat].client_rx.len == 0);
+    assert(proxy::relay_drain_to_upstream(w.relay_bufs[ri_sat]).len == 0);
     var up_got: u8[..131072] = [];
     assert(recv_exact_into(u_srv, up_got, 49152));
 }
 
 fn test_poll_interest_and_backpressure_wakeup() {
+    var pw = dataplane::WorkerRuntime { .. };
     var probe = dataplane::ConnSlot {
         in_use:             true,
         stage:              dataplane::ConnStage.ConnectUpstream,
@@ -2289,30 +2326,37 @@ fn test_poll_interest_and_backpressure_wakeup() {
         client_tls_more_in: true,
         ..
     };
-    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
+    assert(dataplane::desired_client_poll_interest(pw, probe) == core::PollInterest.None);
     probe.stage = dataplane::ConnStage.UpstreamTlsHandshake;
-    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
+    assert(dataplane::desired_client_poll_interest(pw, probe) == core::PollInterest.None);
     probe.stage = dataplane::ConnStage.SendUpstreamHead;
-    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.None);
-    assert(!dataplane::conn_slot_has_pending_local_work(probe));
+    assert(dataplane::desired_client_poll_interest(pw, probe) == core::PollInterest.None);
+    assert(!dataplane::conn_slot_has_pending_local_work(pw, probe));
     probe.stage = dataplane::ConnStage.KeepAliveIdle;
-    assert(dataplane::desired_client_poll_interest(probe) == core::PollInterest.Read);
-    assert(dataplane::conn_slot_has_pending_local_work(probe));
+    assert(dataplane::desired_client_poll_interest(pw, probe) == core::PollInterest.Read);
+    assert(dataplane::conn_slot_has_pending_local_work(pw, probe));
 
-    var s_bp = dataplane::ConnSlot { in_use: true, stage: dataplane::ConnStage.RelayBody, .. };
-    s_bp.relay = proxy::relay_init(
+    pw.relay_bufs.push(proxy::relay_init(
         proxy::StreamBodyMode.FixedLength, 64, proxy::StreamBodyMode.FixedLength, 64,
-    );
+    ));
+    var s_bp = dataplane::ConnSlot {
+        in_use:        true,
+        stage:         dataplane::ConnStage.RelayBody,
+        relay_buf_idx: 0,
+        req_mode:      proxy::StreamBodyMode.FixedLength,
+        resp_mode:     proxy::StreamBodyMode.FixedLength,
+        ..
+    };
     let p64: u8[64] = ['R'; 64];
-    let ac, ok_c = proxy::relay_feed_client(s_bp.relay, p64[..]);
-    assert(ok_c && ac == 64 && dataplane::conn_slot_has_pending_local_work(s_bp));
-    let _ = proxy::relay_advance_upstream(s_bp.relay, 64);
-    assert(!dataplane::conn_slot_has_pending_local_work(s_bp));
+    let ac, ok_c = proxy::relay_feed_client(pw.relay_bufs[0], p64[..]);
+    assert(ok_c && ac == 64 && dataplane::conn_slot_has_pending_local_work(pw, s_bp));
+    let _ = proxy::relay_advance_upstream(pw.relay_bufs[0], 64);
+    assert(!dataplane::conn_slot_has_pending_local_work(pw, s_bp));
 
-    let au, ok_u = proxy::relay_feed_upstream(s_bp.relay, p64[..]);
-    assert(ok_u && au == 64 && dataplane::conn_slot_has_pending_local_work(s_bp));
+    let au, ok_u = proxy::relay_feed_upstream(pw.relay_bufs[0], p64[..]);
+    assert(ok_u && au == 64 && dataplane::conn_slot_has_pending_local_work(pw, s_bp));
     s_bp.stage = dataplane::ConnStage.WsTunnel;
-    assert(dataplane::conn_slot_has_pending_local_work(s_bp));
+    assert(dataplane::conn_slot_has_pending_local_work(pw, s_bp));
 
     verify_saturated_48k_relay_drain();
 }

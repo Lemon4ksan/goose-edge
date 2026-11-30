@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import router.router;
 import state.state;
@@ -17,11 +17,11 @@ const H2_SLAB_BYTES:                 i64 = 4096;
 const H2_MAX_REQ_STAGING_PRESSURE:   i64 = 32768;
 const H2_MAX_CONN_TX_SLAB_BYTES:     i64 = 262144;
 const H2_MAX_WORKER_TX_SLABS:        i64 = 4096;
-const H2_TX_SLAB_PUMP_ITERS:         i64 = 16;
+const H2_TX_SLAB_PUMP_ITERS:         i64 = 64;
 const H2_DEFAULT_CLIENT_READ_MS:     u64 = 15000;
 const H2_DEFAULT_CLOSING_MS:         u64 = 5000;
 const H2_MAX_UPSTREAM_HEADER_BYTES:  i64 = 16384;
-const H2_MAX_EVENTS_PER_TICK:        i64 = 64;
+const H2_MAX_EVENTS_PER_TICK:        i64 = 128;
 const H2_CHUNK_PREFIX_RESERVE:       i64 = 16;
 const H2_CHUNK_EOF_LEN:              i64 = 5;
 const H2_TLS_APP_TX_SOFT_CAP:        i64 = 16384;
@@ -66,7 +66,6 @@ fn free_h2_slab_chain(
         guard ci >= 0 && ci < w.h2_slab_meta.len && ci < w.h2_slab_data.len else { break; }
         let m .= w.h2_slab_meta[ci];
         let nxt = m.next;
-        core::secure_zeroize_slice(w.h2_slab_data[ci].bytes[..]);
         m = dataplane::H2TxSlabMeta { .. };
         w.free_h2_slabs.push(cur);
         cur = nxt;
@@ -206,7 +205,6 @@ fn h2_slab_consume(
         rem -= take;
         if m.head >= m.tail {
             let nxt = m.next;
-            core::secure_zeroize_slice(w.h2_slab_data[cur].bytes[..]);
             m = dataplane::H2TxSlabMeta { .. };
             w.free_h2_slabs.push(cur);
             head = nxt;
@@ -382,52 +380,79 @@ fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::Co
     let ok = h2_slab_append(
         w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, w.h2_drain_scratch[..n],
     );
-    core::secure_zeroize_slice(w.h2_drain_scratch[..]);
     w.h2_drain_scratch.clear();
     return ok;
 }
 
-fn pump_one_h2_tx_slab_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> i32 {
-    guard dataplane_internal::drain_tls_to_wire_buf(slot.client_tls, slot.client_tls_tx) else { return -1; }
-    guard dataplane_internal::flush_raw_wire_buf(slot.client_fd, slot.client_tls_tx) else { return -1; }
-    guard slot.client_tls_tx.len == 0 && slot.h2_tx_bytes > 0 else { return 0; }
-    let chunk = h2_slab_peek(w, slot.h2_tx_head_slab);
-    guard chunk.len > 0 else { return 0; }
-    let wn, st = tls::tls_endpoint_write_app(slot.client_tls, chunk);
-    if wn > 0 {
-        h2_slab_consume(w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, wn);
+fn flush_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    if slot.client_tls_wire_pending {
+        guard dataplane_internal::drain_tls_to_wire_buf(
+            slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+        ) else { return false; }
     }
-    if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
-        return 0;
-    }
-    return if st == tls::TlsBackendStatus.Ok { 1 } else { -1 };
+    return dataplane_internal::flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx);
 }
 
 fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard drain_h2_session_into_slabs(w, slot) else { return false; }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    guard flush_h2_client_tls_tx(w, slot) else { return false; }
     var pumped_all = true;
+    var batch_written: i64 = 0;
     for _ in H2_TX_SLAB_PUMP_ITERS {
-        let rc = pump_one_h2_tx_slab_to_tls(w, slot);
-        if rc < 0 { return false; }
-        if rc == 0 {
+        if w.tls_bufs[ti].tx.len > 0 || slot.h2_tx_bytes == 0 {
             pumped_all = false;
             break;
         }
+        let chunk = h2_slab_peek(w, slot.h2_tx_head_slab);
+        if chunk.len == 0 {
+            pumped_all = false;
+            break;
+        }
+        let wn, st = tls::tls_endpoint_write_app(slot.client_tls, chunk);
+        if wn > 0 {
+            h2_slab_consume(w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, wn);
+            slot.client_tls_wire_pending = true;
+            batch_written += wn;
+        }
+        if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
+            guard flush_h2_client_tls_tx(w, slot) else { return false; }
+            batch_written = 0;
+            if w.tls_bufs[ti].tx.len > 0 || wn == 0 {
+                pumped_all = false;
+                break;
+            }
+            continue;
+        }
+        guard st == tls::TlsBackendStatus.Ok else { return false; }
+        if batch_written >= H2_TLS_APP_TX_SOFT_CAP {
+            guard flush_h2_client_tls_tx(w, slot) else { return false; }
+            batch_written = 0;
+        }
     }
-    guard dataplane_internal::drain_tls_to_wire_buf(slot.client_tls, slot.client_tls_tx) else { return false; }
-    guard dataplane_internal::flush_raw_wire_buf(slot.client_fd, slot.client_tls_tx) else { return false; }
-    if pumped_all && slot.h2_tx_bytes > 0 && slot.client_tls_tx.len == 0 {
+    guard flush_h2_client_tls_tx(w, slot) else { return false; }
+    if pumped_all && slot.h2_tx_bytes > 0 && w.tls_bufs[ti].tx.len == 0 {
         slot.h2_needs_step = true;
     }
     return true;
 }
 
 fn h2_conn_has_ingress_backpressure(w: const dataplane::WorkerRuntime&, conn_idx: i32) -> bool {
-    for &hs in w.h2_streams {
-        guard hs.in_use && hs.conn_idx == conn_idx else { continue; }
-        if hs.req_body_bytes >= H2_MAX_REQ_STAGING_PRESSURE {
+    let ci: i64 = conn_idx;
+    guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return false; }
+    guard w.conns[ci].h2_req_body_streams > 0 else { return false; }
+    var cur = w.conns[ci].h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let hs .= w.h2_streams[cur];
+        if hs.in_use && hs.req_body_bytes >= H2_MAX_REQ_STAGING_PRESSURE {
             return true;
         }
+        cur = hs.next_on_conn;
+        guard_steps += 1;
     }
     return false;
 }

@@ -2,6 +2,6 @@
 
 // Workspace umbrella entry for `goose lsp` and whole-repo `goose check`.
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from ".";

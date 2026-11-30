@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="478" viewBox="0 0 900 478">
+<style>
+  .bg { fill: #0f172a; }
+  .title { fill: #f8fafc; font: 700 18px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .sub { fill: #94a3b8; font: 400 12px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .grp { fill: #e2e8f0; font: 600 13px ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .lbl { fill: #cbd5e1; font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .val { fill: #f8fafc; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .track { fill: #1e293b; }
+</style>
+<rect class="bg" x="0" y="0" width="900" height="478" rx="10"/>
+<text class="title" x="24" y="34">Memory Footprint Comparison (VmRSS MB)</text>
+<text class="sub" x="24" y="54">Total process-tree VmRSS summed across master and all 4 workers</text>
+<text class="grp" x="24" y="92">Idle RSS (4 workers, total process tree)</text>
+<rect class="track" x="155" y="102" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="102" width="192.1" height="20" rx="4"/>
+<text class="lbl" x="145" y="116" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="116">16.2 MB</text>
+<rect class="track" x="155" y="128" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="128" width="403.8" height="20" rx="4"/>
+<text class="lbl" x="145" y="142" text-anchor="end">nginx</text>
+<text class="val" x="790" y="142">34.0 MB</text>
+<rect class="track" x="155" y="154" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="154" width="246.3" height="20" rx="4"/>
+<text class="lbl" x="145" y="168" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="168">20.7 MB</text>
+<rect class="track" x="155" y="180" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="180" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="194" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="194">52.6 MB</text>
+<rect class="track" x="155" y="206" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="206" width="483.7" height="20" rx="4"/>
+<text class="lbl" x="145" y="220" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="220">40.7 MB</text>
+<text class="grp" x="24" y="268">2,000 Idle Keep-Alive Connections RSS</text>
+<rect class="track" x="155" y="278" width="625" height="20" rx="4"/>
+<rect fill="#10b981" x="155" y="278" width="118.1" height="20" rx="4"/>
+<text class="lbl" x="145" y="292" text-anchor="end">goose-edge</text>
+<text class="val" x="790" y="292">18.1 MB</text>
+<rect class="track" x="155" y="304" width="625" height="20" rx="4"/>
+<rect fill="#3b82f6" x="155" y="304" width="239.2" height="20" rx="4"/>
+<text class="lbl" x="145" y="318" text-anchor="end">nginx</text>
+<text class="val" x="790" y="318">36.7 MB</text>
+<rect class="track" x="155" y="330" width="625" height="20" rx="4"/>
+<rect fill="#6366f1" x="155" y="330" width="149.6" height="20" rx="4"/>
+<text class="lbl" x="145" y="344" text-anchor="end">HAProxy</text>
+<text class="val" x="790" y="344">22.9 MB</text>
+<rect class="track" x="155" y="356" width="625" height="20" rx="4"/>
+<rect fill="#8b5cf6" x="155" y="356" width="534.6" height="20" rx="4"/>
+<text class="lbl" x="145" y="370" text-anchor="end">Envoy</text>
+<text class="val" x="790" y="370">82.0 MB</text>
+<rect class="track" x="155" y="382" width="625" height="20" rx="4"/>
+<rect fill="#f59e0b" x="155" y="382" width="625.0" height="20" rx="4"/>
+<text class="lbl" x="145" y="396" text-anchor="end">Caddy</text>
+<text class="val" x="790" y="396">95.9 MB</text>
+<text class="sub" x="876" y="464" text-anchor="end">Lower is better</text>
+</svg>

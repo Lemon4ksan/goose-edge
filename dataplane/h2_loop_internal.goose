@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .proxy_core;
@@ -46,6 +46,22 @@ fn init_h2_stream_from_decision(
         w.free_h2_streams.push(stream_idx);
         return -1, false;
     }
+    let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
+        proxy::StreamBodyMode.RawTunnel
+    } else {
+        proxy::StreamBodyMode.FixedLength
+    };
+    stream.req_mode = req_mode;
+    stream.resp_mode = proxy::StreamBodyMode.UntilEof;
+    stream.req_remaining = if req_mode == proxy::StreamBodyMode.FixedLength {
+        max(req_head.content_length, 0)
+    } else {
+        0
+    };
+    stream.resp_remaining = 0;
+    stream.req_done = req_mode == proxy::StreamBodyMode.FixedLength && req_head.content_length <= 0;
+    stream.resp_done = false;
+    link_h2_stream_to_conn(w, conn_idx, stream_idx);
     let dpi = dec.pool_idx as i64;
     let dti = dec.target_idx as i64;
     if dpi >= 0 && dpi < dataplane::TARGET_INDEX_CAP &&
@@ -134,11 +150,11 @@ fn eval_and_init_h2_stream(
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len else { return -1, true; }
     let slot .= w.conns[ci];
-    var req_head = dataplane::ProxyRequestHead { .. };
+    dataplane::reset_proxy_request_head(w.h2_req_head_scratch);
     var req_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(req_arena);
     guard extract_h2_request_meta(
-        ev.headers, slot.client_ip[..], ev.end_stream, req_head, req_arena,
+        ev.headers, slot.client_ip[..], ev.end_stream, w.h2_req_head_scratch, req_arena,
     ) else {
         let ok_dr = send_and_log_h2_local_status(
             w, snap, dec, conn_idx, ev.stream_id, "", "",
@@ -149,7 +165,8 @@ fn eval_and_init_h2_stream(
     let li: i64 = slot.listener_idx;
     guard li >= 0 && li < snap.listeners.len else {
         let ok_dr = send_and_log_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch.method[..],
+            w.h2_req_head_scratch.uri[..],
             rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", -1, -1,
             "listener_removed", now_ns,
         );
@@ -160,22 +177,23 @@ fn eval_and_init_h2_stream(
         raw:     req_arena.spill_raw[..],
     };
     let _ = dataplane_internal::evaluate_request_core_slices(
-        snap, w.limiters, snap.listeners[li], req_head, spill, now_ns, dec,
+        snap, w.limiters, snap.listeners[li], w.h2_req_head_scratch, spill, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         let ok_dr = send_and_log_h2_local_decision(
-            w, snap, dec, conn_idx, ev.stream_id, req_head, now_ns,
+            w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch, now_ns,
         );
         return -1, ok_dr;
     }
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
     let sidx, ok_s = init_h2_stream_from_decision(
-        w, snap, dec, conn_idx, ev.stream_id, req_head, ev.end_stream, now_ns,
+        w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch, ev.end_stream, now_ns,
     );
     guard ok_s else {
         let ok_dr = send_and_log_h2_local_status(
-            w, snap, dec, conn_idx, ev.stream_id, req_head.method[..], req_head.uri[..],
+            w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch.method[..],
+            w.h2_req_head_scratch.uri[..],
             rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", dec_r, dec_p,
             "stream_limit", now_ns,
         );
@@ -236,6 +254,7 @@ fn handle_h2_request_data_event(
     }
     stream.req_body_bytes_relayed = next_total;
     if ev.data.len > 0 {
+        let was_empty = stream.req_body_bytes == 0;
         guard h2_slab_append(
             w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, ev.data,
         ) else {
@@ -244,6 +263,10 @@ fn handle_h2_request_data_event(
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
             );
             return;
+        }
+        if was_empty && conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
+            w.conns[conn_idx].h2_req_body_streams =
+                core::add_sat_i64(w.conns[conn_idx].h2_req_body_streams, 1) as i32;
         }
     }
     if ev.end_stream {
@@ -306,7 +329,8 @@ fn handle_h2_session_events(
     var hit_limit = true;
     for _ in H2_MAX_EVENTS_PER_TICK {
         guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
-        if !http2::h2_edge_poll_event_view(slot.h2_sess, ev) {
+        let got_ev = http2::h2_edge_poll_event_view(slot.h2_sess, ev);
+        if !got_ev {
             hit_limit = false;
             break;
         }
@@ -319,17 +343,23 @@ fn handle_h2_session_events(
 
 // ---- Poller Sync, Event Dispatch, & Worker Tick Integration --------------
 
-fn h2_stream_dial_or_tls_work(hs: const dataplane::H2StreamSlot&, tx_pressured: bool) -> bool {
+fn h2_stream_dial_or_tls_work(
+    w:            const dataplane::WorkerRuntime&,
+    hs:           const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> bool {
     if hs.stage == dataplane::H2StreamStage.ConnectUpstream && hs.upstream_fd < 0 { return true; }
     if hs.stage == dataplane::H2StreamStage.SendUpstreamHead && hs.up_head_bytes > 0 &&
-       hs.upstream_tx.len < hs.upstream_tx.cap {
+       dataplane_internal::stream_io_has_room(w, hs.upstream_tx_buf_idx) {
         return true;
     }
-    if hs.has_upstream_tls && hs.upstream_tls_tx.len == 0 &&
-       tls::tls_endpoint_pending_wire(hs.upstream_tls) > 0 {
+    if hs.has_upstream_tls &&
+       dataplane_internal::tls_side_tx_len(w, hs.upstream_tls_buf_idx) == 0 &&
+       hs.upstream_tls_wire_pending {
         return true;
     }
-    if hs.has_upstream_tls && hs.upstream_rx.len < hs.upstream_rx.cap &&
+    if hs.has_upstream_tls &&
+       dataplane_internal::stream_io_has_room(w, hs.upstream_rx_buf_idx) &&
        hs.upstream_tls_more_in &&
        (hs.stage == dataplane::H2StreamStage.UpstreamTlsHandshake ||
         (hs.stage == dataplane::H2StreamStage.RelayBody && !tx_pressured)) {
@@ -338,49 +368,87 @@ fn h2_stream_dial_or_tls_work(hs: const dataplane::H2StreamSlot&, tx_pressured: 
     return false;
 }
 
-fn h2_stream_relay_req_work(hs: const dataplane::H2StreamSlot&) -> bool {
-    if hs.req_body_bytes > 0 && ring_free_space(hs.relay.c2u) > H2_CHUNK_PREFIX_RESERVE {
+fn h2_stream_relay_req_work(
+    w:  const dataplane::WorkerRuntime&,
+    hs: const dataplane::H2StreamSlot&,
+) -> bool {
+    let ri = hs.relay_buf_idx as i64;
+    let c2u_free = if ri >= 0 && ri < w.relay_bufs.len {
+        ring_free_space(w.relay_bufs[ri].c2u)
+    } else {
+        16384
+    };
+    if hs.req_body_bytes > 0 && c2u_free > H2_CHUNK_PREFIX_RESERVE {
         return true;
     }
     if hs.req_end_seen && !hs.req_end_flushed && hs.req_body_bytes == 0 &&
-       ring_free_space(hs.relay.c2u) >= H2_CHUNK_EOF_LEN {
+       c2u_free >= H2_CHUNK_EOF_LEN {
         return true;
     }
-    return proxy::relay_drain_to_upstream(hs.relay).len > 0 && hs.upstream_tx.len < hs.upstream_tx.cap;
+    if ri >= 0 && ri < w.relay_bufs.len {
+        return proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len > 0 &&
+            dataplane_internal::stream_io_has_room(w, hs.upstream_tx_buf_idx);
+    }
+    return false;
 }
 
-fn h2_stream_resp_head_work(hs: const dataplane::H2StreamSlot&, tx_pressured: bool) -> bool {
+fn h2_stream_resp_head_work(
+    w:            const dataplane::WorkerRuntime&,
+    hs:           const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> bool {
     guard !hs.resp_head_parsed else { return false; }
     let tls_pending = hs.has_upstream_tls && hs.upstream_tls_more_in;
-    let has_crlf = core::fast_find_crlfcrlf(hs.upstream_rx[..]) >= 0;
+    let rbi = hs.upstream_rx_buf_idx as i64;
+    let has_buf = rbi >= 0 && rbi < w.io_16k_bufs.len;
+    let urx_len = if has_buf { w.io_16k_bufs[rbi].data.len } else { 0 };
+    let has_crlf = has_buf && urx_len >= 4 && core::fast_find_crlfcrlf(w.io_16k_bufs[rbi].data[..]) >= 0;
     if hs.upstream_eof && !tls_pending && !has_crlf {
         return true;
     }
-    return !tx_pressured && (has_crlf || hs.upstream_rx.len >= H2_MAX_UPSTREAM_HEADER_BYTES);
+    return !tx_pressured && (has_crlf || urx_len >= H2_MAX_UPSTREAM_HEADER_BYTES);
 }
 
-fn h2_stream_relay_resp_work(hs: const dataplane::H2StreamSlot&, tx_pressured: bool) -> bool {
-    if h2_stream_resp_head_work(hs, tx_pressured) {
+fn h2_stream_relay_resp_work(
+    w:            const dataplane::WorkerRuntime&,
+    hs:           const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> bool {
+    if h2_stream_resp_head_work(w, hs, tx_pressured) {
         return true;
     }
     guard hs.resp_head_sent && !hs.resp_fin_sent else { return false; }
-    if !hs.relay.resp_done && hs.upstream_rx.len > 0 && ring_free_space(hs.relay.u2c) > 0 {
+    let rbi = hs.upstream_rx_buf_idx as i64;
+    let urx_len = if rbi >= 0 && rbi < w.io_16k_bufs.len { w.io_16k_bufs[rbi].data.len } else { 0 };
+    let ri = hs.relay_buf_idx as i64;
+    let has_rel = ri >= 0 && ri < w.relay_bufs.len;
+    let r_done = if has_rel { w.relay_bufs[ri].resp_done } else { hs.resp_done };
+    let u2c_free = if has_rel { ring_free_space(w.relay_bufs[ri].u2c) } else { 16384 };
+    if !r_done && urx_len > 0 && u2c_free > 0 {
         return true;
     }
-    if stream_upstream_plaintext_drained(hs) && !hs.relay.resp_done { return true; }
-    let u2c_unread = hs.relay.u2c.read_pos < hs.relay.u2c.buf.len;
-    return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || hs.relay.resp_done);
+    if stream_upstream_plaintext_drained_len(w, hs, urx_len) && !r_done { return true; }
+    let u2c_unread = has_rel && w.relay_bufs[ri].u2c.read_pos < w.relay_bufs[ri].u2c.buf.len;
+    return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || r_done);
 }
 
-fn h2_stream_relay_local_work(hs: const dataplane::H2StreamSlot&, tx_pressured: bool) -> bool {
+fn h2_stream_relay_local_work(
+    w:            const dataplane::WorkerRuntime&,
+    hs:           const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> bool {
     guard hs.stage == dataplane::H2StreamStage.RelayBody else { return false; }
-    if h2_stream_relay_req_work(hs) { return true; }
-    return h2_stream_relay_resp_work(hs, tx_pressured);
+    if h2_stream_relay_req_work(w, hs) { return true; }
+    return h2_stream_relay_resp_work(w, hs, tx_pressured);
 }
 
-fn h2_stream_has_pending_local_work(hs: const dataplane::H2StreamSlot&, tx_pressured: bool) -> bool {
-    if h2_stream_dial_or_tls_work(hs, tx_pressured) { return true; }
-    return h2_stream_relay_local_work(hs, tx_pressured);
+fn h2_stream_has_pending_local_work(
+    w:            const dataplane::WorkerRuntime&,
+    hs:           const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> bool {
+    if h2_stream_dial_or_tls_work(w, hs, tx_pressured) { return true; }
+    return h2_stream_relay_local_work(w, hs, tx_pressured);
 }
 
 fn h2_conn_has_pending_local_work(
@@ -389,20 +457,27 @@ fn h2_conn_has_pending_local_work(
     slot:     const dataplane::ConnSlot&,
 ) -> bool {
     if slot.h2_needs_step { return true; }
-    if slot.client_tls_tx.len == 0 && tls::tls_endpoint_pending_wire(slot.client_tls) > 0 {
+    if dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0 &&
+       slot.client_tls_wire_pending {
         return true;
     }
     if slot.close_after_client_tx {
-        return slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(slot);
+        return slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(w, slot);
     }
     let ingress_ok = !h2_conn_has_ingress_backpressure(w, conn_idx);
-    if ingress_ok && slot.client_rx.len < slot.client_rx.cap && slot.client_tls_more_in {
+    let bi = slot.h1_buf_idx as i64;
+    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
+    if ingress_ok && crx_room && slot.client_tls_more_in {
         return true;
     }
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
-    for &hs in w.h2_streams {
-        guard hs.in_use && hs.conn_idx == conn_idx else { continue; }
-        if h2_stream_has_pending_local_work(hs, tx_pressured) { return true; }
+    var cur = slot.h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let hs .= w.h2_streams[cur];
+        if hs.in_use && h2_stream_has_pending_local_work(w, hs, tx_pressured) { return true; }
+        cur = hs.next_on_conn;
+        guard_steps += 1;
     }
     return false;
 }
@@ -422,32 +497,43 @@ fn h2_slot_needs_step(
     if h2_conn_has_pending_local_work(w, conn_idx, slot) {
         return true;
     }
-    for &hs in w.h2_streams {
-        guard hs.in_use && hs.conn_idx == conn_idx else { continue; }
-        if hs.upstream_readable || hs.upstream_writable || hs.upstream_err || hs.upstream_hup {
-            return true;
+    var cur = slot.h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let hs .= w.h2_streams[cur];
+        if hs.in_use {
+            if hs.upstream_readable || hs.upstream_writable || hs.upstream_err || hs.upstream_hup {
+                return true;
+            }
+            if hs.deadline_ns > 0 && now_ns >= hs.deadline_ns {
+                return true;
+            }
         }
-        if hs.deadline_ns > 0 && now_ns >= hs.deadline_ns {
-            return true;
-        }
+        cur = hs.next_on_conn;
+        guard_steps += 1;
     }
     return false;
 }
 
-fn h2_stream_poll_interest(stream: const dataplane::H2StreamSlot&, tx_pressured: bool) -> core::PollInterest {
+fn h2_stream_poll_interest(
+    w:            const dataplane::WorkerRuntime&,
+    stream:       const dataplane::H2StreamSlot&,
+    tx_pressured: bool,
+) -> core::PollInterest {
     if stream.stage == dataplane::H2StreamStage.ConnectUpstream {
         return core::PollInterest.Write;
     }
-    let pend_tls = if stream.has_upstream_tls {
-        tls::tls_endpoint_pending_wire(stream.upstream_tls)
-    } else {
-        0
-    };
-    let want_write = stream.upstream_tx.len > 0 || stream.upstream_tls_tx.len > 0 ||
-        pend_tls > 0 || stream.up_head_bytes > 0 ||
-        stream.relay.c2u.read_pos < stream.relay.c2u.buf.len;
-    let rx_room = stream.upstream_rx.len < stream.upstream_rx.cap &&
-        (!stream.has_upstream_tls || stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap);
+    let tls_tx_pend = stream.has_upstream_tls && (
+        stream.upstream_tls_wire_pending ||
+        dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
+    );
+    let ri = stream.relay_buf_idx as i64;
+    let c2u_pend = ri >= 0 && ri < w.relay_bufs.len &&
+        w.relay_bufs[ri].c2u.read_pos < w.relay_bufs[ri].c2u.buf.len;
+    let want_write = dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) > 0 ||
+        tls_tx_pend || stream.up_head_bytes > 0 || c2u_pend;
+    let rx_room = dataplane_internal::stream_io_has_room(w, stream.upstream_rx_buf_idx) &&
+        (!stream.has_upstream_tls || dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx));
     let want_read = !stream.upstream_eof && !tx_pressured &&
         (stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake ||
          (stream.stage == dataplane::H2StreamStage.RelayBody && rx_room));
@@ -466,12 +552,9 @@ fn sync_h2_stream_upstream_poll(
     if stream.upstream_fd < 0 {
         return true;
     }
-    let interest = h2_stream_poll_interest(stream, tx_pressured);
-    let tag = core::shl_sat_u64(stream_idx as u64, 2) | dataplane::POLL_TAG_H2_STREAM_UPSTREAM;
-    return dataplane_internal::sync_one_poll_fd(
-        w.poller, stream.upstream_fd, tag, interest,
-        stream.upstream_registered, stream.upstream_interest,
-    );
+    let interest = h2_stream_poll_interest(w, stream, tx_pressured);
+    let tag = core::shl_sat_u64(stream_idx as u64, 3) | dataplane::POLL_TAG_H2_STREAM_UPSTREAM;
+    return dataplane_internal::sync_slot_upstream_poll(w, stream, tag, interest);
 }
 
 fn sync_h2_conn_poll_interests(
@@ -479,12 +562,15 @@ fn sync_h2_conn_poll_interests(
     conn_idx: i32,
     slot:     dataplane::ConnSlot&,
 ) -> bool {
-    let tls_pend = tls::tls_endpoint_pending_wire(slot.client_tls);
-    let want_write = slot.h2_tx_bytes > 0 || slot.client_tls_tx.len > 0 || tls_pend > 0;
+    let want_write = slot.h2_tx_bytes > 0 ||
+        dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) > 0 ||
+        slot.client_tls_wire_pending;
+    let bi = slot.h1_buf_idx as i64;
+    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
     let want_read = !slot.client_eof && !slot.close_after_client_tx &&
         !h2_conn_has_ingress_backpressure(w, conn_idx) &&
-        slot.client_rx.len < slot.client_rx.cap &&
-        slot.client_tls_rx.len < slot.client_tls_rx.cap;
+        crx_room &&
+        dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx);
     var c_interest = core::PollInterest.None;
     if want_read && want_write {
         c_interest = core::PollInterest.ReadWrite;
@@ -493,29 +579,42 @@ fn sync_h2_conn_poll_interests(
     } else if want_write {
         c_interest = core::PollInterest.Write;
     }
-    let c_tag = core::shl_sat_u64(conn_idx as u64, 2) | dataplane::POLL_TAG_CLIENT;
+    let c_tag = core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_CLIENT;
     let ok_c = dataplane_internal::sync_one_poll_fd(
-        w.poller, slot.client_fd, c_tag, c_interest,
+        w.epoll_fd, slot.client_fd, c_tag, c_interest,
         slot.client_registered, slot.client_interest,
     );
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
     var ok_all = ok_c;
-    for si in w.h2_streams.len {
-        guard si < w.h2_streams.len else { break; }
-        if w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx {
-            if !sync_h2_stream_upstream_poll(w, si as i32, w.h2_streams[si], tx_pressured) {
+    var cur = slot.h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let nxt = w.h2_streams[cur].next_on_conn;
+        if w.h2_streams[cur].in_use {
+            if !sync_h2_stream_upstream_poll(w, cur, w.h2_streams[cur], tx_pressured) {
                 ok_all = false;
             }
         }
+        cur = nxt;
+        guard_steps += 1;
     }
     return ok_all;
 }
 
 fn clear_h2_conn_stream_window_stalls(w: dataplane::WorkerRuntime&, conn_idx: i32) {
-    for &hs in w.h2_streams {
-        if hs.in_use && hs.conn_idx == conn_idx {
+    let ci: i64 = conn_idx;
+    guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return; }
+    guard w.conns[ci].h2_window_stalled_streams > 0 else { return; }
+    w.conns[ci].h2_window_stalled_streams = 0;
+    var cur = w.conns[ci].h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let hs .= w.h2_streams[cur];
+        if hs.in_use {
             hs.h2_send_window_stalled = false;
         }
+        cur = hs.next_on_conn;
+        guard_steps += 1;
     }
 }
 
@@ -527,7 +626,7 @@ fn check_h2_conn_idle_or_closed(
     now_ns:   u64,
 ) -> bool {
     let client_dead = slot.client_err ||
-        (slot.client_hup && slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(slot));
+        (slot.client_hup && slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(w, slot));
     if client_dead {
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
         return false;
@@ -556,14 +655,18 @@ fn pump_h2_conn_ingress(
     guard !slot.close_after_client_tx && !h2_conn_has_ingress_backpressure(w, conn_idx) else {
         return true;
     }
-    guard dataplane_internal::pump_client_rx(slot) else {
-        close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
-        return false;
+    if slot.client_readable || slot.client_hup || slot.client_tls_more_in || slot.h1_buf_idx < 0 {
+        guard dataplane_internal::pump_client_rx(w, slot) else {
+            close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
+            return false;
+        }
     }
-    while slot.client_rx.len > 0 && !h2_conn_has_ingress_backpressure(w, conn_idx) {
-        let cons, ok_feed = http2::h2_edge_feed(slot.h2_sess, slot.client_rx[..]);
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
+    while w.h1_bufs[bi].client_rx.len > 0 && !h2_conn_has_ingress_backpressure(w, conn_idx) {
+        let cons, ok_feed = http2::h2_edge_feed(slot.h2_sess, w.h1_bufs[bi].client_rx[..]);
         if cons > 0 {
-            slot.client_rx.compact_wire_buffer(cons);
+            w.h1_bufs[bi].client_rx.compact_wire_buffer(cons);
             slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, dataplane::CONN_DEFAULT_IDLE_MS);
             clear_h2_conn_stream_window_stalls(w, conn_idx);
         }
@@ -587,10 +690,11 @@ fn finish_h2_conn_step(
     slot:     dataplane::ConnSlot&,
     now_ns:   u64,
 ) {
-    let drain_done = slot.close_after_client_tx &&
-        slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(slot);
-    let eof_done = slot.client_eof && slot.client_rx.len == 0 &&
-        slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(slot);
+    let bi = slot.h1_buf_idx as i64;
+    let crx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len == 0;
+    let tx_pend = dataplane_internal::slot_has_client_tx_pending(w, slot);
+    let drain_done = slot.close_after_client_tx && slot.h2_tx_bytes == 0 && !tx_pend;
+    let eof_done = slot.client_eof && crx_empty && slot.h2_tx_bytes == 0 && !tx_pend;
     if drain_done || eof_done {
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
         return;
@@ -602,6 +706,22 @@ fn finish_h2_conn_step(
     if !sync_h2_conn_poll_interests(w, conn_idx, slot) {
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
     }
+}
+
+inline fn h2_stream_should_step(hs: const dataplane::H2StreamSlot&, now_ns: u64) -> bool {
+    if hs.stage != dataplane::H2StreamStage.RelayBody {
+        return true;
+    }
+    if hs.upstream_readable || hs.upstream_writable || hs.upstream_err || hs.upstream_hup {
+        return true;
+    }
+    if hs.upstream_rx_buf_idx >= 0 || hs.upstream_tx_buf_idx >= 0 || hs.relay_buf_idx >= 0 {
+        return true;
+    }
+    if hs.req_body_bytes > 0 || !hs.req_end_flushed || hs.resp_head_parsed || hs.has_upstream_tls {
+        return true;
+    }
+    return hs.deadline_ns > 0 && now_ns >= hs.deadline_ns;
 }
 
 fn step_h2_multiplex_conn(
@@ -625,11 +745,16 @@ fn step_h2_multiplex_conn(
 
     handle_h2_session_events(w, snap, dec, conn_idx, now_ns);
     guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
-    for si in w.h2_streams.len {
-        guard si < w.h2_streams.len else { break; }
-        guard w.h2_streams[si].in_use && w.h2_streams[si].conn_idx == conn_idx else { continue; }
-        step_h2_stream_slot(w, snap, dec, slot, si as i32, now_ns);
-        guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
+    var cur = slot.h2_stream_head;
+    var guard_steps: i64 = 0;
+    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+        let nxt = w.h2_streams[cur].next_on_conn;
+        if w.h2_streams[cur].in_use && h2_stream_should_step(w.h2_streams[cur], now_ns) {
+            step_h2_stream_slot(w, snap, dec, slot, cur, now_ns);
+            guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
+        }
+        cur = nxt;
+        guard_steps += 1;
     }
     guard pump_h2_tx_to_tls(w, slot) else {
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
@@ -639,7 +764,7 @@ fn step_h2_multiplex_conn(
 }
 
 fn h2_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
-    let si = (ev.tag >> 2) as i64;
+    let si = (ev.tag >> 3) as i64;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let hs .= w.h2_streams[si];
     guard hs.in_use else { return; }
@@ -649,5 +774,6 @@ fn h2_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollRe
     let ci: i64 = hs.conn_idx;
     if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
         w.conns[ci].h2_needs_step = true;
+        enqueue_ready_conn(w, hs.conn_idx);
     }
 }

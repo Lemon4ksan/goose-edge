@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -51,7 +51,7 @@ fn emit_final_h3_stream_resp_head(
     stream.resp_head_parsed = true;
     stream.resp_head_sent = true;
     stream.last_resp_status = meta.status_code;
-    apply_stream_resp_body_framing_common(stream, meta, is_empty);
+    apply_stream_resp_body_framing_common(stream, stream.relay, meta, is_empty);
 
     let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], is_empty);
     w.h3_wire_scratch.clear();
@@ -104,7 +104,7 @@ fn process_one_h3_stream_resp_head(
     guard si >= 0 && si < w.h3_streams.len else { return RespHeadStep.Invalid; }
     let stream .= w.h3_streams[si];
     if stream.upstream_rx.len == 0 {
-        return if stream_upstream_plaintext_drained(stream) {
+        return if stream_upstream_plaintext_drained_len(w, stream, 0) {
             RespHeadStep.Fail502
         } else {
             RespHeadStep.Pending
@@ -112,7 +112,7 @@ fn process_one_h3_stream_resp_head(
     }
     var meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
     let rc = parse_h2_upstream_head(
-        stream.upstream_rx[..], stream.req_method[..], out_hdrs, out_arena, meta,
+        stream.upstream_rx[..], stream.req_method[..], w.tmp_hdrs_scratch, out_hdrs, out_arena, meta,
     );
     if rc == 0 {
         let tls_pending = stream.has_upstream_tls && stream.upstream_tls_more_in;
@@ -168,16 +168,23 @@ fn process_h3_stream_response_head(
     return si >= 0 && si < w.h3_streams.len && w.h3_streams[si].in_use;
 }
 
-fn feed_h3_stream_upstream_resp(stream: dataplane::H3StreamSlot&, moved: bool&) -> bool {
+fn feed_h3_stream_upstream_resp(
+    w:      const dataplane::WorkerRuntime&,
+    stream: dataplane::H3StreamSlot&,
+    moved:  bool&,
+) -> bool {
     moved = false;
-    if !stream.resp_is_chunked { return feed_stream_unframed_resp(stream, moved); }
+    if !stream.resp_is_chunked {
+        return feed_stream_unframed_resp_buf(w, stream, stream.upstream_rx, stream.relay, moved);
+    }
     while stream.upstream_rx.len > 0 && !stream.relay.resp_done {
-        let rc = feed_one_stream_chunked_resp_slice(stream, moved);
+        let rc = feed_one_stream_chunked_resp_slice_buf(stream, stream.upstream_rx, stream.relay, moved);
         if rc < 0 { return false; }
         stream.resp_chunk_stalled = (rc == 0);
         if rc != 1 { break; }
     }
-    return !stream_upstream_plaintext_drained(stream) || stream.relay.resp_done;
+    return !stream_upstream_plaintext_drained_len(w, stream, stream.upstream_rx.len) ||
+        stream.relay.resp_done;
 }
 
 fn pump_h3_resp_u2c_to_tx_slabs(
@@ -232,8 +239,12 @@ fn finish_h3_stream_relay(
     let sid = stream.stream_id;
     let req_incomplete = !stream.req_end_seen;
 
-    let can_pool = stream_can_pool_upstream_common(
-        stream, stream.req_end_flushed && stream.req_body_bytes_queued == 0,
+    let rings_empty = proxy::relay_drain_to_upstream(stream.relay).len == 0 &&
+        proxy::relay_drain_to_client(stream.relay).len == 0;
+    let can_pool = stream_can_pool_upstream_flags(
+        w, stream, stream.req_end_flushed && stream.req_body_bytes_queued == 0,
+        stream.relay.req_done, stream.relay.resp_done,
+        stream.upstream_rx.len == 0, stream.upstream_tx.len == 0, rings_empty,
     );
     let end_mode = if can_pool {
         dataplane::UpstreamEndMode.ReleaseToPool
@@ -277,7 +288,7 @@ fn pump_h3_c2u_upstream_phase(
             req_moved = true;
         }
     }
-    guard pump_h3_stream_tx_to_upstream(stream) else {
+    guard pump_h3_stream_tx_to_upstream(w, stream) else {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -318,7 +329,7 @@ fn pump_h3_u2c_downstream_phase(
     guard si >= 0 && si < w.h3_streams.len else { return false; }
     let stream .= w.h3_streams[si];
     if !h3_stream_tx_pressured(stream) {
-        guard pump_h3_stream_upstream_rx(stream) else {
+        guard pump_h3_stream_upstream_rx(w, stream) else {
             fail_h3_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -333,7 +344,7 @@ fn pump_h3_u2c_downstream_phase(
         guard si < w.h3_streams.len && w.h3_streams[si].in_use else { return false; }
     }
     guard stream.resp_head_sent && !stream.resp_fin_sent else { return true; }
-    guard feed_h3_stream_upstream_resp(stream, resp_moved) else {
+    guard feed_h3_stream_upstream_resp(w, stream, resp_moved) else {
         fail_h3_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,

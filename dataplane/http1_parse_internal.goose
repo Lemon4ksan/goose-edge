@@ -4,16 +4,10 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import router.router;
 import .types;
-
-struct H1RequestLineTmp {
-    method:    u8[..16]   = [],
-    url:       u8[..2048] = [],
-    is_http10: bool       = false,
-}
 
 const CONN_FLAG_PROTECTED:  u8 = 1;
 const CONN_FLAG_CLOSE:      u8 = 2;
@@ -83,23 +77,25 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
 //   headers = [Host: Example.COM:8080], tracker.host_idx = 0, is_http10 = false
 //   returns: true, out_host = "Example.COM:8080"
 fn extract_validated_h1_host(
-    headers:   const http::HeaderMap&,
-    tracker:   const http::HeaderPresenceTracker&,
-    is_http10: bool,
-    out_host:  u8[..264]&,
+    headers:       const http::HeaderMap&,
+    tracker:       const http::HeaderPresenceTracker&,
+    is_http10:     bool,
+    out_host:      u8[..264]&,
+    out_norm_host: u8[..255]&,
 ) -> bool {
     out_host.clear();
+    out_norm_host.clear();
     if (tracker.mask & http::HDR_PRESENCE_HOST) == 0 {
         return is_http10;
     }
     let hi = tracker.host_idx as i64;
     guard hi >= 0 && hi < headers.entries.len else { return false; }
     let raw_host = http::entry_value(headers, headers.entries[hi]).trim_lws();
-    var norm_chk: u8[..255] = [];
     guard raw_host.len > 0 && raw_host.len <= out_host.cap &&
         server::validate_host_header_structure(raw_host) &&
-        router::normalize_host_header(raw_host, norm_chk) &&
+        router::normalize_host_header(raw_host, out_norm_host) &&
         out_host.try_set(raw_host) else {
+        out_norm_host.clear();
         return false;
     }
     return true;
@@ -231,27 +227,55 @@ fn is_h1_websocket_upgrade(
     return has_ws && key_cnt == 1 && ver_cnt == 1 && key_ok && ver_ok;
 }
 
-// Parses the request line into `tmp` and headers directly into `out_head` without copying HeaderMap.
+inline fn is_valid_h1_method_token(m: const u8[:]) -> bool {
+    if m == "GET" || m == "POST" || m == "HEAD" || m == "PUT" ||
+        m == "DELETE" || m == "PATCH" || m == "OPTIONS" {
+        return true;
+    }
+    return !m.eq_ascii_fold("CONNECT") && http::is_valid_header_name(m);
+}
+
+fn parse_h1_request_line_into(
+    req_line: const u8[:],
+    out_head: dataplane::ProxyRequestHead&,
+) -> bool {
+    guard req_line.len >= 14 else { return false; }
+    let sp1 = req_line.index_of_byte(' ');
+    guard sp1 > 0 && sp1 <= out_head.method.cap else { return false; }
+    let m = req_line[..sp1];
+    guard is_valid_h1_method_token(m) else { return false; }
+
+    let rest = req_line[(sp1 + 1)..];
+    let sp2_rel = rest.index_of_byte(' ');
+    guard sp2_rel > 0 && sp2_rel <= out_head.uri.cap else { return false; }
+    let path_slice = rest[..sp2_rel];
+    guard path_slice[0] == '/' && router::is_valid_match_uri(path_slice) else { return false; }
+
+    let ver_off = sp1 + 1 + sp2_rel + 1;
+    guard req_line.len - ver_off == 8 else { return false; }
+    let proto_u64 = core::read_le_u64(req_line, ver_off);
+    guard proto_u64 == rfc::HTTP_VERSION_1_1_U64 || proto_u64 == rfc::HTTP_VERSION_1_0_U64 else {
+        return false;
+    }
+    guard out_head.method.try_set(m) && out_head.uri.try_set(path_slice) else { return false; }
+    out_head.is_http10 = (proto_u64 == rfc::HTTP_VERSION_1_0_U64);
+    return true;
+}
+
+// Parses the request line and headers directly into `out_head` without intermediate copies.
 //
 // Example:
 //   head_block = "GET /ok HTTP/1.1\r\nHost: a\r\n\r\n", start_off = 0
-//   returns: ok = true, tmp.method = "GET", tmp.url = "/ok", out_head.headers populated
+//   returns: ok = true, out_head.method = "GET", out_head.uri = "/ok", out_head.headers populated
 fn parse_h1_head_into(
     head_block: const u8[:],
     start_off:  i64,
-    tmp:        H1RequestLineTmp&,
     out_head:   dataplane::ProxyRequestHead&,
     tracker:    http::HeaderPresenceTracker&,
 ) -> bool {
     let line_end = core::find_crlf(head_block);
     guard line_end > 0 && line_end <= head_block.len - 2 else { return false; }
-    guard server::parse_http1_request_line(
-        head_block[..line_end], tmp, server::RequestTargetMode.OriginOnly,
-    ) else { return false; }
-    guard !tmp.method[..].eq_ascii_fold("CONNECT") &&
-        router::is_valid_match_uri(tmp.url[..]) else {
-        return false;
-    }
+    guard parse_h1_request_line_into(head_block[..line_end], out_head) else { return false; }
     let hdr_off = line_end + 2;
     return server::parse_http1_headers_stream(
         head_block[hdr_off..], out_head, tracker, start_off + hdr_off,
@@ -259,7 +283,6 @@ fn parse_h1_head_into(
 }
 
 fn commit_parsed_h1_head(
-    tmp:             const H1RequestLineTmp&,
     mask:            u32,
     conn_flags:      u8,
     body_mode:       proxy::StreamBodyMode,
@@ -272,9 +295,7 @@ fn commit_parsed_h1_head(
     out_body_offset: i64&,
 ) -> i32 {
     let scheme_str: const u8[:] = if is_tls { "https" } else { "http" };
-    guard out_head.method.try_set(tmp.method[..]) &&
-        out_head.uri.try_set(tmp.url[..]) &&
-        out_head.scheme.try_set(scheme_str) &&
+    guard out_head.scheme.try_set(scheme_str) &&
         out_head.client_ip.try_set(client_ip) else {
         dataplane::reset_proxy_request_head(out_head);
         out_head.error_status = rfc::STATUS_BAD_REQUEST;
@@ -285,12 +306,11 @@ fn commit_parsed_h1_head(
     let has_ka = (conn_flags & CONN_FLAG_KEEP_ALIVE) != 0;
     out_head.body_mode = body_mode;
     out_head.content_length = content_length;
-    out_head.is_http10 = tmp.is_http10;
-    out_head.keep_alive = if tmp.is_http10 { !has_close && has_ka } else { !has_close };
+    out_head.keep_alive = if out_head.is_http10 { !has_close && has_ka } else { !has_close };
     out_head.expect_continue = continue_100;
     out_head.is_ws_upgrade = is_h1_websocket_upgrade(
         out_head.headers, mask, conn_flags, out_head.method[..],
-        tmp.is_http10, body_mode, content_length,
+        out_head.is_http10, body_mode, content_length,
     );
     out_body_offset = head_end;
     return dataplane::H1_PARSE_OK;

@@ -18,6 +18,7 @@ struct ProxyRequestHead {
     method:          u8[..16]              = [],
     uri:             u8[..2048]            = [],
     host:            u8[..264]             = [],
+    norm_host:       u8[..255]             = [],
     scheme:          u8[..16]              = "http",
     client_ip:       u8[..64]              = [],
     headers:         http::HeaderMap       = http::HeaderMap { .. },
@@ -53,15 +54,12 @@ root struct CoreDecision {
     is_ws_upgrade:       bool            = false,
 }
 
-// Clears `head` to protocol-neutral defaults after zeroizing header/URL buffers.
+// Clears `head` to protocol-neutral defaults for keep-alive reuse.
 fn reset_proxy_request_head(head: ProxyRequestHead&) {
-    core::secure_zeroize_slice(head.method[..]);
-    core::secure_zeroize_slice(head.uri[..]);
-    core::secure_zeroize_slice(head.host[..]);
-    core::secure_zeroize_slice(head.headers.raw_buf[..]);
     head.method.clear();
     head.uri.clear();
     head.host.clear();
+    head.norm_host.clear();
     let _ = head.scheme.try_set("http");
     head.client_ip.clear();
     http::reset_for_keep_alive(head.headers);
@@ -75,18 +73,16 @@ fn reset_proxy_request_head(head: ProxyRequestHead&) {
     head.error_status = 0;
 }
 
-// Clears `dec` to initial state after zeroizing response/upstream buffers.
+// Clears `dec` to initial state for reuse.
 fn reset_core_decision(dec: CoreDecision&) {
-    core::secure_zeroize_slice(dec.response_headers.raw_buf[..]);
-    core::secure_zeroize_slice(dec.response_body[..]);
-    core::secure_zeroize_slice(dec.response_wire[..]);
-    core::secure_zeroize_slice(dec.upstream_head[..]);
     dec.action = CoreAction.RespondError;
     dec.status_code = 500;
     dec.pool_idx = -1;
     dec.target_idx = -1;
     dec.route_idx = -1;
-    http::reset_for_keep_alive(dec.response_headers);
+    if dec.response_headers.entries.len > 0 {
+        http::reset_for_keep_alive(dec.response_headers);
+    }
     dec.response_body.clear();
     dec.response_wire.clear();
     dec.upstream_head.clear();

@@ -1,0 +1,7 @@
+.git
+.lit
+build
+bench/vs-vendors/results
+*.exe
+*.o
+*.obj

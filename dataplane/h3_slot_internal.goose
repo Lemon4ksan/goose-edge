@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -47,63 +47,75 @@ fn h3_sync_listener_poll(w: dataplane::WorkerRuntime&, ep_slot: i32) {
     };
     let tag = ((ep_slot as u64) << 3) | dataplane::POLL_TAG_H3;
     let _ = dataplane_internal::sync_one_poll_fd(
-        w.poller, l.udp_fd, tag, want, l.udp_poll_registered, l.udp_poll_interest,
+        w.epoll_fd, l.udp_fd, tag, want, l.udp_poll_registered, l.udp_poll_interest,
     );
 }
 
-fn h3_stream_wants_upstream_read(stream: const dataplane::H3StreamSlot&) -> bool {
+fn h3_stream_wants_upstream_read(
+    w:      const dataplane::WorkerRuntime&,
+    stream: const dataplane::H3StreamSlot&,
+) -> bool {
     guard stream.stage == dataplane::H2StreamStage.RelayBody && !stream.upstream_eof else { return false; }
     let paused = stream.h3_send_stalled || stream.tx_slab_bytes >= H3_STREAM_MAX_TX_SLAB_BYTES;
     let tls_room = !stream.has_upstream_tls ||
-        stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap;
+        dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx);
     return !paused && stream.upstream_rx.len < stream.upstream_rx.cap && tls_room;
 }
 
-fn h3_stream_wants_upstream_write(stream: const dataplane::H3StreamSlot&) -> bool {
-    let pend = if stream.has_upstream_tls {
-        tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0
-    } else {
-        false
-    };
+fn h3_stream_wants_upstream_write(
+    w:      const dataplane::WorkerRuntime&,
+    stream: const dataplane::H3StreamSlot&,
+) -> bool {
+    let pend = stream.has_upstream_tls && (
+        stream.upstream_tls_wire_pending ||
+        dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
+    );
     let head_unsent = core::sub_sat_i64(stream.up_head_bytes, stream.up_head_sent_off) > 0;
     let body_eof_pend = stream.req_end_seen && !stream.req_end_flushed &&
         stream.req_body_bytes_queued == 0;
-    return stream.upstream_tx.len > 0 || stream.upstream_tls_tx.len > 0 || pend ||
+    return stream.upstream_tx.len > 0 || pend ||
         head_unsent || proxy::incoming_slice(stream.relay.c2u).len > 0 ||
         stream.req_body_bytes_queued > 0 || body_eof_pend;
 }
 
-fn h3_handshake_poll_interest(stream: const dataplane::H3StreamSlot&) -> core::PollInterest {
-    let pend = if stream.has_upstream_tls {
-        tls::tls_endpoint_pending_wire(stream.upstream_tls) > 0
-    } else {
-        false
-    };
-    let want_wr = stream.upstream_tls_tx.len > 0 || pend;
+fn h3_handshake_poll_interest(
+    w:      const dataplane::WorkerRuntime&,
+    stream: const dataplane::H3StreamSlot&,
+) -> core::PollInterest {
+    let want_wr = stream.has_upstream_tls && (
+        stream.upstream_tls_wire_pending ||
+        dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
+    );
     let want_rd = !stream.upstream_eof &&
-        (!stream.has_upstream_tls || stream.upstream_tls_rx.len < stream.upstream_tls_rx.cap);
+        (!stream.has_upstream_tls || dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx));
     if want_rd && want_wr { return core::PollInterest.ReadWrite; }
     if want_wr { return core::PollInterest.Write; }
     if want_rd { return core::PollInterest.Read; }
     return core::PollInterest.None;
 }
 
-fn h3_relay_poll_interest(stream: const dataplane::H3StreamSlot&) -> core::PollInterest {
-    let want_rd = h3_stream_wants_upstream_read(stream);
-    let want_wr = h3_stream_wants_upstream_write(stream);
+fn h3_relay_poll_interest(
+    w:      const dataplane::WorkerRuntime&,
+    stream: const dataplane::H3StreamSlot&,
+) -> core::PollInterest {
+    let want_rd = h3_stream_wants_upstream_read(w, stream);
+    let want_wr = h3_stream_wants_upstream_write(w, stream);
     if want_rd && want_wr { return core::PollInterest.ReadWrite; }
     if want_wr { return core::PollInterest.Write; }
     if want_rd { return core::PollInterest.Read; }
     return core::PollInterest.None;
 }
 
-fn h3_desired_stream_upstream_interest(stream: const dataplane::H3StreamSlot&) -> core::PollInterest {
+fn h3_desired_stream_upstream_interest(
+    w:      const dataplane::WorkerRuntime&,
+    stream: const dataplane::H3StreamSlot&,
+) -> core::PollInterest {
     guard stream.in_use && stream.upstream_fd >= 0 else { return core::PollInterest.None; }
     return match stream.stage {
         ConnectUpstream => core::PollInterest.ReadWrite,
-        UpstreamTlsHandshake => h3_handshake_poll_interest(stream),
-        SendUpstreamHead => h3_relay_poll_interest(stream),
-        RelayBody => h3_relay_poll_interest(stream),
+        UpstreamTlsHandshake => h3_handshake_poll_interest(w, stream),
+        SendUpstreamHead => h3_relay_poll_interest(w, stream),
+        RelayBody => h3_relay_poll_interest(w, stream),
         _ => core::PollInterest.None,
     };
 }
@@ -111,11 +123,9 @@ fn h3_desired_stream_upstream_interest(stream: const dataplane::H3StreamSlot&) -
 fn h3_sync_stream_upstream_poll(w: dataplane::WorkerRuntime&, stream_idx: i32) {
     guard stream_idx >= 0 && stream_idx < w.h3_streams.len else { return; }
     let s .= w.h3_streams[stream_idx];
-    let want = h3_desired_stream_upstream_interest(s);
+    let want = h3_desired_stream_upstream_interest(w, s);
     let tag = ((stream_idx as u64) << 3) | dataplane::POLL_TAG_H3_UPSTREAM_SUB | dataplane::POLL_TAG_H3;
-    let _ = dataplane_internal::sync_one_poll_fd(
-        w.poller, s.upstream_fd, tag, want, s.upstream_registered, s.upstream_interest,
-    );
+    let _ = dataplane_internal::sync_slot_upstream_poll(w, s, tag, want);
 }
 
 fn h3_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
@@ -147,10 +157,11 @@ fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3Strea
     free_h2_slab_chain(w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes);
     free_h2_slab_chain(w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes_queued);
     free_h2_slab_chain(w, stream.tx_head_slab, stream.tx_tail_slab, stream.tx_slab_bytes);
+    if stream.upstream_tls_buf_idx >= 0 {
+        dataplane_internal::free_tls_side_buf(w, stream.upstream_tls_buf_idx);
+    }
     core::secure_zeroize_slice(stream.upstream_rx[..]);
     core::secure_zeroize_slice(stream.upstream_tx[..]);
-    core::secure_zeroize_slice(stream.upstream_tls_rx[..]);
-    core::secure_zeroize_slice(stream.upstream_tls_tx[..]);
     stream = dataplane::H3StreamSlot { .. };
 }
 
@@ -237,7 +248,9 @@ fn close_h3_stream_upstream(
     let orphaned = stream.indices_orphaned;
     let pi: i64 = stream.pool_idx;
     let ti: i64 = stream.target_idx;
-    dataplane_internal::close_slot_upstream(w, snap, stream, mode, now_ns);
+    dataplane_internal::close_slot_upstream_core(w, snap, stream, mode, now_ns);
+    stream.upstream_rx.clear();
+    stream.upstream_tx.clear();
     stream.up_head_sent_off = 0;
     if was_counted && !orphaned && pi >= 0 && pi < snap.pools.len {
         let cl .= snap.pools[pi].cluster;
@@ -400,7 +413,7 @@ fn close_h3_listener_slot(
         }
     }
     if l.udp_poll_registered && l.udp_fd >= 0 {
-        let _ = net::deregister_socket(w.poller, l.udp_fd as i32);
+        let _ = net::epoll_del(w.epoll_fd, l.udp_fd);
     }
     l.udp_poll_registered = false;
     l.udp_poll_interest = core::PollInterest.None;
@@ -481,9 +494,16 @@ fn h3_remap_streams_on_snapshot(w: dataplane::WorkerRuntime&, snap: const state:
     }
 }
 
-inline fn h3_stream_has_tx_headroom(s: const dataplane::H3StreamSlot&) -> bool {
+inline fn h3_stream_has_tx_headroom(
+    w: const dataplane::WorkerRuntime&,
+    s: const dataplane::H3StreamSlot&,
+) -> bool {
     if s.upstream_tx.len >= s.upstream_tx.cap { return false; }
-    if s.has_upstream_tls && s.upstream_tls_tx.len >= s.upstream_tls_tx.cap { return false; }
+    let ti = s.upstream_tls_buf_idx as i64;
+    if s.has_upstream_tls && ti >= 0 && ti < w.tls_bufs.len &&
+        w.tls_bufs[ti].tx.len >= w.tls_bufs[ti].tx.cap {
+        return false;
+    }
     return true;
 }
 

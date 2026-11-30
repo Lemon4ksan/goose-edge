@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -76,7 +76,7 @@ fn fail_h2_stream_upstream(
         );
     }
 
-    dataplane_internal::close_slot_upstream(
+    close_h2_stream_upstream(
         w, snap, w.h2_streams[si], dataplane::UpstreamEndMode.AbortFailure, now_ns,
     );
     if !orphaned {
@@ -84,6 +84,7 @@ fn fail_h2_stream_upstream(
         dataplane_internal::emit_slot_telemetry(w, p_idx, t_idx, rstart, status, outcome, live_after, now_ns);
     }
     guard si < w.h2_streams.len else { return; }
+    unlink_h2_stream_from_conn(w, stream_idx);
     w.h2_streams[si].conn_idx = -1;
     let send_ok = dispatch_h2_upstream_fail_response(
         w, snap, dec, c_idx, sid, status, msg, was_sent, now_ns,
@@ -128,7 +129,7 @@ fn handle_h2_stream_connect_failure(
     let failed_pool = stream.pool_idx;
     let failed_target = stream.target_idx;
     let was_orphaned = stream.indices_orphaned;
-    dataplane_internal::close_slot_upstream(w, snap, stream, dataplane::UpstreamEndMode.AbortFailure, now_ns);
+    close_h2_stream_upstream(w, snap, stream, dataplane::UpstreamEndMode.AbortFailure, now_ns);
     if !was_orphaned && failed_pool >= 0 && failed_pool < snap.pools.len && failed_target >= 0
         && failed_target < snap.pools[failed_pool].cluster.targets.len {
         proxy::record_upstream_failure(snap.pools[failed_pool].cluster, failed_target);
@@ -178,7 +179,9 @@ fn begin_fresh_h2_stream_dial(
 ) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
-    let res = begin_fresh_stream_dial_common(w, snap, w.h2_streams[si], now_ns);
+    let res = begin_fresh_stream_dial_common(
+        w, snap, w.h2_streams[si], dataplane::UpstreamOwnerKind.H2Stream, stream_idx, now_ns,
+    );
     if res == StreamDialOutcome.BadTarget {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
@@ -213,19 +216,27 @@ fn step_h2_stream_connect(
     }
 }
 
-fn step_h2_stream_upstream_tls_iter(stream: dataplane::H2StreamSlot&) -> i32 {
+fn step_h2_stream_upstream_tls_iter(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> i32 {
+    let ti = stream.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
     if !tls::tls_endpoint_is_established(stream.upstream_tls) {
         let hs = tls::tls_endpoint_step_handshake(stream.upstream_tls);
-        guard flush_stream_upstream_tls_tx(stream) else { return -1; }
-        if stream.upstream_tls_rx.len > 0 && !pump_stream_upstream_rx_common(stream) {
-            return -1;
+        stream.upstream_tls_wire_pending = true;
+        guard flush_stream_upstream_tls_tx(w, stream) else { return -1; }
+        if w.tls_bufs[ti].rx.len > 0 {
+            guard ensure_h2_stream_rx_buf(w, stream) else { return -1; }
+            let rbi = stream.upstream_rx_buf_idx as i64;
+            guard rbi >= 0 && rbi < w.io_16k_bufs.len &&
+                pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rbi].data) else {
+                return -1;
+            }
         }
         if !tls::tls_endpoint_is_established(stream.upstream_tls) {
             return if dataplane_internal::is_tls_rx_recoverable(hs) { 0 } else { -1 };
         }
     }
-    guard flush_stream_upstream_tls_tx(stream) else { return -1; }
-    if stream.upstream_tls_tx.len == 0 && tls::tls_endpoint_pending_wire(stream.upstream_tls) == 0 {
+    guard flush_stream_upstream_tls_tx(w, stream) else { return -1; }
+    if w.tls_bufs[ti].tx.len == 0 && !stream.upstream_tls_wire_pending {
         return 1;
     }
     return 0;
@@ -241,12 +252,19 @@ fn step_h2_stream_upstream_tls(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[si];
-    guard flush_stream_upstream_tls_tx(stream) && pump_stream_upstream_rx_common(stream) else {
+    guard ensure_h2_stream_rx_buf(w, stream) else {
+        handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+        return;
+    }
+    let rbi = stream.upstream_rx_buf_idx as i64;
+    guard rbi >= 0 && rbi < w.io_16k_bufs.len &&
+        flush_stream_upstream_tls_tx(w, stream) &&
+        pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rbi].data) else {
         handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         return;
     }
     for _ in H2_TLS_HANDSHAKE_STEP_ITERS {
-        let rc = step_h2_stream_upstream_tls_iter(stream);
+        let rc = step_h2_stream_upstream_tls_iter(w, stream);
         if rc == 1 {
             stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
             stream.deadline_ns = dataplane_internal::calc_deadline_ns(
@@ -262,38 +280,78 @@ fn step_h2_stream_upstream_tls(
         return;
     }
     if stream.upstream_hup || dataplane_internal::is_tls_handshake_eof_stalled(
-        stream.upstream_tls, stream.upstream_eof, stream.upstream_tls_rx.len,
+        stream.upstream_tls, stream.upstream_eof,
+        dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx),
     ) {
         handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
     }
 }
 
-fn pump_h2_stream_tx_to_upstream(stream: dataplane::H2StreamSlot&) -> bool {
+fn pump_h2_stream_tx_to_upstream(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    let tbi = stream.upstream_tx_buf_idx as i64;
     if !stream.has_upstream_tls {
-        return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, stream.upstream_tx);
+        guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return true; }
+        let ok = dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, w.io_16k_bufs[tbi].data);
+        if ok && w.io_16k_bufs[tbi].data.len == 0 {
+            dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
+        }
+        return ok;
     }
-    while stream.upstream_tx.len > 0 && stream.upstream_tls_tx.len < H2_TLS_APP_TX_SOFT_CAP {
-        let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, stream.upstream_tx[..]);
-        if wn > 0 { stream.upstream_tx.compact_wire_buffer(wn); }
-        if st == tls::TlsBackendStatus.WantWrite || wn == 0 { break; }
-        guard st == tls::TlsBackendStatus.Ok else { return false; }
+    let ti = stream.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    if tbi >= 0 && tbi < w.io_16k_bufs.len {
+        let utx .= w.io_16k_bufs[tbi].data;
+        while utx.len > 0 && w.tls_bufs[ti].tx.len < H2_TLS_APP_TX_SOFT_CAP {
+            let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, utx[..]);
+            if wn > 0 {
+                utx.compact_wire_buffer(wn);
+                stream.upstream_tls_wire_pending = true;
+            }
+            if st == tls::TlsBackendStatus.WantWrite || wn == 0 { break; }
+            guard st == tls::TlsBackendStatus.Ok else { return false; }
+        }
+        if utx.len == 0 {
+            dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
+        }
     }
-    return flush_stream_upstream_tls_tx(stream);
+    return flush_stream_upstream_tls_tx(w, stream);
 }
 
 fn feed_h2_up_head_slabs_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
-    while stream.up_head_bytes > 0 && stream.upstream_tx.len < stream.upstream_tx.cap {
+    guard stream.up_head_bytes > 0 else { return; }
+    guard ensure_h2_stream_tx_buf(w, stream) else { return; }
+    let tbi = stream.upstream_tx_buf_idx as i64;
+    guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return; }
+    while stream.up_head_bytes > 0 && w.io_16k_bufs[tbi].data.len < w.io_16k_bufs[tbi].data.cap {
         let chunk = h2_slab_peek(w, stream.up_head_head_slab);
         guard chunk.len > 0 else { break; }
-        let rem_cap = stream.upstream_tx.cap - stream.upstream_tx.len;
+        let rem_cap = w.io_16k_bufs[tbi].data.cap - w.io_16k_bufs[tbi].data.len;
         let take = min(chunk.len, rem_cap);
-        guard take > 0 && take <= chunk.len && stream.upstream_tx.try_append(chunk[..take]) else {
+        guard take > 0 && take <= chunk.len && w.io_16k_bufs[tbi].data.try_append(chunk[..take]) else {
             break;
         }
         h2_slab_consume(
             w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, take,
         );
     }
+}
+
+fn send_h2_up_head_slabs_direct(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    for _ in 4 {
+        guard stream.up_head_bytes > 0 else { return true; }
+        let chunk = h2_slab_peek(w, stream.up_head_head_slab);
+        guard chunk.len > 0 else { return true; }
+        let n = net::tcp_send(stream.upstream_fd, chunk);
+        if n > 0 {
+            stream.upstream_wrote_any = true;
+            h2_slab_consume(
+                w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, n,
+            );
+            continue;
+        }
+        return n == -2;
+    }
+    return true;
 }
 
 fn step_h2_stream_send_head(
@@ -306,8 +364,29 @@ fn step_h2_stream_send_head(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[si];
+    if !stream.has_upstream_tls && stream.upstream_tx_buf_idx < 0 {
+        guard send_h2_up_head_slabs_direct(w, stream) else {
+            fail_h2_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+                dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+            );
+            return;
+        }
+        if stream.up_head_bytes == 0 {
+            stream.upstream_wrote_any = true;
+            stream.stage = dataplane::H2StreamStage.RelayBody;
+            let kind = if stream.disable_buffering {
+                dataplane::PoolTimeoutKind.Idle
+            } else {
+                dataplane::PoolTimeoutKind.Read
+            };
+            let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
+            stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
+        }
+        return;
+    }
     feed_h2_up_head_slabs_to_tx(w, stream);
-    guard pump_h2_stream_tx_to_upstream(stream) else {
+    guard pump_h2_stream_tx_to_upstream(w, stream) else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -317,14 +396,12 @@ fn step_h2_stream_send_head(
     if stream.up_head_bytes == 0 {
         stream.upstream_wrote_any = true;
     }
-    let pending_tls = if stream.has_upstream_tls {
-        core::add_sat_i64(
-            tls::tls_endpoint_pending_wire(stream.upstream_tls), stream.upstream_tls_tx.len,
-        )
-    } else {
-        0
-    };
-    if stream.up_head_bytes == 0 && stream.upstream_tx.len == 0 && pending_tls == 0 {
+    let tls_pend = stream.has_upstream_tls && (
+        stream.upstream_tls_wire_pending ||
+        dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
+    );
+    let utx_len = dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx);
+    if stream.up_head_bytes == 0 && utx_len == 0 && !tls_pend {
         stream.stage = dataplane::H2StreamStage.RelayBody;
         let kind = if stream.disable_buffering {
             dataplane::PoolTimeoutKind.Idle

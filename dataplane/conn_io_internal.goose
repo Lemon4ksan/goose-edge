@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import config.config;
 import state.state;
 import .types;
@@ -24,12 +24,17 @@ fn resolve_slot_altsvc_val(
 }
 
 fn queue_slot_local_error(
+    w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     dec:         dataplane::CoreDecision&,
     slot:        dataplane::ConnSlot&,
     status_code: i32,
     message:     const u8[:],
 ) -> bool {
+    guard ensure_conn_h1_buf(w, slot) else { return false; }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    let buf .= w.h1_bufs[bi];
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
     let via_name = resolve_via_name(snap);
@@ -40,12 +45,12 @@ fn queue_slot_local_error(
     if is_maint && snap.maintenance_html.len > 0 {
         let empty_spill = SpillSliceView { .. };
         emit_gateway_error_decision(
-            snap, slot.req_head, empty_spill, dec, status_code, message, false, via_name, altsvc[..],
+            snap, buf.req_head, empty_spill, dec, status_code, message, false, via_name, altsvc[..],
         );
     } else {
         emit_error_decision(dec, status_code, message, false, via_name, 0, altsvc[..]);
     }
-    let ok = slot.client_tx.try_append(dec.response_wire[..]);
+    let ok = buf.client_tx.try_append(dec.response_wire[..]);
     if ok {
         slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
     }
@@ -137,67 +142,91 @@ fn serialize_until_eof_head(
     return out.try_append("\r\n");
 }
 
-fn append_proxy_head_policy_headers(
-    up_res:         const proxy::UpstreamHeadResult&,
-    req_head:       const dataplane::ProxyRequestHead&,
-    via_name:       const u8[:],
-    conn_policy:    dataplane::ClientConnPolicy,
-    chunked_policy: dataplane::ChunkedHeaderPolicy,
-    altsvc_val:     const u8[:],
-    headers:        http::HeaderMap&,
-) -> bool {
-    if chunked_policy == dataplane::ChunkedHeaderPolicy.EmitChunked {
-        guard http::append_header(headers, "Transfer-Encoding", "chunked") else { return false; };
+inline fn append_h1_status_line_fast(status_code: i32, out: u8[..16384]&) -> bool {
+    let sl = rfc::status_line_h1(status_code);
+    if sl.len > 0 {
+        return out.try_append(sl);
     }
-    if up_res.is_upgrade_101 {
-        return true;
-    }
-    var via_val: u8[..48] = [];
-    guard via_val.try_append("1.1 ") && via_val.try_append(via_name) else { return false; };
-    guard http::append_header(headers, "Via", via_val[..]) else { return false; };
-    if altsvc_val.len > 0 && !http::has_header(headers, "alt-svc") {
-        guard http::append_header(headers, "Alt-Svc", altsvc_val) else { return false; };
-    }
-    if conn_policy == dataplane::ClientConnPolicy.Close {
-        return http::append_header(headers, "Connection", "close");
-    }
-    if req_head.is_http10 {
-        return http::append_header(headers, "Connection", "keep-alive");
-    }
-    return true;
+    guard out.try_append("HTTP/1.1 ") else { return false; }
+    guard core::sub_sat_i64(out.cap, out.len) >= 16 else { return false; }
+    (status_code as u64).format_u64_dec(out);
+    return out.try_push(' ') && out.try_append(rfc::status_phrase(status_code)) &&
+        out.try_append("\r\n");
 }
 
 fn serialize_framed_proxy_head(
     up_res:      const proxy::UpstreamHeadResult&,
     req_head:    const dataplane::ProxyRequestHead&,
-    dec:         dataplane::CoreDecision&,
     eff_via:     const u8[:],
     conn_policy: dataplane::ClientConnPolicy,
     is_empty:    bool,
     altsvc_val:  const u8[:],
     out:         u8[..16384]&,
 ) -> bool {
-    var view = dataplane::SerializedHeadView {
-        status_code: up_res.status_code, headers: up_res.headers, ..
-    };
     let is_head = req_head.method[..].eq_ascii_fold("HEAD");
-    let chunked_policy = if up_res.is_chunked && !is_head && !is_empty {
-        dataplane::ChunkedHeaderPolicy.EmitChunked
-    } else {
-        dataplane::ChunkedHeaderPolicy.OmitChunked
-    };
-    guard append_proxy_head_policy_headers(
-        up_res, req_head, eff_via, conn_policy, chunked_policy, altsvc_val, view.headers,
-    ) else {
-        return false;
+    let emit_chunked = up_res.is_chunked && !is_head && !is_empty;
+    let hdrs .= up_res.headers;
+    var has_server = false;
+    var has_date = false;
+    var has_cl = false;
+    var has_conn = false;
+    var has_altsvc = false;
+    for &ent in hdrs.entries {
+        let hn = http::entry_name(hdrs, ent);
+        if hn.len == 4 && hn.eq_ascii_fold("date") { has_date = true; }
+        else if hn.len == 6 && hn.eq_ascii_fold("server") { has_server = true; }
+        else if hn.len == 7 && hn.eq_ascii_fold("alt-svc") { has_altsvc = true; }
+        else if hn.len == 10 && hn.eq_ascii_fold("connection") { has_conn = true; }
+        else if hn.len == 14 && hn.eq_ascii_fold("content-length") { has_cl = true; }
     }
 
-    dec.response_wire.clear();
-    let eff_len = if up_res.content_length >= 0 { up_res.content_length } else { 0 };
-    server::serialize_http1_headers(view, eff_via, dec.response_wire, 0, eff_len);
-    guard out.try_append(dec.response_wire[..]) else { return false; };
-    dec.response_wire.clear();
-    return true;
+    guard append_h1_status_line_fast(up_res.status_code, out) else { return false; }
+    if !has_server {
+        guard out.try_append("Server: ") && out.try_append(eff_via) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    if !has_date {
+        guard out.try_append(server::get_cached_http_date_header(0)) else { return false; }
+    }
+    if !is_empty && !emit_chunked && !has_cl {
+        let eff_len = if up_res.content_length >= 0 { up_res.content_length } else { 0 };
+        guard out.try_append("Content-Length: ") &&
+            core::sub_sat_i64(out.cap, out.len) >= 24 else {
+            return false;
+        }
+        (eff_len as u64).format_u64_dec(out);
+        guard out.try_append("\r\n") else { return false; }
+    }
+    for &ent in hdrs.entries {
+        let hn = http::entry_name(hdrs, ent);
+        let hv = http::entry_value(hdrs, ent);
+        guard out.try_append(hn) && out.try_append(": ") &&
+            out.try_append(hv) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    if emit_chunked {
+        guard out.try_append("Transfer-Encoding: chunked\r\n") else { return false; }
+    }
+    if up_res.is_upgrade_101 {
+        return if has_conn { out.try_append("\r\n") } else { out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE) };
+    }
+    guard out.try_append("Via: 1.1 ") && out.try_append(eff_via) && out.try_append("\r\n") else {
+        return false;
+    }
+    if altsvc_val.len > 0 && !has_altsvc {
+        guard out.try_append("Alt-Svc: ") && out.try_append(altsvc_val) && out.try_append("\r\n") else {
+            return false;
+        }
+    }
+    if conn_policy == dataplane::ClientConnPolicy.Close {
+        return out.try_append("Connection: close\r\n\r\n");
+    }
+    if !has_conn {
+        return out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE);
+    }
+    return out.try_append("\r\n");
 }
 
 // Serializes an HTTP/1.1 response head from parsed upstream headers for the client.
@@ -209,7 +238,6 @@ fn serialize_framed_proxy_head(
 fn serialize_proxy_response_head(
     up_res:     const proxy::UpstreamHeadResult&,
     req_head:   const dataplane::ProxyRequestHead&,
-    dec:        dataplane::CoreDecision&,
     via_name:   const u8[:],
     client_ka:  bool,
     out:        u8[..16384]&,
@@ -238,7 +266,7 @@ fn serialize_proxy_response_head(
         dataplane::ClientConnPolicy.Close
     };
     guard serialize_framed_proxy_head(
-        up_res, req_head, dec, eff_via, conn_policy, is_empty, eff_altsvc, out,
+        up_res, req_head, eff_via, conn_policy, is_empty, eff_altsvc, out,
     ) else {
         return false;
     }
@@ -274,26 +302,36 @@ fn flush_raw_wire_buf<B>(fd: i64, wire_buf: B&) -> bool {
     return true;
 }
 
-fn drain_tls_to_wire_buf(ep: tls::TlsEndpoint&, wire_buf: u8[..20480]&) -> bool {
-    var scratch: u8[8192] = [0; 8192];
+fn drain_tls_to_wire_buf(
+    ep:           tls::TlsEndpoint&,
+    wire_buf:     u8[..20480]&,
+    scratch:      u8[:],
+    wire_pending: bool&,
+) -> bool {
     for _ in 4 {
         let space = wire_buf.cap - wire_buf.len;
         if space <= 0 {
+            wire_pending = true;
             return true;
         }
-        let want = min(space, 8192);
-        guard want > 0 && want <= scratch.len else { return true; }
+        let want = min(space, scratch.len);
+        guard want > 0 && want <= scratch.len else {
+            wire_pending = true;
+            return true;
+        }
         let dn, st = tls::tls_endpoint_drain_wire(ep, scratch[..want]);
         if dn > 0 {
             guard dn <= scratch.len && wire_buf.try_append(scratch[..dn]) else { return false; };
         }
         if st == tls::TlsBackendStatus.WantRead || dn == 0 {
+            wire_pending = false;
             return true;
         }
         if st != tls::TlsBackendStatus.Ok && st != tls::TlsBackendStatus.WantWrite {
             return false;
         }
     }
+    wire_pending = true;
     return true;
 }
 
@@ -316,64 +354,106 @@ fn flush_plain_side_tx(fd: i64, buf: u8[..16384]&) -> bool {
 }
 
 fn flush_tls_side_tx(
-    fd:     i64,
-    ep:     tls::TlsEndpoint&,
-    app_tx: u8[..16384]&,
-    tls_tx: u8[..20480]&,
+    fd:           i64,
+    ep:           tls::TlsEndpoint&,
+    app_tx:       u8[..16384]&,
+    tls_tx:       u8[..20480]&,
+    wire_pending: bool&,
+    scratch:      u8[:],
 ) -> bool {
+    if app_tx.len == 0 && tls_tx.len == 0 && !wire_pending {
+        return true;
+    }
     for _ in 4 {
         if app_tx.len > 0 && tls::tls_endpoint_is_established(ep) {
             let wn, wst = tls::tls_endpoint_write_app(ep, app_tx[..]);
             if wn > 0 {
                 app_tx.compact_wire_buffer(wn);
+                wire_pending = true;
             }
             guard is_tls_rx_recoverable(wst) else { return false; };
         }
-        guard drain_tls_to_wire_buf(ep, tls_tx) else { return false; };
+        if wire_pending {
+            guard drain_tls_to_wire_buf(ep, tls_tx, scratch, wire_pending) else { return false; };
+        }
         guard flush_raw_wire_buf(fd, tls_tx) else { return false; };
         if tls_tx.len > 0 {
             return true;
         }
-        if app_tx.len == 0 && tls::tls_endpoint_pending_wire(ep) == 0 {
+        if app_tx.len == 0 && !wire_pending {
             return true;
         }
     }
     return true;
 }
 
-fn flush_upstream_tls_handshake_tx(slot: dataplane::ConnSlot&) -> bool {
+fn flush_upstream_tls_handshake_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 && slot.has_upstream_tls else { return true; };
-    guard drain_tls_to_wire_buf(slot.upstream_tls, slot.upstream_tls_tx) else { return false; };
-    return flush_raw_wire_buf(slot.upstream_fd, slot.upstream_tls_tx);
-}
-
-fn flush_client_tx(slot: dataplane::ConnSlot&) -> bool {
-    if !slot.has_client_tls {
-        return flush_plain_side_tx(slot.client_fd, slot.client_tx);
+    let ti = slot.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; };
+    let tbuf .= w.tls_bufs[ti];
+    if slot.upstream_tls_wire_pending {
+        guard drain_tls_to_wire_buf(
+            slot.upstream_tls, tbuf.tx, w.io_scratch[..], slot.upstream_tls_wire_pending,
+        ) else {
+            return false;
+        };
     }
-    return flush_tls_side_tx(slot.client_fd, slot.client_tls, slot.client_tx, slot.client_tls_tx);
+    return flush_raw_wire_buf(slot.upstream_fd, tbuf.tx);
 }
 
-fn flush_upstream_tx(slot: dataplane::ConnSlot&) -> bool {
+fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if !slot.has_client_tls {
+        guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
+        return flush_plain_side_tx(slot.client_fd, w.h1_bufs[bi].client_tx);
+    }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    if bi >= 0 && bi < w.h1_bufs.len {
+        return flush_tls_side_tx(
+            slot.client_fd, slot.client_tls, w.h1_bufs[bi].client_tx,
+            w.tls_bufs[ti].tx, slot.client_tls_wire_pending, w.io_scratch[..],
+        );
+    }
+    if slot.client_tls_wire_pending {
+        guard drain_tls_to_wire_buf(
+            slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+        ) else { return false; }
+    }
+    return flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx);
+}
+
+fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 else { return true; };
-    if slot.upstream_tx.len > 0 {
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
+    let app_tx .= w.h1_bufs[bi].upstream_tx;
+    if app_tx.len > 0 {
         slot.upstream_wrote_any = true;
     }
     if !slot.has_upstream_tls {
-        return flush_plain_side_tx(slot.upstream_fd, slot.upstream_tx);
+        return flush_plain_side_tx(slot.upstream_fd, app_tx);
     }
+    let ti = slot.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     return flush_tls_side_tx(
-        slot.upstream_fd, slot.upstream_tls, slot.upstream_tx, slot.upstream_tls_tx,
+        slot.upstream_fd, slot.upstream_tls, app_tx,
+        w.tls_bufs[ti].tx, slot.upstream_tls_wire_pending, w.io_scratch[..],
     );
 }
 
-fn pump_plain_side_rx(fd: i64, app_rx: u8[..16384]&, eof_flag: bool&) -> bool {
+fn pump_plain_side_rx(
+    fd:       i64,
+    app_rx:   u8[..16384]&,
+    eof_flag: bool&,
+    scratch:  u8[:],
+) -> bool {
     let space = app_rx.cap - app_rx.len;
     if space <= 0 || eof_flag {
         return true;
     }
-    var scratch: u8[8192] = [0; 8192];
-    let want = min(space, dataplane::CONN_WIRE_IO_CHUNK);
+    let want = min(min(space, dataplane::CONN_WIRE_IO_CHUNK), scratch.len);
     guard want > 0 && want <= scratch.len else { return true; }
     let n = net::tcp_recv_nonblocking_slice(fd, scratch[..want]);
     if n > 0 {
@@ -392,16 +472,16 @@ fn read_tls_app_into_rx(
     app_rx:   u8[..16384]&,
     eof_flag: bool&,
     more_in:  bool&,
+    scratch:  u8[:],
 ) -> bool {
     more_in = false;
-    var scratch: u8[8192] = [0; 8192];
     for _ in 8 {
         let plain_space = app_rx.cap - app_rx.len;
         if plain_space <= 0 {
             more_in = true;
             return true;
         }
-        let want = min(plain_space, dataplane::CONN_WIRE_IO_CHUNK);
+        let want = min(min(plain_space, dataplane::CONN_WIRE_IO_CHUNK), scratch.len);
         guard want > 0 && want <= scratch.len else {
             more_in = true;
             return true;
@@ -426,25 +506,33 @@ fn read_tls_app_into_rx(
 }
 
 fn pump_tls_feed_loop(
-    fd:          i64,
-    ep:          tls::TlsEndpoint&,
-    tls_rx:      u8[..16384]&,
-    eof_flag:    bool&,
-    out_stalled: bool&,
+    fd:           i64,
+    ep:           tls::TlsEndpoint&,
+    tls_rx:       u8[..16384]&,
+    eof_flag:     bool&,
+    out_stalled:  bool&,
+    wire_pending: bool&,
+    scratch:      u8[:],
 ) -> bool {
     out_stalled = false;
     for _ in 4 {
+        let before_rx = tls_rx.len;
         if tls_rx.len < tls_rx.cap && !eof_flag {
-            guard pump_plain_side_rx(fd, tls_rx, eof_flag) else { return false; };
+            guard pump_plain_side_rx(fd, tls_rx, eof_flag, scratch) else { return false; };
         }
         guard tls_rx.len > 0 else { return true; };
+        let got_new = tls_rx.len - before_rx;
         let fed, fst = tls::tls_endpoint_feed_wire(ep, tls_rx[..]);
         if fed > 0 {
             tls_rx.compact_wire_buffer(fed);
+            wire_pending = true;
         }
         guard is_tls_rx_recoverable(fst) else { return false; };
         if fed == 0 {
             out_stalled = true;
+            return true;
+        }
+        if tls_rx.len == 0 && got_new < dataplane::CONN_WIRE_IO_CHUNK {
             return true;
         }
     }
@@ -460,15 +548,23 @@ fn pump_tls_established_rx(
     eof_flag:     bool&,
     feed_stalled: bool&,
     more_in:      bool&,
+    wire_pending: bool&,
+    scratch:      u8[:],
 ) -> bool {
     var drained = false;
     for pass in 4 {
         if pass > 0 {
-            guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag, feed_stalled) else { return false; };
-            guard drain_tls_to_wire_buf(ep, tls_tx) else { return false; };
+            guard pump_tls_feed_loop(
+                fd, ep, tls_rx, eof_flag, feed_stalled, wire_pending, scratch,
+            ) else {
+                return false;
+            };
+            if wire_pending {
+                guard drain_tls_to_wire_buf(ep, tls_tx, scratch, wire_pending) else { return false; };
+            }
         }
         let app_before = app_rx.len;
-        guard read_tls_app_into_rx(ep, app_rx, eof_flag, more_in) else { return false; };
+        guard read_tls_app_into_rx(ep, app_rx, eof_flag, more_in, scratch) else { return false; };
         drained = app_rx.len > app_before;
         if more_in || tls_rx.len == 0 || !drained || app_rx.len >= app_rx.cap {
             break;
@@ -485,44 +581,62 @@ fn pump_tls_established_rx(
 }
 
 fn pump_tls_side_rx(
-    fd:       i64,
-    ep:       tls::TlsEndpoint&,
-    app_rx:   u8[..16384]&,
-    tls_rx:   u8[..16384]&,
-    tls_tx:   u8[..20480]&,
-    eof_flag: bool&,
-    more_in:  bool&,
+    fd:           i64,
+    ep:           tls::TlsEndpoint&,
+    app_rx:       u8[..16384]&,
+    tls_rx:       u8[..16384]&,
+    tls_tx:       u8[..20480]&,
+    eof_flag:     bool&,
+    more_in:      bool&,
+    wire_pending: bool&,
+    scratch:      u8[:],
 ) -> bool {
     var feed_stalled = false;
-    guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag, feed_stalled) else { return false; };
-    guard drain_tls_to_wire_buf(ep, tls_tx) else { return false; };
+    guard pump_tls_feed_loop(fd, ep, tls_rx, eof_flag, feed_stalled, wire_pending, scratch) else {
+        return false;
+    };
+    if wire_pending {
+        guard drain_tls_to_wire_buf(ep, tls_tx, scratch, wire_pending) else { return false; };
+    }
     if !tls::tls_endpoint_is_established(ep) {
         more_in = tls_rx.len > 0 && !feed_stalled;
         return true;
     }
     return pump_tls_established_rx(
-        fd, ep, app_rx, tls_rx, tls_tx, eof_flag, feed_stalled, more_in,
+        fd, ep, app_rx, tls_rx, tls_tx, eof_flag, feed_stalled, more_in, wire_pending, scratch,
     );
 }
 
-fn pump_client_rx(slot: dataplane::ConnSlot&) -> bool {
+fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard ensure_conn_h1_buf(w, slot) else { return false; }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
     if !slot.has_client_tls {
-        return pump_plain_side_rx(slot.client_fd, slot.client_rx, slot.client_eof);
+        return pump_plain_side_rx(slot.client_fd, w.h1_bufs[bi].client_rx, slot.client_eof, w.io_scratch[..]);
     }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     return pump_tls_side_rx(
-        slot.client_fd, slot.client_tls, slot.client_rx,
-        slot.client_tls_rx, slot.client_tls_tx, slot.client_eof, slot.client_tls_more_in,
+        slot.client_fd, slot.client_tls, w.h1_bufs[bi].client_rx,
+        w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.client_eof,
+        slot.client_tls_more_in, slot.client_tls_wire_pending, w.io_scratch[..],
     );
 }
 
-fn pump_upstream_rx(slot: dataplane::ConnSlot&) -> bool {
+fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 else { return true; };
+    guard ensure_conn_h1_buf(w, slot) else { return false; }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
     if !slot.has_upstream_tls {
-        return pump_plain_side_rx(slot.upstream_fd, slot.upstream_rx, slot.upstream_eof);
+        return pump_plain_side_rx(slot.upstream_fd, w.h1_bufs[bi].upstream_rx, slot.upstream_eof, w.io_scratch[..]);
     }
+    let ti = slot.upstream_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     return pump_tls_side_rx(
-        slot.upstream_fd, slot.upstream_tls, slot.upstream_rx,
-        slot.upstream_tls_rx, slot.upstream_tls_tx, slot.upstream_eof, slot.upstream_tls_more_in,
+        slot.upstream_fd, slot.upstream_tls, w.h1_bufs[bi].upstream_rx,
+        w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.upstream_eof,
+        slot.upstream_tls_more_in, slot.upstream_tls_wire_pending, w.io_scratch[..],
     );
 }
 
@@ -534,6 +648,30 @@ fn open_server_tls_for_slot(
     guard li >= 0 && li < snap.listeners.len else {
         return tls::TlsEndpoint { .. }, false;
     }
+    let lcfg .= snap.listeners[li];
+    if lcfg.sni_certs.len == 0 && !lcfg.acme_enabled && snap.sni.count == 0 &&
+        lcfg.tls.cert_file.len > 0 && lcfg.tls.key_file.len > 0 &&
+        file_exists(lcfg.tls.cert_file[..]) && file_exists(lcfg.tls.key_file[..]) &&
+        tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
+        var ncfg = tls::TlsBackendConfig {
+            kind:                   tls::TlsBackendKind.SystemOpenSsl,
+            min_version:            tls::TlsMinVersion.Tls13,
+            is_server:              true,
+            defer_sni_credentials:  false,
+            require_alpn_match:     true,
+            use_system_roots:       false,
+            enable_session_tickets: true,
+            ..
+        };
+        if ncfg.cert_pem_file.try_set(lcfg.tls.cert_file[..]) &&
+            ncfg.key_pem_file.try_set(lcfg.tls.key_file[..]) &&
+            encode_listener_alpn_wire(lcfg, ncfg.alpn_wire) {
+            let nep, nst = tls::tls_endpoint_open(ncfg);
+            if nst == tls::TlsBackendStatus.Ok {
+                return nep, true;
+            }
+        }
+    }
     var cfg = tls::TlsBackendConfig {
         kind:                   tls::TlsBackendKind.PureGoose,
         min_version:            tls::TlsMinVersion.Tls13,
@@ -544,7 +682,7 @@ fn open_server_tls_for_slot(
         enable_session_tickets: false,
         ..
     };
-    guard encode_listener_alpn_wire(snap.listeners[li], cfg.alpn_wire) else {
+    guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
         return tls::TlsEndpoint { .. }, false;
     }
     let ep, st = tls::tls_endpoint_open(cfg);
@@ -586,20 +724,30 @@ inline fn is_tls_handshake_eof_stalled(
     return eof_flag && tls_rx_len == 0 && !tls::tls_endpoint_is_established(ep);
 }
 
-fn slot_has_client_tx_pending(slot: const dataplane::ConnSlot&) -> bool {
-    if slot.client_tx.len > 0 {
+fn slot_has_client_tx_pending(
+    w:    const dataplane::WorkerRuntime&,
+    slot: const dataplane::ConnSlot&,
+) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_tx.len > 0 {
         return true;
     }
-    return slot.has_client_tls && (slot.client_tls_tx.len > 0 ||
-        tls::tls_endpoint_pending_wire(slot.client_tls) > 0);
+    return slot.has_client_tls && (
+        tls_side_tx_len(w, slot.client_tls_buf_idx) > 0 || slot.client_tls_wire_pending
+    );
 }
 
-fn slot_has_upstream_tx_pending(slot: const dataplane::ConnSlot&) -> bool {
-    if slot.upstream_tx.len > 0 {
+fn slot_has_upstream_tx_pending(
+    w:    const dataplane::WorkerRuntime&,
+    slot: const dataplane::ConnSlot&,
+) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].upstream_tx.len > 0 {
         return true;
     }
-    return slot.has_upstream_tls && (slot.upstream_tls_tx.len > 0 ||
-        tls::tls_endpoint_pending_wire(slot.upstream_tls) > 0);
+    return slot.has_upstream_tls && (
+        tls_side_tx_len(w, slot.upstream_tls_buf_idx) > 0 || slot.upstream_tls_wire_pending
+    );
 }
 
 inline fn stage_pumps_client_rx(stage: dataplane::ConnStage) -> bool {
@@ -617,29 +765,35 @@ inline fn stage_pumps_upstream_rx(stage: dataplane::ConnStage) -> bool {
 }
 
 fn tls_side_has_pending_local_work(
-    ep:        const tls::TlsEndpoint&,
-    app_rx:    const u8[..16384]&,
-    tls_tx:    const u8[..20480]&,
-    more_in:   bool,
-    rx_policy: dataplane::TlsRxPumpPolicy,
+    app_rx_has_room: bool,
+    tls_tx_len:      i64,
+    wire_pending:    bool,
+    more_in:         bool,
+    rx_policy:       dataplane::TlsRxPumpPolicy,
 ) -> bool {
-    if tls_tx.len == 0 && tls::tls_endpoint_pending_wire(ep) > 0 {
+    if tls_tx_len == 0 && wire_pending {
         return true;
     }
     guard rx_policy == dataplane::TlsRxPumpPolicy.PumpRxAllowed else { return false; };
-    return app_rx.len < app_rx.cap && more_in;
+    return app_rx_has_room && more_in;
 }
 
-fn slot_tls_has_pending_local_work(slot: const dataplane::ConnSlot&) -> bool {
+fn slot_tls_has_pending_local_work(
+    w:    const dataplane::WorkerRuntime&,
+    slot: const dataplane::ConnSlot&,
+) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    let has_buf = bi >= 0 && bi < w.h1_bufs.len;
     if slot.has_client_tls {
         let c_pol = if stage_pumps_client_rx(slot.stage) {
             dataplane::TlsRxPumpPolicy.PumpRxAllowed
         } else {
             dataplane::TlsRxPumpPolicy.PumpRxSkipped
         };
+        let c_room = !has_buf || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
         if tls_side_has_pending_local_work(
-            slot.client_tls, slot.client_rx, slot.client_tls_tx,
-            slot.client_tls_more_in, c_pol,
+            c_room, tls_side_tx_len(w, slot.client_tls_buf_idx),
+            slot.client_tls_wire_pending, slot.client_tls_more_in, c_pol,
         ) {
             return true;
         }
@@ -650,36 +804,49 @@ fn slot_tls_has_pending_local_work(slot: const dataplane::ConnSlot&) -> bool {
     } else {
         dataplane::TlsRxPumpPolicy.PumpRxSkipped
     };
+    let u_room = !has_buf || w.h1_bufs[bi].upstream_rx.len < w.h1_bufs[bi].upstream_rx.cap;
     return tls_side_has_pending_local_work(
-        slot.upstream_tls, slot.upstream_rx, slot.upstream_tls_tx,
-        slot.upstream_tls_more_in, u_pol,
+        u_room, tls_side_tx_len(w, slot.upstream_tls_buf_idx),
+        slot.upstream_tls_wire_pending, slot.upstream_tls_more_in, u_pol,
     );
 }
 
-fn relay_buffers_have_local_work(slot: const dataplane::ConnSlot&, c_pending: bool) -> bool {
+fn relay_buffers_have_local_work(
+    w:         const dataplane::WorkerRuntime&,
+    slot:      const dataplane::ConnSlot&,
+    c_pending: bool,
+) -> bool {
     guard slot.stage == dataplane::ConnStage.RelayBody ||
         slot.stage == dataplane::ConnStage.WsTunnel else {
         return false;
     }
-    if proxy::relay_drain_to_upstream(slot.relay).len > 0 &&
-        slot.upstream_tx.len < slot.upstream_tx.cap {
-        return true;
-    }
-    if proxy::relay_drain_to_client(slot.relay).len > 0 &&
-        slot.client_tx.len < slot.client_tx.cap {
-        return true;
+    let bi = slot.h1_buf_idx as i64;
+    let has_buf = bi >= 0 && bi < w.h1_bufs.len;
+    let ri = slot.relay_buf_idx as i64;
+    let has_rel = ri >= 0 && ri < w.relay_bufs.len;
+    if has_rel {
+        let rel .= w.relay_bufs[ri];
+        let utx_room = !has_buf || w.h1_bufs[bi].upstream_tx.len < w.h1_bufs[bi].upstream_tx.cap;
+        if proxy::relay_drain_to_upstream(rel).len > 0 && utx_room {
+            return true;
+        }
+        let ctx_room = !has_buf || w.h1_bufs[bi].client_tx.len < w.h1_bufs[bi].client_tx.cap;
+        if proxy::relay_drain_to_client(rel).len > 0 && ctx_room {
+            return true;
+        }
     }
     guard slot.stage == dataplane::ConnStage.RelayBody && slot.resp_head_parsed else {
         return false;
     }
-    if slot.upstream_eof && slot.upstream_rx.len == 0 &&
-        slot.relay.resp_mode == proxy::StreamBodyMode.UntilEof &&
-        !slot.relay.resp_done {
+    let urx_empty = !has_buf || w.h1_bufs[bi].upstream_rx.len == 0;
+    let r_mode = if has_rel { w.relay_bufs[ri].resp_mode } else { slot.resp_mode };
+    let r_done = if has_rel { w.relay_bufs[ri].resp_done } else { slot.resp_done };
+    if slot.upstream_eof && urx_empty &&
+        r_mode == proxy::StreamBodyMode.UntilEof && !r_done {
         return true;
     }
-    return slot.relay.resp_done &&
-        proxy::relay_drain_to_client(slot.relay).len == 0 &&
-        !c_pending;
+    let u2c_empty = !has_rel || proxy::relay_drain_to_client(w.relay_bufs[ri]).len == 0;
+    return r_done && u2c_empty && !c_pending;
 }
 
 inline fn try_push_be_u16(out: u8[..16384]&, val: u16) -> bool {

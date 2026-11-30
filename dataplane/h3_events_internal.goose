@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -46,6 +46,25 @@ fn init_h3_stream_from_decision(
         w.free_h3_streams.push(s_idx);
         return -1, false;
     }
+    let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
+        proxy::StreamBodyMode.RawTunnel
+    } else {
+        proxy::StreamBodyMode.FixedLength
+    };
+    stream.relay.req_mode = req_mode;
+    stream.relay.resp_mode = proxy::StreamBodyMode.UntilEof;
+    stream.relay.req_remaining = if req_mode == proxy::StreamBodyMode.FixedLength {
+        max(req_head.content_length, 0)
+    } else {
+        0
+    };
+    stream.relay.resp_remaining = 0;
+    stream.relay.req_done = req_mode == proxy::StreamBodyMode.FixedLength && req_head.content_length <= 0;
+    stream.relay.resp_done = false;
+    stream.relay.c2u.buf.clear();
+    stream.relay.c2u.read_pos = 0;
+    stream.relay.u2c.buf.clear();
+    stream.relay.u2c.read_pos = 0;
     stream.h3_conn_slot = conn_slot;
     if ci < w.h3_conns.len {
         w.h3_conns[ci].active_streams += 1;
@@ -345,7 +364,8 @@ fn poll_one_h3_event(
         return false, H3EvPostAction { .. };
     }
     var ev = http3::H3EdgeEventView { .. };
-    guard http3::h3_edge_poll_event_view(w.h3_conns[conn_slot].h3_sess, ev) else {
+    let got_ev = http3::h3_edge_poll_event_view(w.h3_conns[conn_slot].h3_sess, ev);
+    guard got_ev else {
         return false, H3EvPostAction { .. };
     }
     return true, dispatch_h3_session_event(w, snap, dec, ep_slot, conn_slot, ev, now_ns);
@@ -589,7 +609,8 @@ fn poll_one_quic_event(
         return false, QuicEvPostAction { .. };
     }
     var ev = quic::QuicServerEvent { .. };
-    guard quic::quic_server_poll_event(w.h3_listeners[ep_slot].ep, ev) else {
+    let got_ev = quic::quic_server_poll_event(w.h3_listeners[ep_slot].ep, ev);
+    guard got_ev else {
         return false, QuicEvPostAction { .. };
     }
     match ev.kind {
