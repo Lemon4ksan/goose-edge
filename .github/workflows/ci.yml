@@ -151,7 +151,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            ext: ""
+          - os: macos-latest
+            target: macos-arm64
+            ext: ""
+          - os: windows-latest
+            target: windows-x64
+            ext: ".exe"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -232,6 +241,14 @@ jobs:
           goose build --offline -O2 ${CC_FLAG} cmd/goose-edge/main.goose -o "build/goose-edge${EXT}"
           "./build/goose-edge${EXT}" --help
           "./build/goose-edge${EXT}" --check-config --config config.example.json
+
+      - name: Upload goose-edge binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: goose-edge-${{ matrix.target }}
+          path: build/goose-edge${{ matrix.ext }}
+          retention-days: 14
+          if-no-files-found: error
 
       - name: External consumer library smoke test (check and AOT)
         shell: bash
