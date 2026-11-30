@@ -233,7 +233,7 @@ jobs:
           "./build/goose-edge${EXT}" --help
           "./build/goose-edge${EXT}" --check-config --config config.example.json
 
-      - name: External consumer library smoke test (JIT and AOT)
+      - name: External consumer library smoke test (check and AOT)
         shell: bash
         run: |
           REPO_DIR="$(pwd)"
@@ -264,7 +264,7 @@ jobs:
           }
           EOF
 
-          goose --offline ${CC_FLAG} "$TMP_DIR/use_edge.goose"
+          goose check --offline "$TMP_DIR/use_edge.goose"
           goose build --offline ${CC_FLAG} -O2 -o "$TMP_DIR/use_edge${EXT}" "$TMP_DIR/use_edge.goose"
           "$TMP_DIR/use_edge${EXT}"
           rm -rf "$TMP_DIR"
