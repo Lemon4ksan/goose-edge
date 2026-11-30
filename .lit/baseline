@@ -187,7 +187,7 @@ dataplane/conn_io_internal.goose 764 dataplane_internal::stage_pumps_client_rx 1
 dataplane/conn_io_internal.goose 772 dataplane_internal::stage_pumps_upstream_rx 1.00 0 0.00
 dataplane/conn_io_internal.goose 786 dataplane_internal::tls_side_has_pending_local_work 16.00 0 0.00
 dataplane/conn_io_internal.goose 794 dataplane_internal::slot_tls_has_pending_local_work 319.00 3 0.00
-dataplane/conn_io_internal.goose 833 dataplane_internal::relay_buffers_have_local_work 801.00 5 0.00
+dataplane/conn_io_internal.goose 833 dataplane_internal::relay_buffers_have_local_work 926.00 7 0.00
 dataplane/conn_io_internal.goose 871 dataplane_internal::try_push_be_u16 1.00 0 0.00
 dataplane/conn_io_internal.goose 875 dataplane_internal::commit_retry_upstream_target 16.00 0 0.00
 dataplane/conn_relay_internal.goose 16 dataplane_internal::drain_relay_to_upstream_tx 151.00 0 0.00
@@ -295,10 +295,10 @@ dataplane/h2_relay_internal.goose 512 dataplane_internal::drain_relay_c2u_to_ups
 dataplane/h2_relay_internal.goose 535 dataplane_internal::pump_h2_stream_buffered_rx 36.00 0 0.00
 dataplane/h2_relay_internal.goose 545 dataplane_internal::flush_h2_req_body_and_io 144.00 0 0.00
 dataplane/h2_relay_internal.goose 586 dataplane_internal::finish_h2_stream_relay 36.00 0 0.00
-dataplane/h2_relay_internal.goose 631 dataplane_internal::try_direct_h2_fixed_resp_send 829.00 2 0.00
+dataplane/h2_relay_internal.goose 631 dataplane_internal::try_direct_h2_fixed_resp_send 904.00 2 0.00
 dataplane/h2_relay_internal.goose 691 dataplane_internal::spill_scratch_to_h2_stream_rx 16.00 0 0.00
 dataplane/h2_relay_internal.goose 705 dataplane_internal::fail_h2_stream_after_drain 4.00 0 0.00
-dataplane/h2_relay_internal.goose 723 dataplane_internal::send_h2_fast_scratch_body 214.00 0 0.00
+dataplane/h2_relay_internal.goose 723 dataplane_internal::send_h2_fast_scratch_body 264.00 1 0.00
 dataplane/h2_relay_internal.goose 762 dataplane_internal::try_fast_h2_scratch_rx_and_send 916.00 1 0.00
 dataplane/h2_relay_internal.goose 887 dataplane_internal::pump_h2_relay_resp_phase 324.00 0 0.00
 dataplane/h2_relay_internal.goose 935 dataplane_internal::step_h2_stream_relay_body 289.00 0 0.00
@@ -473,7 +473,7 @@ dataplane/http1_parse_internal.goose 152 dataplane_internal::validate_h1_framing
 dataplane/http1_parse_internal.goose 178 dataplane_internal::header_val_has_ws_token 36.00 0 0.00
 dataplane/http1_parse_internal.goose 188 dataplane_internal::is_h1_websocket_upgrade 234.00 0 0.00
 dataplane/http1_parse_internal.goose 230 dataplane_internal::is_valid_h1_method_token 9.00 0 0.00
-dataplane/http1_parse_internal.goose 243 dataplane_internal::parse_h1_request_line_into 504.00 3 0.00
+dataplane/http1_parse_internal.goose 243 dataplane_internal::parse_h1_request_line_into 529.00 3 0.00
 dataplane/http1_parse_internal.goose 275 dataplane_internal::parse_h1_head_into 84.00 0 0.00
 dataplane/http1_parse_internal.goose 290 dataplane_internal::commit_parsed_h1_head 49.00 0 0.00
 dataplane/http2_frontend.goose 10 dataplane::h2_conn_has_active_streams 4.00 0 0.00
