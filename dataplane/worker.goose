@@ -243,6 +243,45 @@ fn calc_effective_poll_timeout_ms(
     return max(min_ms, 0);
 }
 
+fn finish_h2_ready_conn_step(w: WorkerRuntime&, cidx: i32) {
+    let slot_i = cidx as i64;
+    guard slot_i >= 0 && slot_i < w.conns.len && w.conns[slot_i].in_use else { return; }
+    dataplane_internal::note_h2_conn_deadlines(w, cidx);
+    if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[slot_i]) {
+        dataplane_internal::enqueue_next_ready_conn(w, cidx);
+    }
+}
+
+fn step_one_ready_conn(
+    w:      WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    dec:    CoreDecision&,
+    cidx:   i32,
+    now_ns: u64,
+) -> i64 {
+    let slot_i = cidx as i64;
+    guard slot_i >= 0 && slot_i < w.conns.len else { return 0; }
+    w.conns[slot_i].in_ready_queue = false;
+    guard w.conns[slot_i].in_use else { return 0; }
+    if w.conns[slot_i].stage == ConnStage.H2Multiplex {
+        dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+        finish_h2_ready_conn_step(w, cidx);
+        return 1;
+    }
+    dataplane_internal::step_conn_slot(w, snap, dec, cidx, now_ns);
+    guard slot_i < w.conns.len && w.conns[slot_i].in_use else { return 1; }
+    if w.conns[slot_i].stage == ConnStage.H2Multiplex {
+        dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
+        finish_h2_ready_conn_step(w, cidx);
+        return 1;
+    }
+    dataplane_internal::note_worker_deadline(w, w.conns[slot_i].deadline_ns);
+    if conn_slot_has_pending_local_work(w, w.conns[slot_i]) {
+        dataplane_internal::enqueue_next_ready_conn(w, cidx);
+    }
+    return 1;
+}
+
 // Advances all ready or timed-out connections once and updates epoll registrations.
 // Returns the number of connection slots processed during this tick.
 fn worker_step_once(
@@ -279,39 +318,7 @@ fn worker_step_once(
     let ready_cnt = w.ready_conns.len;
     for ri in ready_cnt {
         guard ri < w.ready_conns.len else { break; }
-        let cidx = w.ready_conns[ri];
-        let ci: i64 = cidx;
-        guard ci >= 0 && ci < w.conns.len else { continue; }
-        w.conns[ci].in_ready_queue = false;
-        guard w.conns[ci].in_use else { continue; }
-        if w.conns[ci].stage == ConnStage.H2Multiplex {
-            dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
-            stepped += 1;
-            if ci < w.conns.len && w.conns[ci].in_use {
-                dataplane_internal::note_h2_conn_deadlines(w, cidx);
-                if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[ci]) {
-                    dataplane_internal::enqueue_next_ready_conn(w, cidx);
-                }
-            }
-            continue;
-        }
-        dataplane_internal::step_conn_slot(w, snap, dec, cidx, now_ns);
-        stepped += 1;
-        guard ci < w.conns.len && w.conns[ci].in_use else { continue; }
-        if w.conns[ci].stage == ConnStage.H2Multiplex {
-            dataplane_internal::step_h2_multiplex_conn(w, snap, dec, cidx, now_ns);
-            if ci < w.conns.len && w.conns[ci].in_use {
-                dataplane_internal::note_h2_conn_deadlines(w, cidx);
-                if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[ci]) {
-                    dataplane_internal::enqueue_next_ready_conn(w, cidx);
-                }
-            }
-            continue;
-        }
-        dataplane_internal::note_worker_deadline(w, w.conns[ci].deadline_ns);
-        if conn_slot_has_pending_local_work(w, w.conns[ci]) {
-            dataplane_internal::enqueue_next_ready_conn(w, cidx);
-        }
+        stepped += step_one_ready_conn(w, snap, dec, w.ready_conns[ri], now_ns);
     }
     w.ready_conns.clear();
     for ni in w.next_ready_conns.len {

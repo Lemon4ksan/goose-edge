@@ -267,12 +267,10 @@ fn step_h2_stream_upstream_tls(
         let rc = step_h2_stream_upstream_tls_iter(w, stream);
         if rc == 1 {
             stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-            stream.deadline_ns = dataplane_internal::calc_deadline_ns(
-                now_ns,
-                dataplane_internal::resolve_pool_timeout_ms(
-                    snap, stream, dataplane::PoolTimeoutKind.Write,
-                ),
+            let write_ms = dataplane_internal::resolve_pool_timeout_ms(
+                snap, stream, dataplane::PoolTimeoutKind.Write,
             );
+            stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
             return;
         }
         if rc == 0 { break; }

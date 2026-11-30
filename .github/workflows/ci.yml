@@ -1,0 +1,316 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      c_shims: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.c_shims == 'true' }}
+      goose: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.goose == 'true' }}
+      lit: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.lit == 'true' }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Filter file paths
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            c_shims:
+              - 'shim/**'
+              - '.github/workflows/ci.yml'
+            goose:
+              - '**/*.goose'
+              - 'shim/**'
+              - '*.build'
+              - 'config.example.json'
+              - '.github/workflows/ci.yml'
+            lit:
+              - '**/*.goose'
+              - 'shim/**'
+              - '*.build'
+              - '.lit/baseline'
+              - '.lit/sloc-baseline'
+              - '.github/workflows/ci.yml'
+
+  lint-and-invariants:
+    name: Lint, format, and invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ruff
+        run: |
+          pip install ruff
+
+      - name: Check SPDX Apache-2.0 headers
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import sys
+
+          missing = []
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if not p.is_file() or any(part in p.parts for part in (".git", "build", ".lit", "bench")):
+                  continue
+              if p.suffix in (".goose", ".c", ".h"):
+                  head = p.read_text(encoding="utf-8", errors="ignore")[:200]
+                  if "SPDX-License-Identifier: Apache-2.0" not in head:
+                      missing.append(p.as_posix())
+          if missing:
+              print("Missing SPDX-License-Identifier: Apache-2.0 header:")
+              for m in missing:
+                  print(f"  - {m}")
+              sys.exit(1)
+          print("SPDX Apache-2.0 header check passed.")
+          PY
+
+      - name: Run ruff and static invariant linter
+        run: |
+          ruff check scripts/
+          python3 scripts/lint_invariants.py --strict-examples
+
+      - name: Install Goose and verify formatting
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc curl ca-certificates
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-linux-x64.tar.gz | sudo tar -xz -C /opt
+          sudo ln -sf /opt/goose-v2026.4-linux-x64/goose /usr/local/bin/goose
+          goose format --check .
+
+      - name: Install goose-lit and enforce G-CRAP and SLOC ratchets
+        run: |
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/Lemon4ksan/goose-lit/releases/download/v0.1.0/goose-lit-v0.1.0-linux-x64.tar.gz | sudo tar -xz -C /usr/local/bin
+          sudo chmod +x /usr/local/bin/goose-lit
+          if [ -f ".lit/baseline" ]; then
+            goose-lit crap . --baseline .lit/baseline --delta 5.0
+          fi
+          if goose-lit sloc --help >/dev/null 2>&1 && [ -f ".lit/sloc-baseline" ]; then
+            goose-lit sloc . --baseline .lit/sloc-baseline --check-packing --check-smells --sloc-delta 0
+          fi
+
+  c-shims:
+    name: Compile C shims
+    needs: changes
+    if: needs.changes.outputs.c_shims == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang clang-format
+
+      - name: Verify C formatting with clang-format
+        run: |
+          clang-format --style=file:shim/.clang-format --dry-run --Werror shim/*.c
+
+      - name: Compile C shims with gcc
+        run: |
+          gcc -Wall -Wextra -Werror -c shim/edge_env.c
+          rm -f *.o
+
+      - name: Compile C shims with clang
+        run: |
+          clang -Wall -Wextra -Werror -c shim/edge_env.c
+          rm -f *.o
+
+  cross-platform:
+    name: Cross-platform (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.goose == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Goose toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc curl ca-certificates
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-linux-x64.tar.gz | sudo tar -xz -C /opt
+          sudo ln -sf /opt/goose-v2026.4-linux-x64/goose /usr/local/bin/goose
+
+      - name: Set up Goose toolchain (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            PKG="goose-v2026.4-macos-arm64"
+          else
+            PKG="goose-v2026.4-macos-x64"
+          fi
+          mkdir -p "$HOME/.local/goose"
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused "https://github.com/aardappel/goose/releases/download/v2026.4/${PKG}.tar.gz" | tar -xz -C "$HOME/.local/goose"
+          GOOSE_BIN="$(find "$HOME/.local/goose" -type f -name goose | head -n 1)"
+          chmod +x "$GOOSE_BIN"
+          echo "$(dirname "$GOOSE_BIN")" >> "$GITHUB_PATH"
+
+      - name: Set up Goose toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\msys64\ucrt64\bin\gcc.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\ucrt64\bin"
+          } elseif (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\mingw64\bin"
+          }
+          $zip = Join-Path $env:RUNNER_TEMP "goose-v2026.4-windows-x64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "goose-v2026.4"
+          curl.exe -sSL --retry 5 --retry-delay 2 --retry-connrefused -o $zip https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-windows-x64.zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bin = Get-ChildItem -Path $dst -Recurse -Filter "goose.exe" | Select-Object -First 1
+          if (-not $bin) { throw "goose.exe not found in release archive" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin.DirectoryName
+          Add-Content -Path $env:GITHUB_ENV -Value "GOOSE_CC=gcc"
+
+      - name: Compile C shim
+        shell: bash
+        run: |
+          CC_BIN="gcc"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            CC_BIN="clang"
+          fi
+          "$CC_BIN" -Wall -Wextra -Werror -c shim/edge_env.c -o edge_env_check.o
+          rm -f edge_env_check.o
+
+      - name: Typecheck workspace, library facade, and CLI entrypoint
+        shell: bash
+        run: |
+          goose check workspace.goose
+          goose check --offline edge.goose
+          goose check --offline cmd/goose-edge/main.goose
+
+      - name: Build goose-edge binary and verify CLI smoke checks
+        shell: bash
+        run: |
+          CC_FLAG="--cc gcc"
+          EXT=""
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            CC_FLAG="--cc clang"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          mkdir -p build
+          goose build --offline -O2 ${CC_FLAG} cmd/goose-edge/main.goose -o "build/goose-edge${EXT}"
+          "./build/goose-edge${EXT}" --help
+          "./build/goose-edge${EXT}" --check-config --config config.example.json
+
+      - name: External consumer library smoke test (JIT and AOT)
+        shell: bash
+        run: |
+          REPO_DIR="$(pwd)"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            REPO_DIR="$(pwd -W)"
+          fi
+          CC_FLAG="--cc gcc"
+          EXT=""
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            CC_FLAG="--cc clang"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          TMP_DIR="${RUNNER_TEMP:-/tmp}/edge_consumer_smoke"
+          rm -rf "$TMP_DIR"
+          mkdir -p "$TMP_DIR"
+
+          cat > "$TMP_DIR/use_edge.goose" <<EOF
+          import std;
+          import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+          import edge from "${REPO_DIR}";
+          fn main() {
+              var cfg = config::EdgeConfig { .. };
+              let raw = "{\"listeners\":[{\"name\":\"h\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8080,\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"p\",\"policy\":\"round_robin\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":3000,\"weight\":1}]}],\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}";
+              assert(config::parse_config_json(raw, cfg));
+              assert(config::validate_config(cfg));
+              print("EDGE_LIB_OK");
+          }
+          EOF
+
+          goose --offline ${CC_FLAG} "$TMP_DIR/use_edge.goose"
+          goose build --offline ${CC_FLAG} -O2 -o "$TMP_DIR/use_edge${EXT}" "$TMP_DIR/use_edge.goose"
+          "$TMP_DIR/use_edge${EXT}"
+          rm -rf "$TMP_DIR"
+
+  lit-verification:
+    name: Native Goose LIT verification
+    needs: changes
+    if: needs.changes.outputs.lit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up toolchain and Goose compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc curl ca-certificates
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-linux-x64.tar.gz | sudo tar -xz -C /opt
+          sudo ln -sf /opt/goose-v2026.4-linux-x64/goose /usr/local/bin/goose
+
+      - name: Fetch pinned packages and typecheck all entrypoints
+        run: |
+          goose check workspace.goose
+          goose check --offline edge.goose
+          goose check --offline cmd/goose-edge/main.goose
+          goose check --offline bench/edge_hotpath_bench.goose
+
+      - name: Build and run all 13 LIT suites
+        run: |
+          mkdir -p build
+          for t in \
+            verify_config \
+            verify_router \
+            verify_state_coordinator \
+            verify_control_api \
+            verify_proxy_core \
+            verify_control_tls_live \
+            verify_dataplane_live \
+            verify_dataplane_h2_live \
+            verify_dataplane_h3_live \
+            verify_acme_mgr \
+            verify_cluster_acme_and_node_id \
+            verify_goose_edge_e2e \
+            verify_tcp_stream_live; do
+            echo "=== Building and running tests/lit/${t}.goose ==="
+            goose build --offline -O0 --cc gcc "tests/lit/${t}.goose" -o "build/${t}"
+            "./build/${t}"
+          done

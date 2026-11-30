@@ -3,13 +3,14 @@
 [![Goose
 Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
-[![goose-wing](https://img.shields.io/badge/goose--wing-v0.2.0-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-wing/releases/tag/v0.2.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-edge/ci.yml?branch=main&style=flat-square)](https://github.com/Lemon4ksan/goose-edge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Lemon4ksan/goose-edge?style=flat-square)](https://github.com/Lemon4ksan/goose-edge/releases)
 [![Platform: Linux
-x64](https://img.shields.io/badge/platform-Linux%20x64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge)
+x64](https://img.shields.io/badge/platform-Linux%20x64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge/releases)
 [![Platform: macOS
-arm64](https://img.shields.io/badge/platform-macOS%20arm64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge)
+arm64](https://img.shields.io/badge/platform-macOS%20arm64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge/releases)
 [![Platform: Windows
-x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge)
+x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-edge/releases)
 
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 edge reverse proxy and
 load balancer written in the [Goose programming

@@ -242,9 +242,16 @@ fn finish_h3_stream_relay(
     let rings_empty = proxy::relay_drain_to_upstream(stream.relay).len == 0 &&
         proxy::relay_drain_to_client(stream.relay).len == 0;
     let can_pool = stream_can_pool_upstream_flags(
-        w, stream, stream.req_end_flushed && stream.req_body_bytes_queued == 0,
-        stream.relay.req_done, stream.relay.resp_done,
-        stream.upstream_rx.len == 0, stream.upstream_tx.len == 0, rings_empty,
+        w,
+        stream,
+        StreamPoolFlags {
+            req_body_empty: stream.req_end_flushed && stream.req_body_bytes_queued == 0,
+            req_done:       stream.relay.req_done,
+            resp_done:      stream.relay.resp_done,
+            urx_empty:      stream.upstream_rx.len == 0,
+            utx_empty:      stream.upstream_tx.len == 0,
+            rings_empty:    rings_empty,
+        },
     );
     let end_mode = if can_pool {
         dataplane::UpstreamEndMode.ReleaseToPool

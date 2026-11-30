@@ -1107,29 +1107,26 @@ fn try_acquire_pooled_upstream(
         }
         let matched = w.up_conns[ui].port == target.port &&
             w.up_conns[ui].host[..] == target.host[..];
-        if matched {
-            let last_i = w.idle_upstreams.len - 1;
-            if idx != last_i { w.idle_upstreams[idx] = w.idle_upstreams[last_i]; }
-            w.idle_upstreams.resize(last_i);
-            let fd = w.up_conns[ui].fd;
-            let age_ns = if now_ns >= idle_since {
-                core::sub_sat_u64(now_ns, idle_since)
-            } else {
-                0
-            };
-            if age_ns >= dataplane::WORKER_IDLE_UPSTREAM_PEEK_NS {
-                var peek_b: u8[1] = [0];
-                if net::tcp_recv_peek(fd, peek_b[..]) != -2 {
-                    close_pooled_upstream_slot(w, up_idx);
-                    idx -= 1;
-                    continue;
-                }
-            }
-            w.up_conns[ui].owner_kind = owner_kind;
-            w.up_conns[ui].owner_idx = owner_idx;
-            return fd, up_idx, true;
+        guard matched else {
+            idx -= 1;
+            continue;
         }
-        idx -= 1;
+        let last_i = w.idle_upstreams.len - 1;
+        if idx != last_i { w.idle_upstreams[idx] = w.idle_upstreams[last_i]; }
+        w.idle_upstreams.resize(last_i);
+        let fd = w.up_conns[ui].fd;
+        let age_ns = if now_ns >= idle_since { core::sub_sat_u64(now_ns, idle_since) } else { 0 };
+        if age_ns >= dataplane::WORKER_IDLE_UPSTREAM_PEEK_NS {
+            var peek_b: u8[1] = [0];
+            if net::tcp_recv_peek(fd, peek_b[..]) != -2 {
+                close_pooled_upstream_slot(w, up_idx);
+                idx -= 1;
+                continue;
+            }
+        }
+        w.up_conns[ui].owner_kind = owner_kind;
+        w.up_conns[ui].owner_idx = owner_idx;
+        return fd, up_idx, true;
     }
     return -1, -1, false;
 }

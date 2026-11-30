@@ -1,0 +1,47 @@
+name: "Bug Report"
+description: "File a bug report, proxy discrepancy, or regression in goose-edge"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in goose-edge.
+        Please provide sufficient detail for deterministic reproduction.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A concise description of what the bug is.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal JSON config, HTTP/2/3 trace, or testcase that reproduces the issue.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen according to protocol RFCs or documentation?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Logs
+      description: Paste compiler errors, access logs, or diagnostic output here.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS, Goose compiler version (`goose --version`), goose-edge commit, listener protocol (H1/H2/H3)."
+    validations:
+      required: true

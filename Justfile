@@ -73,6 +73,34 @@ build:
 sloc target=".":
     goose-lit sloc "{{ target }}" --smells
 
+# Enforce G-CRAP regression ratchet against .lit/baseline
+ratchet:
+    goose-lit crap . --baseline .lit/baseline --delta 5.0
+
+# Run static G-CRAP complexity radar
+crap target="." threshold="25.0":
+    goose-lit crap "{{ target }}" --threshold {{ threshold }}
+
+# Enforce unified G-CRAP gate on a file
+gate target max_gcrap="25":
+    goose-lit gate "{{ target }}" {{ max_gcrap }}
+
+# Enforce strict code clarity and anti-bloat invariants
+lint-invariants target="":
+    python scripts/lint_invariants.py {{ if target == "" { "--staged" } else { "--target-file " + target } }} --strict-examples
+
+# Configure git to use repository pre-commit hooks
+install-hooks:
+    git config core.hooksPath .githooks
+
+# Format C shims with clang-format
+c-fmt:
+    clang-format --style=file:shim/.clang-format -i shim/*.c
+
+# Verify C shim formatting with clang-format
+c-fmt-check:
+    clang-format --style=file:shim/.clang-format --dry-run --Werror shim/*.c
+
 # Enforce SLOC, anti-packing, and compiler-smell ratchet against .lit/sloc-baseline
 sloc-ratchet:
     goose-lit sloc . --baseline .lit/sloc-baseline --check-packing --check-smells --sloc-delta 0

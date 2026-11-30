@@ -235,6 +235,11 @@ inline fn is_valid_h1_method_token(m: const u8[:]) -> bool {
     return !m.eq_ascii_fold("CONNECT") && http::is_valid_header_name(m);
 }
 
+// Parses an HTTP/1.x request-line into `out_head` (RFC 9112 Section 3).
+//
+// Example:
+//   req_line = "GET /api/v1?x=1 HTTP/1.1"
+//   returns: true, out_head.method = "GET", out_head.uri = "/api/v1?x=1", out_head.is_http10 = false
 fn parse_h1_request_line_into(
     req_line: const u8[:],
     out_head: dataplane::ProxyRequestHead&,

@@ -1,0 +1,172 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Lemon4ksan
+
+# .githooks/pre-commit
+# Hardware complexity gate, style invariants, and format verification for goose-edge.
+
+# Enforce Linear Git History (block merge commits)
+if [ -f ".git/MERGE_HEAD" ]; then
+    echo "[pre-commit] ERROR: Merge commits are prohibited. Maintain a linear commit history via rebase or fast-forward."
+    exit 1
+fi
+
+# Find all staged .md files and check with goosemarklint if installed
+STAGED_MD_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\.md$' || true)
+GML_BIN="goosemarklint"
+if [ -f "tools/bin/goosemarklint.exe" ]; then
+    GML_BIN="tools/bin/goosemarklint.exe"
+elif [ -f "tools/bin/goosemarklint" ]; then
+    GML_BIN="tools/bin/goosemarklint"
+fi
+if [ -n "$STAGED_MD_FILES" ] && { [ -f "$GML_BIN" ] || command -v "$GML_BIN" >/dev/null 2>&1; }; then
+    echo "[pre-commit] Checking Markdown files with goosemarklint..."
+    if ! "$GML_BIN" check $STAGED_MD_FILES; then
+        exit 1
+    fi
+    if ! "$GML_BIN" fmt --check $STAGED_MD_FILES; then
+        echo "[pre-commit] ERROR: Markdown formatting check failed. Run: goosemarklint fmt ."
+        exit 1
+    fi
+fi
+
+# Find all staged C shim files and check with clang-format if installed
+STAGED_C_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep -E '^shim/.*\.[ch]$' || true)
+if [ -n "$STAGED_C_FILES" ] && command -v clang-format >/dev/null 2>&1 && [ -f "shim/.clang-format" ]; then
+    echo "[pre-commit] Checking C formatting with clang-format..."
+    if ! clang-format --style=file:shim/.clang-format --dry-run --Werror $STAGED_C_FILES; then
+        echo "[pre-commit] ERROR: C formatting check failed. Run: just c-fmt"
+        exit 1
+    fi
+fi
+
+# Find all staged .goose files
+STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\.goose$' || true)
+
+if [ -z "$STAGED_FILES" ]; then
+    exit 0
+fi
+
+# Enforce code clarity, formatting geometry, anti-aliasing, and parser contracts
+PYTHON_BIN="python"
+if ! command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+fi
+
+if command -v "$PYTHON_BIN" >/dev/null 2>&1 && [ -f "scripts/lint_invariants.py" ]; then
+    echo "[pre-commit] Checking code clarity, geometry, and anti-aliasing invariants..."
+    if ! "$PYTHON_BIN" scripts/lint_invariants.py --staged --strict-examples; then
+        exit 1
+    fi
+fi
+
+echo "[pre-commit] Checking formatting on staged .goose files..."
+for file in $STAGED_FILES; do
+    if [ -f "$file" ]; then
+        if ! goose format --check "$file" >/dev/null 2>&1; then
+            echo "[pre-commit] ERROR: Formatting check failed for $file"
+            echo "[pre-commit] Run: goose format $file"
+            exit 1
+        fi
+    fi
+done
+
+echo "[pre-commit] Running typecheck..."
+for entry in workspace.goose edge.goose cmd/goose-edge/main.goose; do
+    if [ -f "$entry" ]; then
+        if ! goose check --offline "$entry" >/dev/null 2>&1; then
+            echo "[pre-commit] ERROR: Typecheck failed for $entry"
+            goose check --offline "$entry"
+            exit 1
+        fi
+    fi
+done
+
+for file in $STAGED_FILES; do
+    case "$file" in
+        tests/*.goose|tests/*/*.goose)
+            if [ -f "$file" ]; then
+                if ! goose check --offline "$file" >/dev/null 2>&1; then
+                    echo "[pre-commit] ERROR: Typecheck failed for $file"
+                    goose check --offline "$file"
+                    exit 1
+                fi
+            fi
+            ;;
+    esac
+done
+
+LIT_BIN="goose-lit"
+if ! command -v "$LIT_BIN" >/dev/null 2>&1; then
+    if [ -f "../goose-lit/bin/goose-lit.exe" ]; then
+        LIT_BIN="../goose-lit/bin/goose-lit.exe"
+    elif [ -f "../goose-lit/bin/goose-lit" ]; then
+        LIT_BIN="../goose-lit/bin/goose-lit"
+    elif [ -f "bin/goose-lit.exe" ]; then
+        LIT_BIN="bin/goose-lit.exe"
+    elif [ -f "bin/goose-lit" ]; then
+        LIT_BIN="bin/goose-lit"
+    fi
+fi
+
+BASELINE_FILE=".lit/baseline"
+
+if [ -f "$LIT_BIN" ] || command -v "$LIT_BIN" >/dev/null 2>&1; then
+    echo "[pre-commit] Enforcing G-CRAP complexity gate..."
+    GATE_FILES=""
+    for file in $STAGED_FILES; do
+        case "$file" in
+            tests/*|bench/*)
+                continue
+                ;;
+            *)
+                if [ -f "$file" ]; then
+                    GATE_FILES="$GATE_FILES $file"
+                fi
+                ;;
+        esac
+    done
+
+    if [ -n "$GATE_FILES" ]; then
+        if ! $LIT_BIN gate $GATE_FILES 25 >/dev/null 2>&1; then
+            $LIT_BIN gate $GATE_FILES 25
+            echo "[pre-commit] GATE REJECTED: staged files exceed G-CRAP ceiling or contain bounds safety violations."
+            exit 1
+        fi
+    fi
+
+    if [ -f "$BASELINE_FILE" ]; then
+        echo "[pre-commit] Evaluating G-CRAP ratchet against baseline..."
+        $LIT_BIN crap . --baseline "$BASELINE_FILE" --delta 5.0 >/dev/null 2>&1
+        RC=$?
+        if [ $RC -ne 0 ]; then
+            echo "[pre-commit] RATCHET GATE REJECTED: Safety regressions or unproven bce:keep detected."
+            $LIT_BIN crap . --baseline "$BASELINE_FILE" --delta 5.0
+            exit 1
+        fi
+    fi
+
+    if $LIT_BIN sloc --help >/dev/null 2>&1; then
+        if [ -n "$GATE_FILES" ]; then
+            echo "[pre-commit] Checking staged files for SLOC line-packing..."
+            if ! $LIT_BIN sloc $GATE_FILES --check-packing --max-packing 1.35 --no-baseline >/dev/null 2>&1; then
+                $LIT_BIN sloc $GATE_FILES --check-packing --max-packing 1.35 --no-baseline
+                echo "[pre-commit] SLOC PACKING REJECTED: staged files exceed max statements/SLOC ratio."
+                exit 1
+            fi
+        fi
+
+        SLOC_BASELINE_FILE=".lit/sloc-baseline"
+        if [ -f "$SLOC_BASELINE_FILE" ]; then
+            echo "[pre-commit] Evaluating SLOC & compiler-smell ratchet against baseline..."
+            if ! $LIT_BIN sloc . --baseline "$SLOC_BASELINE_FILE" --check-packing --check-smells --sloc-delta 0 >/dev/null 2>&1; then
+                $LIT_BIN sloc . --baseline "$SLOC_BASELINE_FILE" --check-packing --check-smells --sloc-delta 0
+                echo "[pre-commit] SLOC RATCHET REJECTED: shipping SLOC, packing, or compiler smells regressed."
+                exit 1
+            fi
+        fi
+    fi
+fi
+
+echo "[pre-commit] All invariants and complexity gates passed."
+exit 0

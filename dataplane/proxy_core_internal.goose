@@ -465,6 +465,92 @@ inline fn is_fast_up_head_complex_header(hn: const u8[:]) -> bool {
         (hn.len == 19 && hn.eq_ascii_fold("proxy-authorization"));
 }
 
+fn validate_fast_up_head_entries(
+    head:         const dataplane::ProxyRequestHead&,
+    host_ent_idx: i64&,
+) -> bool {
+    host_ent_idx = -1;
+    for ei in head.headers.entries.len {
+        let ent .= head.headers.entries[ei];
+        let hn = http::entry_name(head.headers, ent);
+        let hv = http::entry_value(head.headers, ent);
+        guard http::is_valid_header_name(hn) && http::is_valid_header_value(hv) else {
+            return false;
+        }
+        if hn.len == 10 && hn.eq_ascii_fold("connection") {
+            let tv = hv.trim_lws();
+            guard tv.eq_ascii_fold("keep-alive") || tv.eq_ascii_fold("close") else {
+                return false;
+            }
+            continue;
+        }
+        if hn.len == 4 && hn.eq_ascii_fold("host") {
+            let th = hv.trim_lws();
+            guard host_ent_idx < 0 && th.len > 0 && wire::is_valid_h1_host_value(th) else {
+                return false;
+            }
+            host_ent_idx = ei;
+            continue;
+        }
+        if is_fast_up_head_complex_header(hn) {
+            return false;
+        }
+    }
+    if host_ent_idx < 0 {
+        let hh = head.host[..].trim_lws();
+        guard hh.len > 0 && wire::is_valid_h1_host_value(hh) else { return false; }
+    }
+    return true;
+}
+
+inline fn append_fast_up_head_trailers(
+    cfg:          const proxy::Config&,
+    head:         const dataplane::ProxyRequestHead&,
+    host_ent_idx: i64,
+    host_buf:     const u8[:],
+    client_ip:    const u8[:],
+    eff_scheme:   const u8[:],
+    out_wire:     u8[>..]&,
+) {
+    if cfg.preserve_host && host_ent_idx < 0 {
+        out_wire.append("Host: ");
+        out_wire.append(head.host[..].trim_lws());
+        out_wire.append("\r\n");
+    } else if !cfg.preserve_host && host_buf.len > 0 {
+        out_wire.append("Host: ");
+        out_wire.append(host_buf);
+        out_wire.append("\r\n");
+    }
+    if client_ip.len > 0 {
+        out_wire.append("X-Forwarded-For: ");
+        out_wire.append(client_ip);
+        out_wire.append("\r\n");
+    }
+    if eff_scheme.len > 0 {
+        out_wire.append("X-Forwarded-Proto: ");
+        out_wire.append(eff_scheme);
+        out_wire.append("\r\n");
+    }
+    if !cfg.preserve_host {
+        let xfh = if host_ent_idx >= 0 && host_ent_idx < head.headers.entries.len {
+            http::entry_value(head.headers, head.headers.entries[host_ent_idx]).trim_lws()
+        } else {
+            head.host[..].trim_lws()
+        };
+        if xfh.len > 0 {
+            out_wire.append("X-Forwarded-Host: ");
+            out_wire.append(xfh);
+            out_wire.append("\r\n");
+        }
+    }
+    if cfg.via_pseudonym.len > 0 {
+        out_wire.append("Via: 1.1 ");
+        out_wire.append(cfg.via_pseudonym[..]);
+        out_wire.append("\r\n");
+    }
+    out_wire.append("\r\n");
+}
+
 // Fast single-pass HTTP/1.1 upstream request serializer for clean GET/HEAD requests,
 // avoiding the 10-20 KiB stack HeaderMap allocation on the hot path.
 fn try_fast_serialize_upstream_head(
@@ -499,36 +585,7 @@ fn try_fast_serialize_upstream_head(
     }
 
     var host_ent_idx: i64 = -1;
-    for ei in head.headers.entries.len {
-        let ent .= head.headers.entries[ei];
-        let hn = http::entry_name(head.headers, ent);
-        let hv = http::entry_value(head.headers, ent);
-        guard http::is_valid_header_name(hn) && http::is_valid_header_value(hv) else {
-            return false;
-        }
-        if hn.len == 10 && hn.eq_ascii_fold("connection") {
-            let tv = hv.trim_lws();
-            guard tv.eq_ascii_fold("keep-alive") || tv.eq_ascii_fold("close") else {
-                return false;
-            }
-            continue;
-        }
-        if hn.len == 4 && hn.eq_ascii_fold("host") {
-            let th = hv.trim_lws();
-            guard host_ent_idx < 0 && th.len > 0 && wire::is_valid_h1_host_value(th) else {
-                return false;
-            }
-            host_ent_idx = ei;
-            continue;
-        }
-        if is_fast_up_head_complex_header(hn) {
-            return false;
-        }
-    }
-    if host_ent_idx < 0 {
-        let hh = head.host[..].trim_lws();
-        guard hh.len > 0 && wire::is_valid_h1_host_value(hh) else { return false; }
-    }
+    guard validate_fast_up_head_entries(head, host_ent_idx) else { return false; }
     var host_buf: u8[..160] = [];
     if !cfg.preserve_host {
         guard proxy_internal::format_upstream_authority(
@@ -552,43 +609,7 @@ fn try_fast_serialize_upstream_head(
         out_wire.append(http::entry_value(head.headers, ent));
         out_wire.append("\r\n");
     }
-    if cfg.preserve_host && host_ent_idx < 0 {
-        out_wire.append("Host: ");
-        out_wire.append(head.host[..].trim_lws());
-        out_wire.append("\r\n");
-    } else if !cfg.preserve_host && host_buf.len > 0 {
-        out_wire.append("Host: ");
-        out_wire.append(host_buf[..]);
-        out_wire.append("\r\n");
-    }
-    if client_ip.len > 0 {
-        out_wire.append("X-Forwarded-For: ");
-        out_wire.append(client_ip);
-        out_wire.append("\r\n");
-    }
-    if eff_scheme.len > 0 {
-        out_wire.append("X-Forwarded-Proto: ");
-        out_wire.append(eff_scheme);
-        out_wire.append("\r\n");
-    }
-    if !cfg.preserve_host {
-        let xfh = if host_ent_idx >= 0 && host_ent_idx < head.headers.entries.len {
-            http::entry_value(head.headers, head.headers.entries[host_ent_idx]).trim_lws()
-        } else {
-            head.host[..].trim_lws()
-        };
-        if xfh.len > 0 {
-            out_wire.append("X-Forwarded-Host: ");
-            out_wire.append(xfh);
-            out_wire.append("\r\n");
-        }
-    }
-    if cfg.via_pseudonym.len > 0 {
-        out_wire.append("Via: 1.1 ");
-        out_wire.append(cfg.via_pseudonym[..]);
-        out_wire.append("\r\n");
-    }
-    out_wire.append("\r\n");
+    append_fast_up_head_trailers(cfg, head, host_ent_idx, host_buf[..], client_ip, eff_scheme, out_wire);
     return true;
 }
 

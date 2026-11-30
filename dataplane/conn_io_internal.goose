@@ -154,6 +154,32 @@ inline fn append_h1_status_line_fast(status_code: i32, out: u8[..16384]&) -> boo
         out.try_append("\r\n");
 }
 
+struct FramedHeadPresence {
+    has_server: bool = false,
+    has_date:   bool = false,
+    has_cl:     bool = false,
+    has_conn:   bool = false,
+    has_altsvc: bool = false,
+}
+
+// Checks whether upstream response headers already define standard proxy headers.
+//
+// Example:
+//   hdrs = { "Server": "app", "Content-Length": "12" }
+//   returns: FramedHeadPresence { has_server: true, has_cl: true, .. }
+inline fn scan_framed_head_presence(hdrs: const http::HeaderMap&) -> FramedHeadPresence {
+    var p = FramedHeadPresence { .. };
+    for &ent in hdrs.entries {
+        let hn = http::entry_name(hdrs, ent);
+        if hn.len == 4 && hn.eq_ascii_fold("date") { p.has_date = true; }
+        else if hn.len == 6 && hn.eq_ascii_fold("server") { p.has_server = true; }
+        else if hn.len == 7 && hn.eq_ascii_fold("alt-svc") { p.has_altsvc = true; }
+        else if hn.len == 10 && hn.eq_ascii_fold("connection") { p.has_conn = true; }
+        else if hn.len == 14 && hn.eq_ascii_fold("content-length") { p.has_cl = true; }
+    }
+    return p;
+}
+
 fn serialize_framed_proxy_head(
     up_res:      const proxy::UpstreamHeadResult&,
     req_head:    const dataplane::ProxyRequestHead&,
@@ -166,30 +192,18 @@ fn serialize_framed_proxy_head(
     let is_head = req_head.method[..].eq_ascii_fold("HEAD");
     let emit_chunked = up_res.is_chunked && !is_head && !is_empty;
     let hdrs .= up_res.headers;
-    var has_server = false;
-    var has_date = false;
-    var has_cl = false;
-    var has_conn = false;
-    var has_altsvc = false;
-    for &ent in hdrs.entries {
-        let hn = http::entry_name(hdrs, ent);
-        if hn.len == 4 && hn.eq_ascii_fold("date") { has_date = true; }
-        else if hn.len == 6 && hn.eq_ascii_fold("server") { has_server = true; }
-        else if hn.len == 7 && hn.eq_ascii_fold("alt-svc") { has_altsvc = true; }
-        else if hn.len == 10 && hn.eq_ascii_fold("connection") { has_conn = true; }
-        else if hn.len == 14 && hn.eq_ascii_fold("content-length") { has_cl = true; }
-    }
+    let pres = scan_framed_head_presence(hdrs);
 
     guard append_h1_status_line_fast(up_res.status_code, out) else { return false; }
-    if !has_server {
+    if !pres.has_server {
         guard out.try_append("Server: ") && out.try_append(eff_via) && out.try_append("\r\n") else {
             return false;
         }
     }
-    if !has_date {
+    if !pres.has_date {
         guard out.try_append(server::get_cached_http_date_header(0)) else { return false; }
     }
-    if !is_empty && !emit_chunked && !has_cl {
+    if !is_empty && !emit_chunked && !pres.has_cl {
         let eff_len = if up_res.content_length >= 0 { up_res.content_length } else { 0 };
         guard out.try_append("Content-Length: ") &&
             core::sub_sat_i64(out.cap, out.len) >= 24 else {
@@ -210,12 +224,12 @@ fn serialize_framed_proxy_head(
         guard out.try_append("Transfer-Encoding: chunked\r\n") else { return false; }
     }
     if up_res.is_upgrade_101 {
-        return if has_conn { out.try_append("\r\n") } else { out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE) };
+        return if pres.has_conn { out.try_append("\r\n") } else { out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE) };
     }
     guard out.try_append("Via: 1.1 ") && out.try_append(eff_via) && out.try_append("\r\n") else {
         return false;
     }
-    if altsvc_val.len > 0 && !has_altsvc {
+    if altsvc_val.len > 0 && !pres.has_altsvc {
         guard out.try_append("Alt-Svc: ") && out.try_append(altsvc_val) && out.try_append("\r\n") else {
             return false;
         }
@@ -223,10 +237,7 @@ fn serialize_framed_proxy_head(
     if conn_policy == dataplane::ClientConnPolicy.Close {
         return out.try_append("Connection: close\r\n\r\n");
     }
-    if !has_conn {
-        return out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE);
-    }
-    return out.try_append("\r\n");
+    return if !pres.has_conn { out.try_append(rfc::HTTP1_CONN_KEEP_ALIVE) } else { out.try_append("\r\n") };
 }
 
 // Serializes an HTTP/1.1 response head from parsed upstream headers for the client.
@@ -764,18 +775,20 @@ inline fn stage_pumps_upstream_rx(stage: dataplane::ConnStage) -> bool {
         stage == dataplane::ConnStage.WsTunnel;
 }
 
-fn tls_side_has_pending_local_work(
-    app_rx_has_room: bool,
-    tls_tx_len:      i64,
-    wire_pending:    bool,
-    more_in:         bool,
-    rx_policy:       dataplane::TlsRxPumpPolicy,
-) -> bool {
-    if tls_tx_len == 0 && wire_pending {
+struct TlsLocalWorkProbe {
+    app_rx_has_room: bool                       = false,
+    tls_tx_len:      i64                        = 0,
+    wire_pending:    bool                       = false,
+    more_in:         bool                       = false,
+    rx_policy:       dataplane::TlsRxPumpPolicy = dataplane::TlsRxPumpPolicy.PumpRxSkipped,
+}
+
+fn tls_side_has_pending_local_work(probe: TlsLocalWorkProbe) -> bool {
+    if probe.tls_tx_len == 0 && probe.wire_pending {
         return true;
     }
-    guard rx_policy == dataplane::TlsRxPumpPolicy.PumpRxAllowed else { return false; };
-    return app_rx_has_room && more_in;
+    guard probe.rx_policy == dataplane::TlsRxPumpPolicy.PumpRxAllowed else { return false; };
+    return probe.app_rx_has_room && probe.more_in;
 }
 
 fn slot_tls_has_pending_local_work(
@@ -791,10 +804,13 @@ fn slot_tls_has_pending_local_work(
             dataplane::TlsRxPumpPolicy.PumpRxSkipped
         };
         let c_room = !has_buf || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
-        if tls_side_has_pending_local_work(
-            c_room, tls_side_tx_len(w, slot.client_tls_buf_idx),
-            slot.client_tls_wire_pending, slot.client_tls_more_in, c_pol,
-        ) {
+        if tls_side_has_pending_local_work(TlsLocalWorkProbe {
+            app_rx_has_room: c_room,
+            tls_tx_len:      tls_side_tx_len(w, slot.client_tls_buf_idx),
+            wire_pending:    slot.client_tls_wire_pending,
+            more_in:         slot.client_tls_more_in,
+            rx_policy:       c_pol,
+        }) {
             return true;
         }
     }
@@ -805,10 +821,13 @@ fn slot_tls_has_pending_local_work(
         dataplane::TlsRxPumpPolicy.PumpRxSkipped
     };
     let u_room = !has_buf || w.h1_bufs[bi].upstream_rx.len < w.h1_bufs[bi].upstream_rx.cap;
-    return tls_side_has_pending_local_work(
-        u_room, tls_side_tx_len(w, slot.upstream_tls_buf_idx),
-        slot.upstream_tls_wire_pending, slot.upstream_tls_more_in, u_pol,
-    );
+    return tls_side_has_pending_local_work(TlsLocalWorkProbe {
+        app_rx_has_room: u_room,
+        tls_tx_len:      tls_side_tx_len(w, slot.upstream_tls_buf_idx),
+        wire_pending:    slot.upstream_tls_wire_pending,
+        more_in:         slot.upstream_tls_more_in,
+        rx_policy:       u_pol,
+    });
 }
 
 fn relay_buffers_have_local_work(

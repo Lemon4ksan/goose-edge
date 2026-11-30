@@ -526,30 +526,34 @@ fn apply_stream_resp_body_framing_common<S>(
     stream.upstream_keep_alive = false;
 }
 
+struct StreamPoolFlags {
+    req_body_empty: bool = false,
+    req_done:       bool = false,
+    resp_done:      bool = false,
+    urx_empty:      bool = false,
+    utx_empty:      bool = false,
+    rings_empty:    bool = false,
+}
+
 fn stream_can_pool_upstream_flags<S>(
-    w:              const dataplane::WorkerRuntime&,
-    stream:         const S&,
-    req_body_empty: bool,
-    req_done:       bool,
-    resp_done:      bool,
-    urx_empty:      bool,
-    utx_empty:      bool,
-    rings_empty:    bool,
+    w:      const dataplane::WorkerRuntime&,
+    stream: const S&,
+    flags:  StreamPoolFlags,
 ) -> bool {
     return stream.upstream_keep_alive
         && !stream.indices_orphaned
         && !stream.has_upstream_tls
         && !stream.upstream_use_tls
         && stream.req_end_seen
-        && req_body_empty
-        && req_done
-        && resp_done
+        && flags.req_body_empty
+        && flags.req_done
+        && flags.resp_done
         && !stream.upstream_eof
         && !stream.upstream_err
         && !stream.upstream_hup
-        && urx_empty
-        && utx_empty
+        && flags.urx_empty
+        && flags.utx_empty
         && dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) == 0
         && dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx) == 0
-        && rings_empty;
+        && flags.rings_empty;
 }

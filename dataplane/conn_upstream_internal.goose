@@ -1099,6 +1099,11 @@ struct FastH1RespScan {
     conn_ka:    bool = false,
 }
 
+// Scans parsed upstream response headers for fast-path H1 framing eligibility.
+//
+// Example:
+//   tmp_hdrs = { "Content-Length": "42", "Connection": "keep-alive" }
+//   returns: FastH1RespScan { can_fast: true, has_cl: true, cl_val: 42, conn_ka: true, .. }
 fn scan_fast_h1_upstream_headers(tmp_hdrs: const http::HeaderMap&) -> FastH1RespScan {
     var st = FastH1RespScan { .. };
     for &ent in tmp_hdrs.entries {

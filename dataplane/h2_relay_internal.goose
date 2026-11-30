@@ -605,8 +605,16 @@ fn finish_h2_stream_relay(
         proxy::relay_drain_to_client(w.relay_bufs[ri]).len == 0
     );
     let can_pool = stream_can_pool_upstream_flags(
-        w, stream, stream.req_body_bytes == 0, stream.req_done, stream.resp_done,
-        urx_empty, utx_empty, rings_empty,
+        w,
+        stream,
+        StreamPoolFlags {
+            req_body_empty: stream.req_body_bytes == 0,
+            req_done:       stream.req_done,
+            resp_done:      stream.resp_done,
+            urx_empty:      urx_empty,
+            utx_empty:      utx_empty,
+            rings_empty:    rings_empty,
+        },
     );
     let end_mode = if can_pool {
         dataplane::UpstreamEndMode.ReleaseToPool
@@ -648,9 +656,7 @@ fn try_direct_h2_fixed_resp_send(
                 stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
                 w.io_16k_bufs[rbi].data.compact_wire_buffer(sent);
                 stream.resp_remaining = core::sub_sat_i64(stream.resp_remaining, sent);
-                if stream.resp_remaining == 0 {
-                    stream.resp_done = true;
-                }
+                stream.resp_done = stream.resp_done || stream.resp_remaining == 0;
                 activity = true;
             }
             if !ok {
@@ -694,6 +700,60 @@ fn spill_scratch_to_h2_stream_rx(
     guard rbi >= 0 && rbi < w.io_16k_bufs.len &&
         off >= 0 && end <= w.io_scratch.len else { return false; }
     return w.io_16k_bufs[rbi].data.try_append(w.io_scratch[off..end]);
+}
+
+fn fail_h2_stream_after_drain(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    conn_idx:   i32,
+    stream_idx: i32,
+    now_ns:     u64,
+) {
+    let _ = drain_h2_session_or_abort(w, snap, conn_idx, now_ns);
+    let si: i64 = stream_idx;
+    if si >= 0 && si < w.h2_streams.len && w.h2_streams[si].in_use {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+    }
+}
+
+fn send_h2_fast_scratch_body(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    slot:       dataplane::ConnSlot&,
+    stream:     dataplane::H2StreamSlot&,
+    stream_idx: i32,
+    n:          i64,
+    body_off:   i64&,
+    now_ns:     u64,
+) -> bool {
+    let avail = n - body_off;
+    let take = min(avail, stream.resp_remaining);
+    guard take > 0 && body_off >= 0 && body_off + take <= n else { return true; }
+    let is_tail = take == stream.resp_remaining;
+    let sent, ok_d = http2::h2_edge_send_data(
+        slot.h2_sess, stream.stream_id, w.io_scratch[body_off..(body_off + take)], is_tail,
+    );
+    if sent > 0 {
+        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+        body_off += sent;
+        stream.resp_remaining = core::sub_sat_i64(stream.resp_remaining, sent);
+        stream.resp_done = stream.resp_done || stream.resp_remaining == 0;
+    }
+    if !ok_d {
+        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
+        return false;
+    }
+    if sent == 0 {
+        mark_h2_stream_window_stalled(slot, stream);
+    } else if is_tail && sent == take {
+        stream.resp_fin_sent = true;
+    }
+    return true;
 }
 
 // Fast scratch-direct upstream RX + head parse + FixedLength DATA send without allocating
@@ -813,50 +873,12 @@ fn try_fast_h2_scratch_rx_and_send(
     var body_off = meta.consumed;
     if is_empty {
         stream.resp_fin_sent = true;
-    } else {
-        let avail = n - body_off;
-        let take = min(avail, stream.resp_remaining);
-        if take > 0 && body_off >= 0 && body_off + take <= n {
-            let is_tail = take == stream.resp_remaining;
-            let sent, ok_d = http2::h2_edge_send_data(
-                slot.h2_sess, stream.stream_id, w.io_scratch[body_off..(body_off + take)], is_tail,
-            );
-            if sent > 0 {
-                stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
-                body_off += sent;
-                stream.resp_remaining = core::sub_sat_i64(stream.resp_remaining, sent);
-                if stream.resp_remaining == 0 {
-                    stream.resp_done = true;
-                }
-            }
-            if !ok_d {
-                let _ = drain_h2_session_or_abort(w, snap, stream.conn_idx, now_ns);
-                if si < w.h2_streams.len && w.h2_streams[si].in_use {
-                    fail_h2_stream_upstream(
-                        w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-                        dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
-                    );
-                }
-                return -1;
-            }
-            if sent == 0 {
-                mark_h2_stream_window_stalled(slot, stream);
-            } else if is_tail && sent == take {
-                stream.resp_fin_sent = true;
-            }
-        }
+    } else if !send_h2_fast_scratch_body(w, snap, dec, slot, stream, stream_idx, n, body_off, now_ns) {
+        return -1;
     }
-    if body_off < n {
-        guard spill_scratch_to_h2_stream_rx(w, stream, body_off, n) else {
-            let _ = drain_h2_session_or_abort(w, snap, stream.conn_idx, now_ns);
-            if si < w.h2_streams.len && w.h2_streams[si].in_use {
-                fail_h2_stream_upstream(
-                    w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-                    dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
-                );
-            }
-            return -1;
-        }
+    if body_off < n && !spill_scratch_to_h2_stream_rx(w, stream, body_off, n) {
+        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
+        return -1;
     }
     guard drain_h2_session_or_abort(w, snap, stream.conn_idx, now_ns) else { return -1; }
     return 1;

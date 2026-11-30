@@ -105,19 +105,17 @@ fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
             continue;
         }
         guard b > 0x20 && b != 0x7F && b != '#' else { return false; }
-        if is_path {
-            guard b != '\\' else { return false; }
-            if b == '/' && i > 0 {
-                if seg_suspect && seg_start >= 0 && seg_start <= i &&
-                    is_dot_segment_encoded(s[seg_start..i]) {
-                    return false;
-                }
-                seg_start = i + 1;
-                seg_suspect = false;
-                continue;
+        if is_path && b == '\\' { return false; }
+        if is_path && b == '/' && i > 0 {
+            guard !seg_suspect || seg_start < 0 || seg_start > i ||
+                !is_dot_segment_encoded(s[seg_start..i]) else {
+                return false;
             }
-            if b == '.' { seg_suspect = true; }
+            seg_start = i + 1;
+            seg_suspect = false;
+            continue;
         }
+        if is_path && b == '.' { seg_suspect = true; }
         if b == '%' {
             guard is_valid_pct_escape(s, i, is_path) else { return false; }
             seg_suspect = true;
