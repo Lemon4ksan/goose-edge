@@ -397,14 +397,15 @@ fn step_stream_connect_common<S>(
 fn flush_stream_upstream_tls_tx<S>(w: dataplane::WorkerRuntime&, stream: S&) -> bool {
     let ti = stream.upstream_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return !stream.has_upstream_tls; }
+    let ttx .= w.tls_bufs[ti].tx;
     if stream.has_upstream_tls && stream.upstream_tls_wire_pending {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            stream.upstream_tls, w.tls_bufs[ti].tx, w.io_scratch[..], stream.upstream_tls_wire_pending,
+            stream.upstream_tls, ttx, w.io_scratch[..], stream.upstream_tls_wire_pending,
         ) else {
             return false;
         }
     }
-    return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, w.tls_bufs[ti].tx);
+    return dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, ttx);
 }
 
 fn pump_stream_upstream_rx_buf<S>(

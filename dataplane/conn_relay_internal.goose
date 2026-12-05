@@ -249,13 +249,15 @@ fn feed_relay_upstream_resp(
 ) -> bool {
     if slot.relay_buf_idx < 0 {
         let ridx, ok_r = alloc_relay_buf(w);
-        guard ok_r && ridx >= 0 && ridx < w.relay_bufs.len else { return false; }
+        let ri_new = ridx as i64;
+        guard ok_r && ri_new >= 0 && ri_new < w.relay_bufs.len else { return false; }
         slot.relay_buf_idx = ridx;
+        let rnew .= w.relay_bufs[ri_new];
         init_relay_buf_in_place(
-            w.relay_bufs[ridx], slot.req_mode, slot.req_remaining, slot.resp_mode, slot.resp_remaining,
+            rnew, slot.req_mode, slot.req_remaining, slot.resp_mode, slot.resp_remaining,
         );
-        w.relay_bufs[ridx].req_done = slot.req_done;
-        w.relay_bufs[ridx].resp_done = slot.resp_done;
+        rnew.req_done = slot.req_done;
+        rnew.resp_done = slot.resp_done;
     }
     let ri = slot.relay_buf_idx as i64;
     let bi = slot.h1_buf_idx as i64;
@@ -583,12 +585,14 @@ fn step_stage_ws_tunnel(
         close_ws_tunnel_and_sync(w, snap, slot, dataplane::UpstreamEndMode.CloseSocket, now_ns);
         return;
     }
-    let pre_crx = w.h1_bufs[bi].client_rx.len;
-    let pre_urx = w.h1_bufs[bi].upstream_rx.len;
-    let pre_c2u = proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len;
-    let pre_u2c = proxy::relay_drain_to_client(w.relay_bufs[ri]).len;
-    let pre_utx = w.h1_bufs[bi].upstream_tx.len;
-    let pre_ctx = w.h1_bufs[bi].client_tx.len;
+    let h1 .= w.h1_bufs[bi];
+    let rel .= w.relay_bufs[ri];
+    let pre_crx = h1.client_rx.len;
+    let pre_urx = h1.upstream_rx.len;
+    let pre_c2u = proxy::relay_drain_to_upstream(rel).len;
+    let pre_u2c = proxy::relay_drain_to_client(rel).len;
+    let pre_utx = h1.upstream_tx.len;
+    let pre_ctx = h1.client_tx.len;
     var fed_any = false;
     guard pump_client_rx(w, slot) &&
         pump_upstream_rx(w, slot) &&
@@ -608,12 +612,12 @@ fn step_stage_ws_tunnel(
         return;
     }
     let moved = fed_any ||
-        w.h1_bufs[bi].client_rx.len != pre_crx ||
-        w.h1_bufs[bi].upstream_rx.len != pre_urx ||
-        proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len != pre_c2u ||
-        proxy::relay_drain_to_client(w.relay_bufs[ri]).len != pre_u2c ||
-        w.h1_bufs[bi].upstream_tx.len != pre_utx ||
-        w.h1_bufs[bi].client_tx.len != pre_ctx;
+        h1.client_rx.len != pre_crx ||
+        h1.upstream_rx.len != pre_urx ||
+        proxy::relay_drain_to_upstream(rel).len != pre_c2u ||
+        proxy::relay_drain_to_client(rel).len != pre_u2c ||
+        h1.upstream_tx.len != pre_utx ||
+        h1.client_tx.len != pre_ctx;
     if moved {
         let idle_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Idle);
         slot.deadline_ns = calc_deadline_ns(now_ns, idle_ms);

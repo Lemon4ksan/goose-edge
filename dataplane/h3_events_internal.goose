@@ -56,14 +56,18 @@ fn init_h3_stream_from_decision(
     let rx_bi, ok_rx = dataplane_internal::alloc_stream_io_buf(w);
     let tx_bi, ok_tx = dataplane_internal::alloc_stream_io_buf(w);
     let rel_bi, ok_rel = dataplane_internal::alloc_relay_buf(w);
-    guard ok_rx && ok_tx && ok_rel && rel_bi >= 0 && rel_bi < w.relay_bufs.len else {
+    let rel_i = rel_bi as i64;
+    guard ok_rx && ok_tx && ok_rel && rel_i >= 0 && rel_i < w.relay_bufs.len &&
+        si < w.h3_streams.len else {
         var r_idx = rx_bi;
         var t_idx = tx_bi;
         var l_idx = rel_bi;
         if ok_rx { dataplane_internal::free_stream_io_buf(w, r_idx); }
         if ok_tx { dataplane_internal::free_stream_io_buf(w, t_idx); }
         if ok_rel { dataplane_internal::free_relay_buf(w, l_idx); }
-        reset_h3_stream_slot(w, w.h3_streams[si]);
+        if si < w.h3_streams.len {
+            reset_h3_stream_slot(w, w.h3_streams[si]);
+        }
         w.free_h3_streams.push(s_idx);
         return -1, false;
     }
@@ -77,7 +81,7 @@ fn init_h3_stream_from_decision(
         proxy::StreamBodyMode.FixedLength
     };
     dataplane_internal::init_relay_buf_in_place(
-        w.relay_bufs[rel_bi], req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
+        w.relay_bufs[rel_i], req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
     );
     stream.h3_conn_slot = conn_slot;
     if ci < w.h3_conns.len {

@@ -42,7 +42,7 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     var host_part = raw_host;
     if first_colon >= 0 && first_colon < raw_host.len {
         let port_part = raw_host[first_colon + 1..];
-        guard !port_part.contains_byte(':') && router_internal::is_valid_port_str(port_part) else {
+        guard router_internal::is_valid_port_str(port_part) else {
             return false;
         }
         host_part = raw_host[..first_colon];

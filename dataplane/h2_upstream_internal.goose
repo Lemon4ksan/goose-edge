@@ -226,11 +226,12 @@ fn step_h2_stream_connect(
 fn step_h2_stream_upstream_tls_iter(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> i32 {
     let ti = stream.upstream_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
+    let tb .= w.tls_bufs[ti];
     if !tls::tls_endpoint_is_established(stream.upstream_tls) {
         let hs = tls::tls_endpoint_step_handshake(stream.upstream_tls);
         stream.upstream_tls_wire_pending = true;
         guard flush_stream_upstream_tls_tx(w, stream) else { return -1; }
-        if w.tls_bufs[ti].rx.len > 0 {
+        if tb.rx.len > 0 {
             guard ensure_h2_stream_rx_buf(w, stream) else { return -1; }
             let rbi = stream.upstream_rx_buf_idx as i64;
             guard rbi >= 0 && rbi < w.io_16k_bufs.len &&
@@ -243,7 +244,7 @@ fn step_h2_stream_upstream_tls_iter(w: dataplane::WorkerRuntime&, stream: datapl
         }
     }
     guard flush_stream_upstream_tls_tx(w, stream) else { return -1; }
-    if w.tls_bufs[ti].tx.len == 0 && !stream.upstream_tls_wire_pending {
+    if tb.tx.len == 0 && !stream.upstream_tls_wire_pending {
         return 1;
     }
     return 0;
@@ -264,9 +265,13 @@ fn step_h2_stream_upstream_tls(
         return;
     }
     let rbi = stream.upstream_rx_buf_idx as i64;
-    guard rbi >= 0 && rbi < w.io_16k_bufs.len &&
-        flush_stream_upstream_tls_tx(w, stream) &&
-        pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rbi].data) else {
+    guard rbi >= 0 && rbi < w.io_16k_bufs.len else {
+        handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+        return;
+    }
+    let urx .= w.io_16k_bufs[rbi].data;
+    guard flush_stream_upstream_tls_tx(w, stream) &&
+        pump_stream_upstream_rx_buf(w, stream, urx) else {
         handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         return;
     }
@@ -296,17 +301,19 @@ fn pump_h2_stream_tx_to_upstream(w: dataplane::WorkerRuntime&, stream: dataplane
     let tbi = stream.upstream_tx_buf_idx as i64;
     if !stream.has_upstream_tls {
         guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return true; }
-        let ok = dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, w.io_16k_bufs[tbi].data);
-        if ok && w.io_16k_bufs[tbi].data.len == 0 {
+        let utx .= w.io_16k_bufs[tbi].data;
+        let ok = dataplane_internal::flush_raw_wire_buf(stream.upstream_fd, utx);
+        if ok && utx.len == 0 {
             dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
         }
         return ok;
     }
     let ti = stream.upstream_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let ttx .= w.tls_bufs[ti].tx;
     if tbi >= 0 && tbi < w.io_16k_bufs.len {
         let utx .= w.io_16k_bufs[tbi].data;
-        while utx.len > 0 && w.tls_bufs[ti].tx.len < H2_TLS_APP_TX_SOFT_CAP {
+        while utx.len > 0 && ttx.len < H2_TLS_APP_TX_SOFT_CAP {
             let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, utx[..]);
             if wn > 0 {
                 utx.compact_wire_buffer(wn);
@@ -327,12 +334,13 @@ fn feed_h2_up_head_slabs_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::
     guard ensure_h2_stream_tx_buf(w, stream) else { return; }
     let tbi = stream.upstream_tx_buf_idx as i64;
     guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return; }
-    while stream.up_head_bytes > 0 && w.io_16k_bufs[tbi].data.len < w.io_16k_bufs[tbi].data.cap {
+    let utx .= w.io_16k_bufs[tbi].data;
+    while stream.up_head_bytes > 0 && utx.len < utx.cap {
         let chunk = h2_slab_peek(w, stream.up_head_head_slab);
         guard chunk.len > 0 else { break; }
-        let rem_cap = w.io_16k_bufs[tbi].data.cap - w.io_16k_bufs[tbi].data.len;
+        let rem_cap = utx.cap - utx.len;
         let take = min(chunk.len, rem_cap);
-        guard take > 0 && take <= chunk.len && w.io_16k_bufs[tbi].data.try_append(chunk[..take]) else {
+        guard take > 0 && take <= chunk.len && utx.try_append(chunk[..take]) else {
             break;
         }
         h2_slab_consume(

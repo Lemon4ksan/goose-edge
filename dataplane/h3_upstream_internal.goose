@@ -140,9 +140,10 @@ fn step_h3_stream_upstream_tls(
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
         return;
     }
+    let urx .= w.io_16k_bufs[rxi].data;
     for _ in 4 {
         guard flush_stream_upstream_tls_tx(w, stream) &&
-            pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rxi].data) else {
+            pump_stream_upstream_rx_buf(w, stream, urx) else {
             handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
             return;
         }
@@ -199,6 +200,7 @@ fn step_h3_tls_tx_iter(
     guard ti >= 0 && ti < w.tls_bufs.len && txi >= 0 && txi < w.io_16k_bufs.len else {
         return false;
     }
+    let ttx .= w.tls_bufs[ti].tx;
     let utx .= w.io_16k_bufs[txi].data;
     if utx.len > 0 && tls::tls_endpoint_is_established(stream.upstream_tls) {
         let wn, wst = tls::tls_endpoint_write_app(stream.upstream_tls, utx[..]);
@@ -210,17 +212,17 @@ fn step_h3_tls_tx_iter(
     }
     if stream.upstream_tls_wire_pending {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            stream.upstream_tls, w.tls_bufs[ti].tx, w.io_scratch[..], stream.upstream_tls_wire_pending,
+            stream.upstream_tls, ttx, w.io_scratch[..], stream.upstream_tls_wire_pending,
         ) else {
             return false;
         }
     }
     guard flush_h3_raw_wire_buf(
-        stream.upstream_fd, w.tls_bufs[ti].tx, stream.upstream_wrote_any,
+        stream.upstream_fd, ttx, stream.upstream_wrote_any,
     ) else {
         return false;
     }
-    done = w.tls_bufs[ti].tx.len > 0 || (utx.len == 0 && !stream.upstream_tls_wire_pending);
+    done = ttx.len > 0 || (utx.len == 0 && !stream.upstream_tls_wire_pending);
     return true;
 }
 
@@ -402,11 +404,12 @@ fn flush_h3_req_body_end(
     }
     let ri = stream.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
-    guard ring_free_space(w.relay_bufs[ri].c2u) >= H2_CHUNK_EOF_LEN else { return true; }
-    let n0, o0 = proxy::relay_feed_client(w.relay_bufs[ri], "0\r\n\r\n");
+    let rel .= w.relay_bufs[ri];
+    guard ring_free_space(rel.c2u) >= H2_CHUNK_EOF_LEN else { return true; }
+    let n0, o0 = proxy::relay_feed_client(rel, "0\r\n\r\n");
     guard o0 && n0 == H2_CHUNK_EOF_LEN else { return false; }
     stream.req_end_flushed = true;
-    w.relay_bufs[ri].req_done = true;
+    rel.req_done = true;
     moved = true;
     return true;
 }

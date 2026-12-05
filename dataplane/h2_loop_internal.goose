@@ -411,9 +411,13 @@ fn h2_stream_resp_head_work(
     guard !hs.resp_head_parsed else { return false; }
     let tls_pending = hs.has_upstream_tls && hs.upstream_tls_more_in;
     let rbi = hs.upstream_rx_buf_idx as i64;
-    let has_buf = rbi >= 0 && rbi < w.io_16k_bufs.len;
-    let urx_len = if has_buf { w.io_16k_bufs[rbi].data.len } else { 0 };
-    let has_crlf = has_buf && urx_len >= 4 && core::fast_find_crlfcrlf(w.io_16k_bufs[rbi].data[..]) >= 0;
+    var urx_len: i64 = 0;
+    var has_crlf = false;
+    if rbi >= 0 && rbi < w.io_16k_bufs.len {
+        let urx .= w.io_16k_bufs[rbi].data;
+        urx_len = urx.len;
+        has_crlf = urx_len >= 4 && core::fast_find_crlfcrlf(urx[..]) >= 0;
+    }
     if hs.upstream_eof && !tls_pending && !has_crlf {
         return true;
     }
@@ -432,15 +436,22 @@ fn h2_stream_relay_resp_work(
     let rbi = hs.upstream_rx_buf_idx as i64;
     let urx_len = if rbi >= 0 && rbi < w.io_16k_bufs.len { w.io_16k_bufs[rbi].data.len } else { 0 };
     let ri = hs.relay_buf_idx as i64;
-    let has_rel = ri >= 0 && ri < w.relay_bufs.len;
-    let r_done = if has_rel { w.relay_bufs[ri].resp_done } else { hs.resp_done };
-    let u2c_free = if has_rel { ring_free_space(w.relay_bufs[ri].u2c) } else { 16384 };
+    var has_rel = false;
+    var r_done = hs.resp_done;
+    var u2c_free: i64 = 16384;
+    var u2c_unread = false;
+    if ri >= 0 && ri < w.relay_bufs.len {
+        let rel .= w.relay_bufs[ri];
+        has_rel = true;
+        r_done = rel.resp_done;
+        u2c_free = ring_free_space(rel.u2c);
+        u2c_unread = rel.u2c.read_pos < rel.u2c.buf.len;
+    }
     let can_emit = !tx_pressured && !hs.h2_send_window_stalled;
     if !r_done && urx_len > 0 && (if has_rel { u2c_free > 0 && !hs.resp_chunk_stalled } else { can_emit }) {
         return true;
     }
     if stream_upstream_plaintext_drained_len(w, hs, urx_len) && !r_done { return true; }
-    let u2c_unread = has_rel && w.relay_bufs[ri].u2c.read_pos < w.relay_bufs[ri].u2c.buf.len;
     return can_emit && (u2c_unread || r_done);
 }
 
@@ -639,10 +650,11 @@ fn pump_h2_conn_ingress(
     }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
-    while w.h1_bufs[bi].client_rx.len > 0 && !h2_conn_has_ingress_backpressure(w, conn_idx) {
-        let cons, ok_feed = http2::h2_edge_feed(slot.h2_sess, w.h1_bufs[bi].client_rx[..]);
+    let crx .= w.h1_bufs[bi].client_rx;
+    while crx.len > 0 && !h2_conn_has_ingress_backpressure(w, conn_idx) {
+        let cons, ok_feed = http2::h2_edge_feed(slot.h2_sess, crx[..]);
         if cons > 0 {
-            w.h1_bufs[bi].client_rx.compact_wire_buffer(cons);
+            crx.compact_wire_buffer(cons);
             slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, dataplane::CONN_DEFAULT_IDLE_MS);
             clear_h2_conn_stream_window_stalls(w, conn_idx);
         }

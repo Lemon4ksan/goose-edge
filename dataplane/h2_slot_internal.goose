@@ -107,13 +107,16 @@ fn ensure_h2_stream_relay_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H
 }
 
 fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
-    if stream.conn_idx >= 0 && stream.conn_idx < w.conns.len && w.conns[stream.conn_idx].in_use {
-        let c .= w.conns[stream.conn_idx];
-        if stream.req_body_bytes > 0 && c.h2_req_body_streams > 0 {
-            c.h2_req_body_streams -= 1;
-        }
-        if stream.h2_send_window_stalled && c.h2_window_stalled_streams > 0 {
-            c.h2_window_stalled_streams -= 1;
+    let ci = stream.conn_idx as i64;
+    if ci >= 0 && ci < w.conns.len {
+        let c .= w.conns[ci];
+        if c.in_use {
+            if stream.req_body_bytes > 0 && c.h2_req_body_streams > 0 {
+                c.h2_req_body_streams -= 1;
+            }
+            if stream.h2_send_window_stalled && c.h2_window_stalled_streams > 0 {
+                c.h2_window_stalled_streams -= 1;
+            }
         }
     }
     free_h2_slab_chain(
@@ -276,9 +279,10 @@ fn close_all_h2_streams_for_conn(
 ) {
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len else { return; }
+    let conn .= w.conns[ci];
     let max_steps = w.h2_streams.len;
     for _ in max_steps {
-        let si = w.conns[ci].h2_stream_head;
+        let si = conn.h2_stream_head;
         guard si >= 0 else { break; }
         close_h2_stream_slot(w, snap, si, dataplane::UpstreamEndMode.CloseSocket, now_ns);
     }

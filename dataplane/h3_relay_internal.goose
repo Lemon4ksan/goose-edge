@@ -62,11 +62,12 @@ fn emit_final_h3_stream_resp_head(
     guard rxi >= 0 && rxi < w.io_16k_bufs.len && ri >= 0 && ri < w.relay_bufs.len else {
         return RespHeadStep.Invalid;
     }
+    let rel .= w.relay_bufs[ri];
     w.io_16k_bufs[rxi].data.compact_wire_buffer(meta.consumed);
     stream.resp_head_parsed = true;
     stream.resp_head_sent = true;
     stream.last_resp_status = meta.status_code;
-    apply_stream_resp_body_framing_common(stream, w.relay_bufs[ri], meta, is_empty);
+    apply_stream_resp_body_framing_common(stream, rel, meta, is_empty);
     return RespHeadStep.FinalSent;
 }
 
@@ -221,8 +222,9 @@ fn pump_h3_resp_u2c_to_tx_slabs(
     let stream .= w.h3_streams[si];
     let ri = stream.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
+    let rel .= w.relay_bufs[ri];
     while stream.tx_slab_bytes < H3_STREAM_MAX_TX_SLAB_BYTES {
-        let u2c_unread = proxy::relay_drain_to_client(w.relay_bufs[ri]);
+        let u2c_unread = proxy::relay_drain_to_client(rel);
         if u2c_unread.len == 0 { break; }
         w.h3_wire_scratch.clear();
         let take = min(u2c_unread.len, 4080);
@@ -240,9 +242,9 @@ fn pump_h3_resp_u2c_to_tx_slabs(
             return false;
         }
         w.h3_wire_scratch.clear();
-        let _ = proxy::relay_advance_client(w.relay_bufs[ri], take);
+        let _ = proxy::relay_advance_client(rel, take);
     }
-    if w.relay_bufs[ri].resp_done && proxy::incoming_slice(w.relay_bufs[ri].u2c).len == 0 &&
+    if rel.resp_done && proxy::incoming_slice(rel.u2c).len == 0 &&
        !stream.resp_fin_sent {
         stream.resp_fin_pending = true;
     }
@@ -268,17 +270,23 @@ fn finish_h3_stream_relay(
     let req_incomplete = !stream.req_end_seen;
 
     let ri = stream.relay_buf_idx as i64;
-    let has_rel = ri >= 0 && ri < w.relay_bufs.len;
-    let rings_empty = has_rel &&
-        proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len == 0 &&
-        proxy::relay_drain_to_client(w.relay_bufs[ri]).len == 0;
+    var rings_empty = false;
+    var r_req_done = false;
+    var r_resp_done = false;
+    if ri >= 0 && ri < w.relay_bufs.len {
+        let rel .= w.relay_bufs[ri];
+        rings_empty = proxy::relay_drain_to_upstream(rel).len == 0 &&
+            proxy::relay_drain_to_client(rel).len == 0;
+        r_req_done = rel.req_done;
+        r_resp_done = rel.resp_done;
+    }
     let can_pool = stream_can_pool_upstream_flags(
         w,
         stream,
         StreamPoolFlags {
             req_body_empty: stream.req_end_flushed && stream.req_body_bytes_queued == 0,
-            req_done:       has_rel && w.relay_bufs[ri].req_done,
-            resp_done:      has_rel && w.relay_bufs[ri].resp_done,
+            req_done:       r_req_done,
+            resp_done:      r_resp_done,
             urx_empty:      dataplane_internal::stream_io_len(w, stream.upstream_rx_buf_idx) == 0,
             utx_empty:      dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) == 0,
             rings_empty:    rings_empty,

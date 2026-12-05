@@ -212,10 +212,11 @@ fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
         idx = -1;
         return;
     }
-    core::secure_zeroize_slice(w.tls_bufs[bi].rx[..]);
-    core::secure_zeroize_slice(w.tls_bufs[bi].tx[..]);
-    w.tls_bufs[bi].rx.clear();
-    w.tls_bufs[bi].tx.clear();
+    let tb .= w.tls_bufs[bi];
+    core::secure_zeroize_slice(tb.rx[..]);
+    core::secure_zeroize_slice(tb.tx[..]);
+    tb.rx.clear();
+    tb.tx.clear();
     w.free_tls_bufs.push(idx);
     idx = -1;
 }
@@ -373,7 +374,9 @@ fn close_pooled_upstream_slot(w: dataplane::WorkerRuntime&, up_idx: i32) {
 }
 
 fn drain_idle_upstreams(w: dataplane::WorkerRuntime&) {
-    for i in w.up_conns.len {
+    let n_up = w.up_conns.len;
+    for i in n_up {
+        guard i < w.up_conns.len else { break; }
         if w.up_conns[i].in_use {
             close_pooled_upstream_slot(w, i as i32);
         }
@@ -788,8 +791,9 @@ fn emit_h1_slot_access_log(
     var m_buf:   u8[..16]  = [];
     var uri_buf: u8[..256] = [];
     if bi >= 0 && bi < w.h1_bufs.len {
-        set_bounded_log_str(m_buf, w.h1_bufs[bi].req_head.method[..]);
-        set_bounded_log_str(uri_buf, w.h1_bufs[bi].req_head.uri[..]);
+        let h1 .= w.h1_bufs[bi];
+        set_bounded_log_str(m_buf, h1.req_head.method[..]);
+        set_bounded_log_str(uri_buf, h1.req_head.uri[..]);
     }
     emit_access_log(
         w, snap, proto, l_name, slot.client_ip[..],
@@ -954,8 +958,9 @@ fn alloc_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         w.free_slots.resize(last_i);
         let ii = idx as i64;
         guard ii >= 0 && ii < w.conns.len else { return -1, false; }
-        reset_conn_slot_all(w, w.conns[ii]);
-        w.conns[ii].in_use = true;
+        let slot .= w.conns[ii];
+        reset_conn_slot_all(w, slot);
+        slot.in_use = true;
         w.active_conn_count = core::add_sat_i64(w.active_conn_count, 1) as i32;
         return idx, true;
     }

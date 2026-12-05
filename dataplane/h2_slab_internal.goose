@@ -166,9 +166,7 @@ fn h2_slab_append(
         let dst = d.bytes[t_off..H2_SLAB_BYTES];
         let src_s = src[off..];
         guard take > 0 && take <= dst.len && take <= src_s.len else { return false; }
-        for i in take {
-            dst[i] = src_s[i];
-        }
+        dst[..take].copy_from(src_s[..take]);
         m.tail = (t_off + take) as u16;
         total += take;
         off += take;
@@ -392,23 +390,25 @@ fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::Co
 fn flush_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let ttx .= w.tls_bufs[ti].tx;
     if slot.client_tls_wire_pending {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+            slot.client_tls, ttx, w.io_scratch[..], slot.client_tls_wire_pending,
         ) else { return false; }
     }
-    return dataplane_internal::flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx);
+    return dataplane_internal::flush_raw_wire_buf(slot.client_fd, ttx);
 }
 
 fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard drain_h2_session_into_slabs(w, slot) else { return false; }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let ttx .= w.tls_bufs[ti].tx;
     guard flush_h2_client_tls_tx(w, slot) else { return false; }
     var pumped_all = true;
     var batch_written: i64 = 0;
     for _ in H2_TX_SLAB_PUMP_ITERS {
-        if w.tls_bufs[ti].tx.len > 0 || slot.h2_tx_bytes == 0 {
+        if ttx.len > 0 || slot.h2_tx_bytes == 0 {
             pumped_all = false;
             break;
         }
@@ -426,7 +426,7 @@ fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
         if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
             guard flush_h2_client_tls_tx(w, slot) else { return false; }
             batch_written = 0;
-            if w.tls_bufs[ti].tx.len > 0 || wn == 0 {
+            if ttx.len > 0 || wn == 0 {
                 pumped_all = false;
                 break;
             }
@@ -439,7 +439,7 @@ fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
         }
     }
     guard flush_h2_client_tls_tx(w, slot) else { return false; }
-    if pumped_all && slot.h2_tx_bytes > 0 && w.tls_bufs[ti].tx.len == 0 {
+    if pumped_all && slot.h2_tx_bytes > 0 && ttx.len == 0 {
         slot.h2_needs_step = true;
     }
     return true;

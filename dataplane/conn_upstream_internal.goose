@@ -52,23 +52,24 @@ fn step_server_tls_handshake_iter(
 ) -> i32 {
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
+    let tb .= w.tls_bufs[ti];
     let hs = tls::tls_endpoint_step_handshake(slot.client_tls);
     slot.client_tls_wire_pending = true;
     if hs == tls::TlsBackendStatus.NeedSniCredentials {
         if !apply_server_sni_credentials(snap, slot) {
             let _ = drain_tls_to_wire_buf(
-                slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
+                slot.client_tls, tb.tx, w.io_scratch[..], slot.client_tls_wire_pending,
             );
             return -1;
         }
         return 2;
     }
     guard drain_tls_to_wire_buf(
-        slot.client_tls, w.tls_bufs[ti].tx, w.io_scratch[..], slot.client_tls_wire_pending,
-    ) && flush_raw_wire_buf(slot.client_fd, w.tls_bufs[ti].tx) else {
+        slot.client_tls, tb.tx, w.io_scratch[..], slot.client_tls_wire_pending,
+    ) && flush_raw_wire_buf(slot.client_fd, tb.tx) else {
         return -1;
     }
-    if w.tls_bufs[ti].rx.len > 0 && !pump_client_rx(w, slot) {
+    if tb.rx.len > 0 && !pump_client_rx(w, slot) {
         return -1;
     }
     if tls::tls_endpoint_is_established(slot.client_tls) {
@@ -158,13 +159,14 @@ fn handle_non_forward_decision(
     let r_name = resolve_snapshot_route_name(snap, dec.route_idx);
     let p_name = resolve_snapshot_pool_name(snap, dec.pool_idx);
     let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
-    var m_buf:   u8[..16]   = [];
-    var uri_buf: u8[..2048] = [];
+    let h1 .= w.h1_bufs[bi];
+    var m_buf:   u8[..16]  = [];
+    var uri_buf: u8[..256] = [];
     if state::should_emit_access_log(snap.runtime.log_level[..], dec.status_code, true) {
-        let _ = m_buf.try_set(w.h1_bufs[bi].req_head.method[..]);
-        let _ = uri_buf.try_set(w.h1_bufs[bi].req_head.uri[..]);
+        set_bounded_log_str(m_buf, h1.req_head.method[..]);
+        set_bounded_log_str(uri_buf, h1.req_head.uri[..]);
     }
-    guard w.h1_bufs[bi].client_tx.try_append(dec.response_wire[..]) else {
+    guard h1.client_tx.try_append(dec.response_wire[..]) else {
         slot.access_logged = true;
         emit_access_log(
             w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
@@ -205,15 +207,16 @@ fn dispatch_forward_upstream(
         enter_closing_stage(slot, now_ns);
         return;
     }
+    let h1 .= w.h1_bufs[bi];
     if snap.is_draining {
         let live_cur = dataplane::worker_live_target_conns(w, dec.pool_idx, dec.target_idx);
         sync_pool_target_active_count(snap, dec.pool_idx, dec.target_idx, live_cur);
         let _ = queue_slot_local_error(w, snap, dec, slot, 503, "Service Unavailable");
         let l_name = resolve_listener_name(snap, slot.listener_idx, slot.listener_name[..]);
-        var m_buf:   u8[..16]   = [];
-        var uri_buf: u8[..2048] = [];
-        let _ = m_buf.try_set(w.h1_bufs[bi].req_head.method[..]);
-        let _ = uri_buf.try_set(w.h1_bufs[bi].req_head.uri[..]);
+        var m_buf:   u8[..16]  = [];
+        var uri_buf: u8[..256] = [];
+        set_bounded_log_str(m_buf, h1.req_head.method[..]);
+        set_bounded_log_str(uri_buf, h1.req_head.uri[..]);
         slot.access_logged = true;
         emit_access_log(
             w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
@@ -337,17 +340,18 @@ fn step_stage_read_client_head(
         if slot.client_eof { enter_closing_stage(slot, now_ns); }
         return;
     }
-    if w.h1_bufs[bi].client_rx.len == 0 && slot.client_eof {
+    let h1 .= w.h1_bufs[bi];
+    if h1.client_rx.len == 0 && slot.client_eof {
         enter_closing_stage(slot, now_ns);
         return;
     }
     var body_off: i64 = 0;
     let parse_rc = dataplane::parse_http1_request_head(
-        w.h1_bufs[bi].client_rx[..],
+        h1.client_rx[..],
         snap.runtime.max_header_bytes,
         slot.client_ip[..],
         slot.has_client_tls,
-        w.h1_bufs[bi].req_head,
+        h1.req_head,
         body_off,
     );
     if parse_rc == dataplane::H1_PARSE_INCOMPLETE {
@@ -357,7 +361,7 @@ fn step_stage_read_client_head(
         return;
     }
     if parse_rc == dataplane::H1_PARSE_ERROR {
-        let es = w.h1_bufs[bi].req_head.error_status;
+        let es = h1.req_head.error_status;
         let sc = if es > 0 { es } else { 400 };
         let _ = queue_slot_local_error(w, snap, dec, slot, sc, rfc::status_phrase(sc));
         emit_h1_slot_access_log(
@@ -368,14 +372,14 @@ fn step_stage_read_client_head(
         return;
     }
 
-    w.h1_bufs[bi].client_rx.compact_wire_buffer(body_off);
+    h1.client_rx.compact_wire_buffer(body_off);
     slot.req_start_ns = now_ns;
     guard li < snap.listeners.len else {
         enter_closing_stage(slot, now_ns);
         return;
     }
     let _ = dataplane::evaluate_request_core(
-        snap, w.limiters, snap.listeners[li], w.h1_bufs[bi].req_head, now_ns, dec,
+        snap, w.limiters, snap.listeners[li], h1.req_head, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         handle_non_forward_decision(w, snap, dec, slot, now_ns);
@@ -722,11 +726,12 @@ fn step_stage_connect_upstream(
 fn step_upstream_tls_handshake_iter(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> i32 {
     let ti = slot.upstream_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
+    let tb .= w.tls_bufs[ti];
     if !tls::tls_endpoint_is_established(slot.upstream_tls) {
         let hs = tls::tls_endpoint_step_handshake(slot.upstream_tls);
         slot.upstream_tls_wire_pending = true;
         guard flush_upstream_tls_handshake_tx(w, slot) else { return -1; };
-        if w.tls_bufs[ti].rx.len > 0 && !pump_upstream_rx(w, slot) {
+        if tb.rx.len > 0 && !pump_upstream_rx(w, slot) {
             return -1;
         }
         if !tls::tls_endpoint_is_established(slot.upstream_tls) {
@@ -734,7 +739,7 @@ fn step_upstream_tls_handshake_iter(w: dataplane::WorkerRuntime&, slot: dataplan
         }
     }
     guard flush_upstream_tls_handshake_tx(w, slot) else { return -1; };
-    if w.tls_bufs[ti].tx.len == 0 && !slot.upstream_tls_wire_pending {
+    if tb.tx.len == 0 && !slot.upstream_tls_wire_pending {
         return 1;
     }
     return 0;
@@ -911,20 +916,21 @@ fn enter_ws_tunnel_stage(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
+    let h1 .= w.h1_bufs[bi];
     slot.client_keep_alive = false;
     slot.upstream_keep_alive = false;
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
-    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let tx_before = h1.client_tx.len;
     let ok_ser = serialize_proxy_response_head(
-        up_res, w.h1_bufs[bi].req_head, resolve_via_name(snap), false,
-        w.h1_bufs[bi].client_tx, altsvc[..],
+        up_res, h1.req_head, resolve_via_name(snap), false,
+        h1.client_tx, altsvc[..],
     );
     guard ok_ser else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
+    let hdr_bytes = core::sub_sat_i64(h1.client_tx.len, tx_before);
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
     if slot.relay_buf_idx < 0 {
         let ridx, ok_r = alloc_relay_buf(w);
@@ -972,7 +978,8 @@ fn setup_final_upstream_relay(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let is_head = w.h1_bufs[bi].req_head.method[..].eq_ascii_fold("HEAD");
+    let h1 .= w.h1_bufs[bi];
+    let is_head = h1.req_head.method[..].eq_ascii_fold("HEAD");
     let is_empty = rfc::is_empty_body_status(up_res.status_code);
     var r_mode = proxy::StreamBodyMode.UntilEof;
     var r_len: i64 = 0;
@@ -992,16 +999,16 @@ fn setup_final_upstream_relay(
     }
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
-    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let tx_before = h1.client_tx.len;
     let ok_ser = serialize_proxy_response_head(
-        up_res, w.h1_bufs[bi].req_head, resolve_via_name(snap), slot.client_keep_alive,
-        w.h1_bufs[bi].client_tx, altsvc[..],
+        up_res, h1.req_head, resolve_via_name(snap), slot.client_keep_alive,
+        h1.client_tx, altsvc[..],
     );
     guard ok_ser else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
+    let hdr_bytes = core::sub_sat_i64(h1.client_tx.len, tx_before);
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
@@ -1010,15 +1017,15 @@ fn setup_final_upstream_relay(
     slot.resp_done = r_mode == proxy::StreamBodyMode.FixedLength && r_len == 0;
     if r_mode != proxy::StreamBodyMode.FixedLength && slot.relay_buf_idx < 0 {
         let ridx, ok_r = alloc_relay_buf(w);
-        guard ok_r else {
+        let ridx_i = ridx as i64;
+        guard ok_r && ridx_i >= 0 && ridx_i < w.relay_bufs.len else {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return false;
         }
         slot.relay_buf_idx = ridx;
-        init_relay_buf_in_place(
-            w.relay_bufs[ridx], slot.req_mode, slot.req_remaining, r_mode, r_len,
-        );
-        w.relay_bufs[ridx].req_done = slot.req_done;
+        let rel .= w.relay_bufs[ridx_i];
+        init_relay_buf_in_place(rel, slot.req_mode, slot.req_remaining, r_mode, r_len);
+        rel.req_done = slot.req_done;
     }
     let ri = slot.relay_buf_idx as i64;
     if ri >= 0 && ri < w.relay_bufs.len {
@@ -1075,17 +1082,18 @@ fn forward_interim_1xx_head(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    guard raw_head_len >= 0 && raw_head_len <= w.h1_bufs[bi].upstream_rx.len else {
+    let h1 .= w.h1_bufs[bi];
+    guard raw_head_len >= 0 && raw_head_len <= h1.upstream_rx.len else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
     slot.interim_1xx_count = core::add_sat_u64(slot.interim_1xx_count, 1) as u8;
-    guard w.h1_bufs[bi].client_tx.try_append(w.h1_bufs[bi].upstream_rx[..raw_head_len]) else {
+    guard h1.client_tx.try_append(h1.upstream_rx[..raw_head_len]) else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, raw_head_len as u64);
-    w.h1_bufs[bi].upstream_rx.compact_wire_buffer(raw_head_len);
+    h1.upstream_rx.compact_wire_buffer(raw_head_len);
     guard flush_client_tx(w, slot) else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
@@ -1227,8 +1235,9 @@ fn try_fast_process_h1_upstream_head(
 ) -> i32 {
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return 0; }
-    guard !slot.is_ws_upgrade && !w.h1_bufs[bi].req_head.method[..].eq_ascii_fold("HEAD") else { return 2; }
-    let urx_len = w.h1_bufs[bi].upstream_rx.len;
+    let h1 .= w.h1_bufs[bi];
+    guard !slot.is_ws_upgrade && !h1.req_head.method[..].eq_ascii_fold("HEAD") else { return 2; }
+    let urx_len = h1.upstream_rx.len;
     if urx_len == 0 {
         if slot.upstream_eof {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
@@ -1236,23 +1245,21 @@ fn try_fast_process_h1_upstream_head(
         }
         return 0;
     }
-    let hdr_end = core::fast_find_crlfcrlf(w.h1_bufs[bi].upstream_rx[..]);
+    let hdr_end = core::fast_find_crlfcrlf(h1.upstream_rx[..]);
     if hdr_end < 0 {
-        if slot.upstream_eof || urx_len >= w.h1_bufs[bi].upstream_rx.cap {
+        if slot.upstream_eof || urx_len >= h1.upstream_rx.cap {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return -1;
         }
         return 0;
     }
     let local_end = core::add_sat_i64(hdr_end, 4);
-    guard local_end > 0 && local_end <= urx_len && local_end <= 16384 else {
+    guard local_end > 0 && local_end <= h1.upstream_rx.len && local_end <= 16384 else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
     }
     http::reset_for_keep_alive(w.tmp_hdrs_scratch);
-    let err = http::parse_response_headers(
-        w.h1_bufs[bi].upstream_rx[..local_end], w.tmp_hdrs_scratch, false,
-    );
+    let err = http::parse_response_headers(h1.upstream_rx[..local_end], w.tmp_hdrs_scratch, false);
     guard err == http::HeaderParseError.None else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
@@ -1273,9 +1280,9 @@ fn try_fast_process_h1_upstream_head(
     var altsvc: u8[..64] = [];
     resolve_slot_altsvc_val(snap, slot, altsvc);
     let eff_via = resolve_via_name(snap);
-    let tx_before = w.h1_bufs[bi].client_tx.len;
+    let tx_before = h1.client_tx.len;
     let ok_ser = serialize_fast_h1_upstream_head(
-        w.tmp_hdrs_scratch, scan, eff_via, slot.client_keep_alive, altsvc[..], w.h1_bufs[bi].client_tx,
+        w.tmp_hdrs_scratch, scan, eff_via, slot.client_keep_alive, altsvc[..], h1.client_tx,
     );
     guard ok_ser else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
@@ -1285,18 +1292,19 @@ fn try_fast_process_h1_upstream_head(
     var rem_body = scan.cl_val;
     let body_avail = urx_len - local_end;
     if rem_body > 0 && body_avail > 0 && slot.relay_buf_idx < 0 {
-        let ctx_space = w.h1_bufs[bi].client_tx.cap - w.h1_bufs[bi].client_tx.len;
+        let ctx_space = h1.client_tx.cap - h1.client_tx.len;
         let take = min(min(body_avail, rem_body), ctx_space);
-        if take > 0 && local_end + take <= urx_len &&
-            w.h1_bufs[bi].client_tx.try_append(w.h1_bufs[bi].upstream_rx[local_end..(local_end + take)]) {
+        let body_end = local_end + take;
+        if take > 0 && body_end >= local_end && body_end <= h1.upstream_rx.len &&
+            h1.client_tx.try_append(h1.upstream_rx[local_end..body_end]) {
             consumed += take;
             rem_body -= take;
         }
     }
-    w.h1_bufs[bi].upstream_rx.compact_wire_buffer(consumed);
+    h1.upstream_rx.compact_wire_buffer(consumed);
     slot.last_resp_status = sc;
     if scan.is_sse { slot.disable_buffering = true; }
-    let total_queued = core::sub_sat_i64(w.h1_bufs[bi].client_tx.len, tx_before);
+    let total_queued = core::sub_sat_i64(h1.client_tx.len, tx_before);
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, total_queued as u64);
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
@@ -1321,7 +1329,8 @@ fn try_parse_next_upstream_head(
 ) -> i32 {
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return 0; }
-    if w.h1_bufs[bi].upstream_rx.len == 0 {
+    let h1 .= w.h1_bufs[bi];
+    if h1.upstream_rx.len == 0 {
         if slot.upstream_eof {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return -1;
@@ -1329,11 +1338,11 @@ fn try_parse_next_upstream_head(
         return 0;
     }
     let n = parse_upstream_head_for_worker(
-        w.h1_bufs[bi].upstream_rx[..], w.h1_bufs[bi].req_head.method[..], w.tmp_hdrs_scratch,
+        h1.upstream_rx[..], h1.req_head.method[..], w.tmp_hdrs_scratch,
         w.empty_hints_scratch, w.up_head_scratch,
     );
     if n == 0 {
-        if slot.upstream_eof || w.h1_bufs[bi].upstream_rx.len >= w.h1_bufs[bi].upstream_rx.cap {
+        if slot.upstream_eof || h1.upstream_rx.len >= h1.upstream_rx.cap {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
             return -1;
         }

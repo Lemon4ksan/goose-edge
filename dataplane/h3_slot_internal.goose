@@ -171,12 +171,14 @@ fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3Strea
     }
     let rxi = stream.upstream_rx_buf_idx as i64;
     if rxi >= 0 && rxi < w.io_16k_bufs.len {
-        core::secure_zeroize_slice(w.io_16k_bufs[rxi].data[..]);
+        let rbuf .= w.io_16k_bufs[rxi].data;
+        core::secure_zeroize_slice(rbuf[..]);
         dataplane_internal::free_stream_io_buf(w, stream.upstream_rx_buf_idx);
     }
     let txi = stream.upstream_tx_buf_idx as i64;
     if txi >= 0 && txi < w.io_16k_bufs.len {
-        core::secure_zeroize_slice(w.io_16k_bufs[txi].data[..]);
+        let tbuf .= w.io_16k_bufs[txi].data;
+        core::secure_zeroize_slice(tbuf[..]);
         dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
     }
     if stream.relay_buf_idx >= 0 {

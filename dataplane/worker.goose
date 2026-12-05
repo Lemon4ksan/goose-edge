@@ -106,7 +106,9 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         w.last_limiter_sig = lim_sig;
     }
     w.target_active_conns = [[0; 16]; 16];
-    for i in w.conns.len {
+    let n_conns = w.conns.len;
+    for i in n_conns {
+        guard i < w.conns.len else { break; }
         if w.conns[i].in_use {
             dataplane_internal::remap_slot_snapshot_indices(w, snap, w.conns[i]);
             dataplane_internal::enqueue_ready_conn(w, i as i32);

@@ -98,7 +98,6 @@ fn extract_validated_h1_host(
     guard hi >= 0 && hi < headers.entries.len else { return false; }
     let raw_host = http::entry_value(headers, headers.entries[hi]).trim_lws();
     guard raw_host.len > 0 && raw_host.len <= out_host.cap &&
-        server::validate_host_header_structure(raw_host) &&
         router::normalize_host_header(raw_host, out_norm_host) &&
         out_host.try_set(raw_host) else {
         out_norm_host.clear();
@@ -251,14 +250,23 @@ fn parse_h1_request_line_into(
     out_head: dataplane::ProxyRequestHead&,
 ) -> bool {
     guard req_line.len >= 14 else { return false; }
-    let sp1 = req_line.index_of_byte(' ');
-    guard sp1 > 0 && sp1 <= out_head.method.cap else { return false; }
+    var sp1: i64 = -1;
+    if req_line[0] == 'G' && req_line[1] == 'E' && req_line[2] == 'T' && req_line[3] == ' ' {
+        sp1 = 3;
+    } else if req_line[0] == 'P' && req_line[1] == 'O' && req_line[2] == 'S' &&
+        req_line[3] == 'T' && req_line[4] == ' ' {
+        sp1 = 4;
+    } else {
+        sp1 = req_line.index_of_byte(' ');
+        guard sp1 > 0 && sp1 < req_line.len && sp1 <= out_head.method.cap else { return false; }
+        guard is_valid_h1_method_token(req_line[..sp1]) else { return false; }
+    }
+    guard sp1 > 0 && sp1 < req_line.len else { return false; }
     let m = req_line[..sp1];
-    guard is_valid_h1_method_token(m) else { return false; }
 
     let rest = req_line[(sp1 + 1)..];
     let sp2_rel = rest.index_of_byte(' ');
-    guard sp2_rel > 0 && sp2_rel <= out_head.uri.cap else { return false; }
+    guard sp2_rel > 0 && sp2_rel < rest.len && sp2_rel <= out_head.uri.cap else { return false; }
     let path_slice = rest[..sp2_rel];
     guard path_slice[0] == '/' && router::is_valid_match_uri(path_slice) else { return false; }
 
