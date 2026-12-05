@@ -3,6 +3,9 @@
 // Protocol-neutral request head, core action enum, decision container, and state resetters.
 namespace dataplane;
 
+namespace http = wing_http;
+namespace proxy = wing_proxy;
+
 const H1_PARSE_OK:         i32 = 1;
 const H1_PARSE_INCOMPLETE: i32 = 0;
 const H1_PARSE_ERROR:      i32 = -1;

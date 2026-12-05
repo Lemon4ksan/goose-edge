@@ -4,12 +4,22 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import router.router;
 import state.state;
 import acme_mgr.acme_mgr;
 import .types;
+
+namespace auth = wing_auth;
+namespace core = wing_core;
+namespace http = wing_http;
+namespace proxy = wing_proxy;
+namespace proxy_internal = wing_proxy_internal;
+namespace rfc = wing_rfc;
+namespace security = wing_security;
+namespace server = wing_server;
+namespace wire = wing_wire;
 
 const H3_ALTSVC_MAX_AGE_SEC: u32 = 86400;
 

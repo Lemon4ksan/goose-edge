@@ -4,9 +4,13 @@
 namespace control;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .handler_parse_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace rfc = wing_rfc;
 
 // Dispatches a parsed Control Plane HTTP `req` into `res` using constant-time Bearer auth
 // and the generic `exec.exec_control_cmd(cmd, out_reply)` executor contract.

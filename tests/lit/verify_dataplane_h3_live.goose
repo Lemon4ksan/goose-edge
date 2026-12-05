@@ -4,9 +4,20 @@
 // CHECK: DATAPLANE_H3_MULTIPLEX_OK
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace core = wing_core;
+namespace fingerprint = wing_fingerprint;
+namespace http = wing_http;
+namespace http3 = wing_http3;
+namespace net = wing_net;
+namespace quic = wing_quic;
+namespace quic_internal = wing_quic_internal;
+namespace rfc = wing_rfc;
+namespace tls = wing_tls;
 
 const H3_TEST_POST_LEN:     i64 = 66560;
 const H3_TEST_BIG_RESP_LEN: i64 = 327680;
@@ -1374,7 +1385,7 @@ fn cli_process_h3_uni_stream(c: TestH3Client&, s_idx: i64) {
     if s.stream_id == 3 {
         while s.h3_rx.len > 0 {
             if !c.peer_settings {
-                let stype, off1, ok_t = quic::decode_varint(s.h3_rx[..], 0);
+                let stype, off1, ok_t = rfc::decode_varint(s.h3_rx[..], 0);
                 guard ok_t else { return; }
                 assert(stype == rfc::H3_STREAM_CONTROL);
                 s.h3_rx.compact_wire_buffer(off1 as i64);
@@ -1652,17 +1663,17 @@ fn h3_cli_send_preambles(c: TestH3Client&) {
     guard !c.preambles_sent else { return; }
     c.preambles_sent = true;
     var s_ctrl: u8[..64] = [];
-    let h3_set = fingerprint::H3Settings { .. };
-    assert(quic::encode_varint(rfc::H3_STREAM_CONTROL, s_ctrl));
+    let h3_set = rfc::H3Settings { .. };
+    assert(rfc::encode_varint(rfc::H3_STREAM_CONTROL, s_ctrl));
     assert(http3::encode_settings_frame(s_ctrl, h3_set));
     h3_cli_send_stream_chunked(c, 2, s_ctrl[..], false);
 
     var s_enc: u8[..8] = [];
-    assert(quic::encode_varint(rfc::H3_STREAM_QPACK_ENCODER, s_enc));
+    assert(rfc::encode_varint(rfc::H3_STREAM_QPACK_ENCODER, s_enc));
     h3_cli_send_stream_chunked(c, 6, s_enc[..], false);
 
     var s_dec: u8[..8] = [];
-    assert(quic::encode_varint(rfc::H3_STREAM_QPACK_DECODER, s_dec));
+    assert(rfc::encode_varint(rfc::H3_STREAM_QPACK_DECODER, s_dec));
     h3_cli_send_stream_chunked(c, 10, s_dec[..], false);
 }
 
@@ -2190,12 +2201,22 @@ fn verify_multiworker_h3_gateway(
     net::reset_shutdown_signals();
     defer net::reset_shutdown_signals();
 
-    let tmp_u = net::udp_open_dual("127.0.0.1", 0, 0);
+    var mw_port: u16 = 0;
+    for _ in 16 {
+        let tmp_t = net::tcp_listen("127.0.0.1", 0, 1);
+        guard tmp_t > 0 else { continue; }
+        let p = net::tcp_getsockname_port(tmp_t);
+        let tmp_u = net::udp_open_dual("127.0.0.1", p, 0);
+        net::tcp_close(tmp_t);
+        if tmp_u > 0 {
+            net::tcp_close(tmp_u);
+            mw_port = p;
+            break;
+        }
+    }
     let tmp_c = net::tcp_listen("127.0.0.1", 0, 1);
-    assert(tmp_u > 0 && tmp_c > 0);
-    let mw_port = net::tcp_getsockname_port(tmp_u);
+    assert(mw_port > 0 && tmp_c > 0);
     let ctrl_port = net::tcp_getsockname_port(tmp_c);
-    net::tcp_close(tmp_u);
     net::tcp_close(tmp_c);
 
     let cfg_path = "build/tmp_h3_mw.json";

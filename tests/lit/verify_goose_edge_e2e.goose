@@ -5,9 +5,13 @@
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace core = wing_core;
+namespace net = wing_net;
 
 const E2E_TOKEN: const u8[:] = "e2e-gateway-secret-token-0123456789";
 

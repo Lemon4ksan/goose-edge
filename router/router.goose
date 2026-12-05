@@ -4,10 +4,12 @@
 namespace router;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .matcher_internal;
 import .matcher;
+
+namespace http = wing_http;
 
 // Extracts a consistent-hash routing key from `client_ip`, `uri`, or `headers`
 // according to `spec`. Clears `out_key` and returns `false` when missing or empty.

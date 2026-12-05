@@ -4,10 +4,13 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .types;
 import .http1_parse_internal;
+
+namespace http = wing_http;
+namespace rfc = wing_rfc;
 
 // Parses and validates an HTTP/1.x request head from `raw` without consuming message body bytes.
 // Returns `1` on complete head, `0` when more bytes are needed, or `-1` on framing/RFC violations

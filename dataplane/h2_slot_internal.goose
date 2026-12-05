@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import .types;
@@ -15,6 +15,9 @@ import .runtime_internal;
 import .conn_io_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
+
+namespace http2 = wing_http2;
+namespace rfc = wing_rfc;
 
 // ---- H2StreamSlot Lifecycle & Pool Management ----------------------------
 

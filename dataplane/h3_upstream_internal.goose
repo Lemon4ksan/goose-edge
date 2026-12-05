@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -16,6 +16,11 @@ import .stream_shared_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
+
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
+namespace tls = wing_tls;
 
 // ---- Upstream Dial, TLS, Send Head, Retry & Body Relay ------------------
 

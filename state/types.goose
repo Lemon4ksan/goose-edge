@@ -4,8 +4,13 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
+
+namespace auth = wing_auth;
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace server = wing_server;
 
 const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;

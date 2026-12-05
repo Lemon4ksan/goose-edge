@@ -5,11 +5,15 @@ namespace acme_mgr;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .storage_internal;
 import .storage;
 import .worker_internal;
+
+namespace client = wing_client;
+namespace core = wing_core;
+namespace tls = wing_tls;
 
 struct AcmeInstallCache {
     hashes: u8[32][32] = [[0; 32]; 32],

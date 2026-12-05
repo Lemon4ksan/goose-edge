@@ -15,7 +15,7 @@ x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-squ
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 edge reverse proxy and
 load balancer written in the [Goose programming
 language](https://github.com/aardappel/goose) on top of
-[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.2.0`).
+[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.3.0`, requires Goose `v2026.5`).
 
 ## Architecture
 

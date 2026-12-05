@@ -4,9 +4,11 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
+
+namespace core = wing_core;
 
 const ACCEPTOR_RING_CAP:        u32 = 4096;
 const COORD_TO_WORKER_RING_CAP: u32 = 32768;

@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import .types;
@@ -15,6 +15,16 @@ import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
 import .conn_fsm;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http_internal = wing_http_internal;
+namespace http2 = wing_http2;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 fn apply_server_sni_credentials(
     snap: const state::RuntimeSnapshot&,

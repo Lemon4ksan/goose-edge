@@ -5,7 +5,7 @@ namespace acme_mgr;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .storage_internal;
 import .storage;

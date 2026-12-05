@@ -4,12 +4,18 @@
 namespace control;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import .handler_parse_internal;
 import .handler;
 import .wire_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace net = wing_net;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 // Default draining predicate for Control Plane executors that do not override `is_control_draining`.
 inline fn is_control_draining<Exec>(_exec: const Exec&) -> bool {

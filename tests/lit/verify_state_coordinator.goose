@@ -5,9 +5,17 @@
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace core = wing_core;
+namespace dns = wing_dns;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
     out.append("-----BEGIN ");

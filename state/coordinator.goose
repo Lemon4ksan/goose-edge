@@ -4,12 +4,18 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .types;
 import .snapshot;
 import .metrics;
 import .coordinator_internal;
+
+namespace auth = wing_auth;
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 // Inserts or replaces a listener-default, static SNI, or ACME SNI certificate in `st`.
 fn upsert_sni_cert_storage(

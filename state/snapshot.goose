@@ -4,10 +4,13 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
 import .spsc;
 import .snapshot_wire_internal;
+
+namespace core = wing_core;
+namespace server = wing_server;
 
 // Builds an immutable worker `RuntimeSnapshot` from `st` and populates `out.sni`
 // in the calling thread's SNI arena.

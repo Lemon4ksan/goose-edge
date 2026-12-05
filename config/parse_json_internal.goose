@@ -5,8 +5,10 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
+
+namespace core = wing_core;
 
 fn read_json_str<B>(r: json::Reader&, dst: B&, had_err: bool&) {
     guard json::peek(r) == '"' else {

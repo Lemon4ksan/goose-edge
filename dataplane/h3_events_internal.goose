@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -14,6 +14,13 @@ import .h2_slab_internal;
 import .stream_shared_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http3 = wing_http3;
+namespace proxy = wing_proxy;
+namespace quic = wing_quic;
+namespace rfc = wing_rfc;
 
 // ---- QUIC Event & HTTP/3 Session Event Dispatchers -----------------------
 
@@ -494,14 +501,14 @@ fn open_h3_conn_on_handshake(
     }
     conn.h3_opened = true;
 
-    let h3_settings = fingerprint::H3Settings { .. };
+    let h3_settings = rfc::H3Settings { .. };
     var p_ctrl: u8[..128] = [];
     var p_qenc: u8[..16]  = [];
     var p_qdec: u8[..16]  = [];
-    guard quic::encode_varint(rfc::H3_STREAM_CONTROL, p_ctrl)
+    guard rfc::encode_varint(rfc::H3_STREAM_CONTROL, p_ctrl)
         && http3::encode_settings_frame(p_ctrl, h3_settings)
-        && quic::encode_varint(rfc::H3_STREAM_QPACK_ENCODER, p_qenc)
-        && quic::encode_varint(rfc::H3_STREAM_QPACK_DECODER, p_qdec)
+        && rfc::encode_varint(rfc::H3_STREAM_QPACK_ENCODER, p_qenc)
+        && rfc::encode_varint(rfc::H3_STREAM_QPACK_DECODER, p_qdec)
         && conn.ctrl_tx.try_set(p_ctrl[..])
         && conn.qenc_tx.try_set(p_qenc[..])
         && conn.qdec_tx.try_set(p_qdec[..]) else {

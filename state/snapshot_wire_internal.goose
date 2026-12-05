@@ -4,9 +4,14 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .types;
+
+namespace auth = wing_auth;
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace server = wing_server;
 
 fn sync_snapshot_sni(snap: state::RuntimeSnapshot&) -> bool {
     server::clear_sni_registry(snap.sni);

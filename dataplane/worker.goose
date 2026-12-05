@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import router.router;
 import state.state;
@@ -22,6 +22,11 @@ import .h3_slot_internal;
 import .h3_loop_internal;
 import .http3_frontend;
 import .worker_internal;
+
+namespace core = wing_core;
+namespace net = wing_net;
+namespace security = wing_security;
+namespace tls = wing_tls;
 
 extern fn edge_epoll_wait_events(
     epfd:       i64,

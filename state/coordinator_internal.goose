@@ -4,9 +4,15 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .types;
+
+namespace core = wing_core;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 // Extracts `validity_not_after` Unix seconds from the leaf `CERTIFICATE` block in `cert_pem`.
 //

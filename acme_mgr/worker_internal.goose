@@ -4,10 +4,13 @@
 namespace acme_mgr_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .storage_internal;
 import .storage;
+
+namespace client = wing_client;
+namespace core = wing_core;
 
 const ACME_RENEWAL_INTERVAL_SEC: i64 = 21600;
 const ACME_STANDBY_POLL_SEC:     i64 = 30;

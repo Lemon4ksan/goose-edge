@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -12,6 +12,10 @@ import .runtime_internal;
 import .conn_io_internal;
 import .conn_fsm;
 import .conn_upstream_internal;
+
+namespace core = wing_core;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
 
 fn drain_relay_to_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     let ri = slot.relay_buf_idx as i64;

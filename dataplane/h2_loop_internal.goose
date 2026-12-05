@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .proxy_core;
@@ -17,6 +17,12 @@ import .stream_shared_internal;
 import .h2_slot_internal;
 import .h2_upstream_internal;
 import .h2_relay_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http2 = wing_http2;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
 
 // ---- H2 Session Event Handling (RequestHead / Data / End / Reset / GoAway) -
 

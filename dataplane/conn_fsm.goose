@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import router.router;
 import state.state;
 import .types;
@@ -12,6 +12,10 @@ import .proxy_core_internal;
 import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
+
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
 
 // Selects an untried healthy target in `slot.pool_idx` for a retry after connect failure.
 fn select_retry_upstream_target(

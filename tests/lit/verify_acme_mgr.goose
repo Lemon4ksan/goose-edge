@@ -4,9 +4,17 @@
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace client = wing_client;
+namespace core = wing_core;
+namespace net = wing_net;
+namespace rfc = wing_rfc;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 // ---- Mock Bridge & Coordinator Integration ---------------------------------
 
@@ -29,7 +37,7 @@ struct MockAcmeBridge {
     installed_key:     u8[..8192]  = [],
 }
 
-fn client::acme_publish_http01(b: MockAcmeBridge&, token: const u8[:], key_auth: const u8[:]) -> bool {
+fn wing_client::acme_publish_http01(b: MockAcmeBridge&, token: const u8[:], key_auth: const u8[:]) -> bool {
     b.publish_count += 1;
     b.active_challenges += 1;
     guard b.last_token.try_set(token) else { return false; }
@@ -44,7 +52,7 @@ fn client::acme_publish_http01(b: MockAcmeBridge&, token: const u8[:], key_auth:
     return true;
 }
 
-fn client::acme_clear_http01(b: MockAcmeBridge&, token: const u8[:]) {
+fn wing_client::acme_clear_http01(b: MockAcmeBridge&, token: const u8[:]) {
     b.clear_count += 1;
     if b.active_challenges > 0 {
         b.active_challenges -= 1;

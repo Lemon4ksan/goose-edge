@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -13,6 +13,9 @@ import .conn_fsm;
 import .h2_loop_internal;
 import .h3_slot_internal;
 import .h3_loop_internal;
+
+namespace core = wing_core;
+namespace net = wing_net;
 
 fn abort_connecting_tcp_slot_for_reselect(
     w:          dataplane::WorkerRuntime&,

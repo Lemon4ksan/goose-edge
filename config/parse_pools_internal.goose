@@ -5,9 +5,11 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
 import .parse_json_internal;
+
+namespace proxy = wing_proxy;
 
 // Parses a health-check probe mode (`"http"` or `"tcp"`).
 //

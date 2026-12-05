@@ -5,8 +5,10 @@ namespace acme_mgr;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .storage_internal;
+
+namespace core = wing_core;
 
 // Loads an existing PKCS#8 P-256 private key from disk or generates and persists a new key atomically.
 // Never overwrites an existing corrupt or invalid key file.

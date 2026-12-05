@@ -4,8 +4,13 @@
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import edge from "../..";
+
+namespace client = wing_client;
+namespace core = wing_core;
+namespace security = wing_security;
 
 struct TestAcmeBridge {
     publish_count: i32 = 0,
@@ -13,14 +18,14 @@ struct TestAcmeBridge {
     install_count: i32 = 0,
 }
 
-fn client::acme_publish_http01(b: TestAcmeBridge&, token: const u8[:], key_auth: const u8[:]) -> bool {
+fn wing_client::acme_publish_http01(b: TestAcmeBridge&, token: const u8[:], key_auth: const u8[:]) -> bool {
     let _ = token;
     let _ = key_auth;
     b.publish_count += 1;
     return true;
 }
 
-fn client::acme_clear_http01(b: TestAcmeBridge&, token: const u8[:]) {
+fn wing_client::acme_clear_http01(b: TestAcmeBridge&, token: const u8[:]) {
     let _ = token;
     b.clear_count += 1;
 }

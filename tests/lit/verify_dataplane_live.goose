@@ -8,9 +8,16 @@
 // CHECK: DATAPLANE_STREAM_BOUNDARY_OK
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace core = wing_core;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
+namespace tls = wing_tls;
 
 const SSE_COUNT:     i32 = 4;
 const WS_COUNT:      i32 = 4;
@@ -666,10 +673,7 @@ fn finish_mock_http_body(c: MockConn&, hits_ring: const core::SpscRing&) {
 }
 
 thread_fn mock_upstream_server_worker(args: MockUpstreamArgs) {
-    var conns: MockConn[32];
-    for i in 32 {
-        conns[i] = MockConn { .. };
-    }
+    var conns: MockConn[32] = [MockConn { .. }; 32];
     var sse_released = false;
     var stop_val: u64      = 0;
     var scratch:  u8[8192] = [0; 8192];

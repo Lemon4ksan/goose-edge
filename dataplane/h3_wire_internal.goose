@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -13,6 +13,13 @@ import .h2_slab_internal;
 import .h2_slot_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http3 = wing_http3;
+namespace proxy = wing_proxy;
+namespace quic = wing_quic;
+namespace server = wing_server;
 
 // ---- QUIC SNI, Server Preambles, GOAWAY & H3 Wire Encoding ---------------
 

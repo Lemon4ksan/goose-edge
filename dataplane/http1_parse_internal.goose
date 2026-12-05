@@ -4,10 +4,16 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import router.router;
 import .types;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
+namespace server = wing_server;
 
 const CONN_FLAG_PROTECTED:  u8 = 1;
 const CONN_FLAG_CLOSE:      u8 = 2;

@@ -5,7 +5,10 @@ namespace acme_mgr_internal;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+
+namespace core = wing_core;
+namespace tls = wing_tls;
 
 const MAX_STORAGE_DIR_LEN:        i64 = 256;
 const MAX_DOMAIN_NAME_LEN:        i64 = 253;

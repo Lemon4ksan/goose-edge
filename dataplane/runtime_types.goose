@@ -4,9 +4,19 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http_internal = wing_http_internal;
+namespace http2 = wing_http2;
+namespace http3 = wing_http3;
+namespace proxy = wing_proxy;
+namespace quic = wing_quic;
+namespace security = wing_security;
+namespace tls = wing_tls;
 
 const MAX_WORKER_CONN_SLOTS:        i32 = 2048;
 const WORKER_EPOLL_BATCH_CAP:       i64 = 256;

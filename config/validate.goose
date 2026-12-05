@@ -4,9 +4,11 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
 import .validate_internal;
+
+namespace core = wing_core;
 
 // Validates semantic invariants, cross-references, and security bounds on `cfg`.
 fn validate_config(cfg: const EdgeConfig&) -> bool {

@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import .types;
@@ -13,6 +13,13 @@ import .runtime_types;
 import .runtime_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
+
+namespace core = wing_core;
+namespace http3 = wing_http3;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace quic = wing_quic;
+namespace rfc = wing_rfc;
 
 const H3_ALPN_WIRE:                 const u8[:] = "\x02h3";
 const H3_MAX_CONNS_PER_LISTENER:    i32         = 64;

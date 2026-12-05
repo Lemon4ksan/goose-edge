@@ -4,13 +4,18 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import router.router;
 import state.state;
 import .types;
 import .runtime_types;
 import .conn_io_internal;
+
+namespace http = wing_http;
+namespace http2 = wing_http2;
+namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
 const H2_STREAM_MAX_PER_WORKER:      i64 = 1024;
 const H2_SLAB_BYTES:                 i64 = 4096;

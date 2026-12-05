@@ -4,9 +4,11 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
 import .metrics_internal;
+
+namespace core = wing_core;
 
 // Serializes the live coordinator state (`/_lb/status`) as RFC 8259 JSON into `out`.
 fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {

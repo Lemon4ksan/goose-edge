@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -14,6 +14,13 @@ import .conn_io_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
 import .h2_slot_internal;
+
+namespace core = wing_core;
+namespace http2 = wing_http2;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
+namespace tls = wing_tls;
 
 // ---- H2 Stream Upstream Connect, TLS & Head Write ------------------------
 

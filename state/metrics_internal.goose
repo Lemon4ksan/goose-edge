@@ -4,8 +4,11 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
+
+namespace core = wing_core;
+namespace proxy = wing_proxy;
 
 inline fn policy_to_name(p: proxy::LbPolicy) -> const u8[:] {
     return match p {

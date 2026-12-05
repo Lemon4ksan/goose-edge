@@ -4,9 +4,18 @@
 // CHECK: DATAPLANE_H2_MULTIPLEX_OK
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace http2 = wing_http2;
+namespace net = wing_net;
+namespace rfc = wing_rfc;
+namespace tls = wing_tls;
+namespace wire = wing_wire;
 
 const H2_CLIENT_PREFACE:   const u8[:] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_LARGE_BODY_LEN:   i64         = 65536;

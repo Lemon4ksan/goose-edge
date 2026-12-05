@@ -4,8 +4,12 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
+
+namespace core = wing_core;
+namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
 inline fn is_valid_alpn_protocol(proto: const u8[:]) -> bool {
     return proto == "http/1.1" || proto == "h2" || proto == "h3";

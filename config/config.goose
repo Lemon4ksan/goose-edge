@@ -6,7 +6,7 @@ namespace config;
 import std;
 import os;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 import .types;
 import .parse_json_internal;
@@ -15,6 +15,8 @@ import .parse;
 import .validate_internal;
 import .validate;
 import .env_internal;
+
+namespace core = wing_core;
 
 // Updates or clears a process environment variable (`val == ""` unsets it); returns 0 on success.
 extern fn set_process_env(key: const u8[:], val: const u8[:]) -> i32 = "edge_setenv";

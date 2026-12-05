@@ -4,11 +4,15 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import control.control;
 import acme_mgr.acme_mgr;
 import .types_internal;
+
+namespace client = wing_client;
+namespace core = wing_core;
+namespace net = wing_net;
 
 var g_ctrl_exit_ring: core::SpscRing = core::SpscRing { .. };
 var g_acme_stop_ring: core::SpscRing = core::SpscRing { .. };
@@ -133,7 +137,7 @@ fn wait_acme_coord_ack(ack_ring: const core::SpscRing&) -> bool {
     return false;
 }
 
-fn client::acme_publish_http01(
+fn wing_client::acme_publish_http01(
     b:        gateway_internal::GatewayAcmeBridge&,
     token:    const u8[:],
     key_auth: const u8[:],
@@ -158,7 +162,7 @@ fn client::acme_publish_http01(
     return true;
 }
 
-fn client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token: const u8[:]) {
+fn wing_client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token: const u8[:]) {
     if b.acme_storage_dir.len > 0 {
         let _ = acme_mgr::delete_http01_challenge_file(b.acme_storage_dir[..], token);
     }

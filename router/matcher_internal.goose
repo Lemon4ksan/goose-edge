@@ -4,8 +4,10 @@
 namespace router_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
+
+namespace core = wing_core;
 
 const HOST_TIER_NONE:     i32 = 0;
 const HOST_TIER_CATCHALL: i32 = 1;

@@ -4,9 +4,15 @@
 namespace control_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import .handler_parse_internal;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace net = wing_net;
+namespace server = wing_server;
+namespace tls = wing_tls;
 
 fn verify_tls_pem_pair(cert_path: const u8[:], key_path: const u8[:]) -> bool {
     guard cert_path.len > 0 && key_path.len > 0 else { return false; }

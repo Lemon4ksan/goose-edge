@@ -4,13 +4,17 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import .types;
 import .runtime_types;
 import .runtime_internal;
 import .h3_slot_internal;
+
+namespace core = wing_core;
+namespace net = wing_net;
+namespace quic = wing_quic;
 
 // Binds an opened dual-stack UDP socket to a QUIC server endpoint on `w.poller`.
 fn worker_attach_h3_listener(

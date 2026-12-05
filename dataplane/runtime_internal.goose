@@ -4,10 +4,16 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import state.state;
 import .types;
 import .runtime_types;
+
+namespace core = wing_core;
+namespace http2 = wing_http2;
+namespace net = wing_net;
+namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
 fn find_snapshot_listener_idx(snap: const state::RuntimeSnapshot&, name: const u8[:]) -> i32 {
     for &l, i in snap.listeners {

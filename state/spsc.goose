@@ -4,8 +4,10 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import .types;
+
+namespace core = wing_core;
 
 const MAX_SPSC_PARTIAL_SLOTS: i64 = 128;
 const SPSC_SLAB_BYTES:        i64 = 4096;

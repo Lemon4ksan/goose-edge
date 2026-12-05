@@ -4,7 +4,10 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+
+namespace core = wing_core;
+namespace proxy = wing_proxy;
 
 const MAX_LISTENERS:                 i64 = 16;
 const MAX_SNI_CERTS:                 i64 = 32;

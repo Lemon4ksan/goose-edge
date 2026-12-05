@@ -4,7 +4,7 @@
 namespace gateway;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
 import control.control;
@@ -20,6 +20,9 @@ import .bridges_internal;
 import .workers_internal;
 import .coordinator_internal;
 import .lifecycle_internal;
+
+namespace core = wing_core;
+namespace net = wing_net;
 
 fn boot_gateway_from_file(
     config_path: const u8[:],

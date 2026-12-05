@@ -5,8 +5,11 @@
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import edge from "../..";
+
+namespace proxy = wing_proxy;
 
 fn append_minimal_valid_json(out: u8[>..]&) {
     out.clear();

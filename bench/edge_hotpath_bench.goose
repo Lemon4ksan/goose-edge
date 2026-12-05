@@ -4,9 +4,13 @@
 // RUN: goose build --offline -O2 --include %prof_hook -o %t.exe %s
 // RUN: %t.exe
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "..";
+
+namespace core = wing_core;
+namespace security = wing_security;
 
 fn bench_make_route(
     name:         const u8[:],

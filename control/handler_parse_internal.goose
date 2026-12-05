@@ -5,9 +5,13 @@ namespace control_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.2.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import config.config;
 import state.state;
+
+namespace core = wing_core;
+namespace http = wing_http;
+namespace rfc = wing_rfc;
 
 const MAX_CONTROL_HEADER_BYTES: i64         = config::MAX_HEADER_BYTES_LIMIT;
 const MAX_CONTROL_BODY_BYTES:   i64         = 65536;
