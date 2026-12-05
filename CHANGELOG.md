@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.1.0...v0.2.0) (2026-12-05)
+
+
+### Bug Fixes
+
+* **dataplane,control,state,ci:** fix pooled FD double-close, H2 spin, H3 accounting/TLS stall, and CI v2026.5 ([7854d6d](https://github.com/Lemon4ksan/goose-edge/commit/7854d6dbfaded7b9847b958cf0a636715f763248))
+
+
+### Performance Improvements
+
+* **dataplane,gateway,state:** pool H3 buffers, remove hot copies/dead code, and zero all 25 smells ([dafeb0e](https://github.com/Lemon4ksan/goose-edge/commit/dafeb0e2af9db54e4643dfb60e4f34f0724a73a6))
+* **dataplane,router:** eliminate 95.8% of kept BCE checks and speed up H1/proxy/router hot paths ([ea42ecf](https://github.com/Lemon4ksan/goose-edge/commit/ea42ecf3628cb44964e06d13d99a140fce06b23b))
+
+
+### Documentation
+
+* update Quick start for Goose v2026.5 and goose-wing v0.3.0 ([d074dc3](https://github.com/Lemon4ksan/goose-edge/commit/d074dc3217a4cc96cfdced1e675ed3ccdb1f439e))
+
 ## 0.1.0 (2026-11-30)
 
 
