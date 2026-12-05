@@ -450,14 +450,13 @@ fn h2_conn_has_ingress_backpressure(w: const dataplane::WorkerRuntime&, conn_idx
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return false; }
     guard w.conns[ci].h2_req_body_streams > 0 else { return false; }
     var cur = w.conns[ci].h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
         if hs.in_use && hs.req_body_bytes >= H2_MAX_REQ_STAGING_PRESSURE {
             return true;
         }
         cur = hs.next_on_conn;
-        guard_steps += 1;
     }
     return false;
 }

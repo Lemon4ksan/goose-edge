@@ -226,7 +226,7 @@ fn dispatch_epoll_ready_events(
 }
 
 fn sweep_worker_deadlines(w: dataplane::WorkerRuntime&, now_ns: u64) {
-    var next_min: u64 = 0;
+    var next_min = 0 as u64;
     for i in w.conns.len {
         let s .= w.conns[i];
         guard s.in_use else { continue; }
@@ -258,15 +258,14 @@ fn note_h2_conn_deadlines(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return; }
     note_worker_deadline(w, w.conns[ci].deadline_ns);
     var cur = w.conns[ci].h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
         let nxt = hs.next_on_conn;
         if hs.in_use {
             note_worker_deadline(w, hs.deadline_ns);
         }
         cur = nxt;
-        guard_steps += 1;
     }
 }
 

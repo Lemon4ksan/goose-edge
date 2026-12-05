@@ -128,7 +128,7 @@ thread_fn control_plane_thread(args: ControlThreadArgs) {
 fn wait_acme_coord_ack(ack_ring: const core::SpscRing&) -> bool {
     let dl = core::deadline_after(core::millis(ACME_BRIDGE_TIMEOUT_MS));
     while dl.remaining().nanos > 0 && !gateway_acme_should_stop() {
-        var ack_val: u64 = 0;
+        var ack_val = 0 as u64;
         if core::spsc_pop(ack_ring, ack_val) {
             return ack_val == 1;
         }

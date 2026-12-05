@@ -219,7 +219,7 @@ fn worker_accept_conn(
             return false;
         }
     } else if lcfg.protocol == config::ListenerProtocol.Https {
-        let ep, ok_tls = dataplane_internal::open_server_tls_for_slot(snap, listener_idx);
+        let ep, ok_tls = dataplane_internal::open_server_tls_for_slot(w, snap, listener_idx);
         if !ok_tls {
             dataplane_internal::release_aborted_accept_slot(w, conn_idx);
             return false;

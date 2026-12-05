@@ -251,9 +251,12 @@ fn h3_stream_resp_head_work(
 ) -> bool {
     guard !s.resp_head_parsed else { return false; }
     guard !h3_stream_tx_pressured(s) else { return false; }
-    if core::fast_find_crlfcrlf(s.upstream_rx[..]) >= 0 { return true; }
-    if s.upstream_rx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
-    return stream_upstream_plaintext_drained_len(w, s, s.upstream_rx.len);
+    let rxi = s.upstream_rx_buf_idx as i64;
+    guard rxi >= 0 && rxi < w.io_16k_bufs.len else { return false; }
+    let urx .= w.io_16k_bufs[rxi].data;
+    if core::fast_find_crlfcrlf(urx[..]) >= 0 { return true; }
+    if urx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
+    return stream_upstream_plaintext_drained_len(w, s, urx.len);
 }
 
 fn h3_stream_dial_or_tls_work(
@@ -265,7 +268,9 @@ fn h3_stream_dial_or_tls_work(
     }
     if s.stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
         if s.upstream_eof && !s.upstream_tls_more_in { return true; }
-        if s.upstream_tls_more_in && s.upstream_rx.len < s.upstream_rx.cap { return true; }
+        if s.upstream_tls_more_in && dataplane_internal::stream_io_has_room(w, s.upstream_rx_buf_idx) {
+            return true;
+        }
         let ti = s.upstream_tls_buf_idx as i64;
         if s.has_upstream_tls && ti >= 0 && ti < w.tls_bufs.len &&
            w.tls_bufs[ti].tx.len < w.tls_bufs[ti].tx.cap &&
@@ -284,14 +289,18 @@ fn h3_stream_req_body_work(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {
-    let c2u_free = ring_free_space(s.relay.c2u);
+    let ri = s.relay_buf_idx as i64;
+    guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
+    let c2u_free = ring_free_space(w.relay_bufs[ri].c2u);
     let min_body_free = if s.req_body_mode == proxy::StreamBodyMode.Chunked {
         H2_CHUNK_PREFIX_RESERVE
     } else {
         0
     };
     if s.req_body_bytes_queued > 0 && c2u_free > min_body_free { return true; }
-    if proxy::incoming_slice(s.relay.c2u).len > 0 && h3_stream_has_tx_headroom(w, s) { return true; }
+    if proxy::incoming_slice(w.relay_bufs[ri].c2u).len > 0 && h3_stream_has_tx_headroom(w, s) {
+        return true;
+    }
     guard s.req_end_seen && !s.req_end_flushed && s.req_body_bytes_queued == 0 else {
         return false;
     }
@@ -304,14 +313,18 @@ fn h3_stream_resp_body_work(
     pressured: bool,
 ) -> bool {
     guard s.resp_head_sent && !s.resp_fin_sent else { return false; }
-    if !s.relay.resp_done && s.upstream_rx.len > 0 && !s.resp_chunk_stalled &&
-       ring_free_space(s.relay.u2c) > 0 {
+    let ri = s.relay_buf_idx as i64;
+    guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
+    let rel .= w.relay_bufs[ri];
+    let rx_len = dataplane_internal::stream_io_len(w, s.upstream_rx_buf_idx);
+    if !rel.resp_done && rx_len > 0 && !s.resp_chunk_stalled &&
+       ring_free_space(rel.u2c) > 0 {
         return true;
     }
-    if !s.relay.resp_done && stream_upstream_plaintext_drained_len(w, s, s.upstream_rx.len) {
+    if !rel.resp_done && stream_upstream_plaintext_drained_len(w, s, rx_len) {
         return true;
     }
-    return !pressured && (proxy::incoming_slice(s.relay.u2c).len > 0 || s.relay.resp_done);
+    return !pressured && (proxy::incoming_slice(rel.u2c).len > 0 || rel.resp_done);
 }
 
 fn h3_stream_has_relay_body_work(
@@ -322,7 +335,7 @@ fn h3_stream_has_relay_body_work(
     if h3_stream_req_body_work(w, s) { return true; }
     let pressured = h3_stream_tx_pressured(s);
     if !pressured && s.has_upstream_tls && s.upstream_tls_more_in &&
-       s.upstream_rx.len < s.upstream_rx.cap {
+       dataplane_internal::stream_io_has_room(w, s.upstream_rx_buf_idx) {
         return true;
     }
     if h3_stream_resp_head_work(w, s) { return true; }

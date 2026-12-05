@@ -66,7 +66,7 @@ fn h3_stream_wants_upstream_read(
     let paused = stream.h3_send_stalled || stream.tx_slab_bytes >= H3_STREAM_MAX_TX_SLAB_BYTES;
     let tls_room = !stream.has_upstream_tls ||
         dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx);
-    return !paused && stream.upstream_rx.len < stream.upstream_rx.cap && tls_room;
+    return !paused && dataplane_internal::stream_io_has_room(w, stream.upstream_rx_buf_idx) && tls_room;
 }
 
 fn h3_stream_wants_upstream_write(
@@ -80,9 +80,11 @@ fn h3_stream_wants_upstream_write(
     let head_unsent = core::sub_sat_i64(stream.up_head_bytes, stream.up_head_sent_off) > 0;
     let body_eof_pend = stream.req_end_seen && !stream.req_end_flushed &&
         stream.req_body_bytes_queued == 0;
-    return stream.upstream_tx.len > 0 || pend ||
-        head_unsent || proxy::incoming_slice(stream.relay.c2u).len > 0 ||
-        stream.req_body_bytes_queued > 0 || body_eof_pend;
+    let ri = stream.relay_buf_idx as i64;
+    let c2u_has = ri >= 0 && ri < w.relay_bufs.len &&
+        proxy::incoming_slice(w.relay_bufs[ri].c2u).len > 0;
+    return dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) > 0 || pend ||
+        head_unsent || c2u_has || stream.req_body_bytes_queued > 0 || body_eof_pend;
 }
 
 fn h3_handshake_poll_interest(
@@ -167,8 +169,19 @@ fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3Strea
     if stream.upstream_tls_buf_idx >= 0 {
         dataplane_internal::free_tls_side_buf(w, stream.upstream_tls_buf_idx);
     }
-    core::secure_zeroize_slice(stream.upstream_rx[..]);
-    core::secure_zeroize_slice(stream.upstream_tx[..]);
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    if rxi >= 0 && rxi < w.io_16k_bufs.len {
+        core::secure_zeroize_slice(w.io_16k_bufs[rxi].data[..]);
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_rx_buf_idx);
+    }
+    let txi = stream.upstream_tx_buf_idx as i64;
+    if txi >= 0 && txi < w.io_16k_bufs.len {
+        core::secure_zeroize_slice(w.io_16k_bufs[txi].data[..]);
+        dataplane_internal::free_stream_io_buf(w, stream.upstream_tx_buf_idx);
+    }
+    if stream.relay_buf_idx >= 0 {
+        dataplane_internal::free_relay_buf(w, stream.relay_buf_idx);
+    }
     stream = dataplane::H3StreamSlot { .. };
 }
 
@@ -255,8 +268,14 @@ fn close_h3_stream_upstream(
     now_ns: u64,
 ) {
     dataplane_internal::close_slot_upstream_core(w, snap, stream, mode, now_ns);
-    stream.upstream_rx.clear();
-    stream.upstream_tx.clear();
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    if rxi >= 0 && rxi < w.io_16k_bufs.len {
+        w.io_16k_bufs[rxi].data.clear();
+    }
+    let txi = stream.upstream_tx_buf_idx as i64;
+    if txi >= 0 && txi < w.io_16k_bufs.len {
+        w.io_16k_bufs[txi].data.clear();
+    }
     stream.up_head_sent_off = 0;
 }
 
@@ -498,7 +517,7 @@ inline fn h3_stream_has_tx_headroom(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {
-    if s.upstream_tx.len >= s.upstream_tx.cap { return false; }
+    if !dataplane_internal::stream_io_has_room(w, s.upstream_tx_buf_idx) { return false; }
     let ti = s.upstream_tls_buf_idx as i64;
     if s.has_upstream_tls && ti >= 0 && ti < w.tls_bufs.len &&
         w.tls_bufs[ti].tx.len >= w.tls_bufs[ti].tx.cap {

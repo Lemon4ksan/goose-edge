@@ -57,11 +57,16 @@ fn emit_final_h3_stream_resp_head(
     w.h3_wire_scratch.clear();
     guard ok_q else { return RespHeadStep.Invalid; }
 
-    stream.upstream_rx.compact_wire_buffer(meta.consumed);
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    let ri = stream.relay_buf_idx as i64;
+    guard rxi >= 0 && rxi < w.io_16k_bufs.len && ri >= 0 && ri < w.relay_bufs.len else {
+        return RespHeadStep.Invalid;
+    }
+    w.io_16k_bufs[rxi].data.compact_wire_buffer(meta.consumed);
     stream.resp_head_parsed = true;
     stream.resp_head_sent = true;
     stream.last_resp_status = meta.status_code;
-    apply_stream_resp_body_framing_common(stream, stream.relay, meta, is_empty);
+    apply_stream_resp_body_framing_common(stream, w.relay_bufs[ri], meta, is_empty);
     return RespHeadStep.FinalSent;
 }
 
@@ -91,8 +96,10 @@ fn emit_h3_interim_1xx_head(
     ) else {
         return RespHeadStep.Fail502;
     }
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    guard rxi >= 0 && rxi < w.io_16k_bufs.len else { return RespHeadStep.Invalid; }
     stream.interim_1xx_count = core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
-    stream.upstream_rx.compact_wire_buffer(meta.consumed);
+    w.io_16k_bufs[rxi].data.compact_wire_buffer(meta.consumed);
     let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], false);
     w.h3_wire_scratch.clear();
     guard ok_q else { return RespHeadStep.Fail502; }
@@ -109,7 +116,10 @@ fn process_one_h3_stream_resp_head(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return RespHeadStep.Invalid; }
     let stream .= w.h3_streams[si];
-    if stream.upstream_rx.len == 0 {
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    guard rxi >= 0 && rxi < w.io_16k_bufs.len else { return RespHeadStep.Invalid; }
+    let urx .= w.io_16k_bufs[rxi].data;
+    if urx.len == 0 {
         return if stream_upstream_plaintext_drained_len(w, stream, 0) {
             RespHeadStep.Fail502
         } else {
@@ -118,12 +128,12 @@ fn process_one_h3_stream_resp_head(
     }
     var meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
     let rc = parse_h2_upstream_head(
-        stream.upstream_rx[..], stream.req_method[..], w.tmp_hdrs_scratch, out_hdrs, out_arena, meta,
+        urx[..], stream.req_method[..], w.tmp_hdrs_scratch, out_hdrs, out_arena, meta,
     );
     if rc == 0 {
         let tls_pending = stream.has_upstream_tls && stream.upstream_tls_more_in;
         if (stream.upstream_eof && !tls_pending) ||
-           stream.upstream_rx.len >= H3_MAX_UPSTREAM_HEADER_BYTES {
+           urx.len >= H3_MAX_UPSTREAM_HEADER_BYTES {
             return RespHeadStep.Fail502;
         }
         return RespHeadStep.Pending;
@@ -142,12 +152,12 @@ fn run_h3_stream_resp_head_loop(
     snap:       const state::RuntimeSnapshot&,
     stream_idx: i32,
 ) -> RespHeadStep {
-    var hdrs = http::HeaderMap { .. };
+    http::reset_for_keep_alive(w.up_head_scratch.headers);
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
 
     for _ in 6 {
-        let st = process_one_h3_stream_resp_head(w, snap, stream_idx, hdrs, arena);
+        let st = process_one_h3_stream_resp_head(w, snap, stream_idx, w.up_head_scratch.headers, arena);
         if st == RespHeadStep.InterimSent { continue; }
         return st;
     }
@@ -178,22 +188,28 @@ fn process_h3_stream_response_head(
 }
 
 fn feed_h3_stream_upstream_resp(
-    w:      const dataplane::WorkerRuntime&,
+    w:      dataplane::WorkerRuntime&,
     stream: dataplane::H3StreamSlot&,
     moved:  bool&,
 ) -> bool {
     moved = false;
-    if !stream.resp_is_chunked {
-        return feed_stream_unframed_resp_buf(w, stream, stream.upstream_rx, stream.relay, moved);
+    let rxi = stream.upstream_rx_buf_idx as i64;
+    let ri = stream.relay_buf_idx as i64;
+    guard rxi >= 0 && rxi < w.io_16k_bufs.len && ri >= 0 && ri < w.relay_bufs.len else {
+        return false;
     }
-    while stream.upstream_rx.len > 0 && !stream.relay.resp_done {
-        let rc = feed_one_stream_chunked_resp_slice_buf(stream, stream.upstream_rx, stream.relay, moved);
+    let urx .= w.io_16k_bufs[rxi].data;
+    let rel .= w.relay_bufs[ri];
+    if !stream.resp_is_chunked {
+        return feed_stream_unframed_resp_buf(w, stream, urx, rel, moved);
+    }
+    while urx.len > 0 && !rel.resp_done {
+        let rc = feed_one_stream_chunked_resp_slice_buf(stream, urx, rel, moved);
         if rc < 0 { return false; }
         stream.resp_chunk_stalled = (rc == 0);
         if rc != 1 { break; }
     }
-    return !stream_upstream_plaintext_drained_len(w, stream, stream.upstream_rx.len) ||
-        stream.relay.resp_done;
+    return !stream_upstream_plaintext_drained_len(w, stream, urx.len) || rel.resp_done;
 }
 
 fn pump_h3_resp_u2c_to_tx_slabs(
@@ -203,8 +219,10 @@ fn pump_h3_resp_u2c_to_tx_slabs(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return false; }
     let stream .= w.h3_streams[si];
+    let ri = stream.relay_buf_idx as i64;
+    guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
     while stream.tx_slab_bytes < H3_STREAM_MAX_TX_SLAB_BYTES {
-        let u2c_unread = proxy::relay_drain_to_client(stream.relay);
+        let u2c_unread = proxy::relay_drain_to_client(w.relay_bufs[ri]);
         if u2c_unread.len == 0 { break; }
         w.h3_wire_scratch.clear();
         let take = min(u2c_unread.len, 4080);
@@ -222,9 +240,10 @@ fn pump_h3_resp_u2c_to_tx_slabs(
             return false;
         }
         w.h3_wire_scratch.clear();
-        let _ = proxy::relay_advance_client(stream.relay, take);
+        let _ = proxy::relay_advance_client(w.relay_bufs[ri], take);
     }
-    if stream.relay.resp_done && proxy::incoming_slice(stream.relay.u2c).len == 0 && !stream.resp_fin_sent {
+    if w.relay_bufs[ri].resp_done && proxy::incoming_slice(w.relay_bufs[ri].u2c).len == 0 &&
+       !stream.resp_fin_sent {
         stream.resp_fin_pending = true;
     }
     return pump_h3_stream_tx_to_quic(w, stream_idx) != H3TxFlushState.Closed;
@@ -248,17 +267,20 @@ fn finish_h3_stream_relay(
     let sid = stream.stream_id;
     let req_incomplete = !stream.req_end_seen;
 
-    let rings_empty = proxy::relay_drain_to_upstream(stream.relay).len == 0 &&
-        proxy::relay_drain_to_client(stream.relay).len == 0;
+    let ri = stream.relay_buf_idx as i64;
+    let has_rel = ri >= 0 && ri < w.relay_bufs.len;
+    let rings_empty = has_rel &&
+        proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len == 0 &&
+        proxy::relay_drain_to_client(w.relay_bufs[ri]).len == 0;
     let can_pool = stream_can_pool_upstream_flags(
         w,
         stream,
         StreamPoolFlags {
             req_body_empty: stream.req_end_flushed && stream.req_body_bytes_queued == 0,
-            req_done:       stream.relay.req_done,
-            resp_done:      stream.relay.resp_done,
-            urx_empty:      stream.upstream_rx.len == 0,
-            utx_empty:      stream.upstream_tx.len == 0,
+            req_done:       has_rel && w.relay_bufs[ri].req_done,
+            resp_done:      has_rel && w.relay_bufs[ri].resp_done,
+            urx_empty:      dataplane_internal::stream_io_len(w, stream.upstream_rx_buf_idx) == 0,
+            utx_empty:      dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) == 0,
             rings_empty:    rings_empty,
         },
     );
@@ -295,13 +317,18 @@ fn pump_h3_c2u_upstream_phase(
         );
         return false;
     }
-    let c2u_unread = proxy::relay_drain_to_upstream(stream.relay);
-    let tx_free = stream.upstream_tx.cap - stream.upstream_tx.len;
-    if c2u_unread.len > 0 && tx_free > 0 {
-        let take = min(c2u_unread.len, tx_free);
-        if take > 0 && take <= c2u_unread.len && stream.upstream_tx.try_append(c2u_unread[..take]) {
-            let _ = proxy::relay_advance_upstream(stream.relay, take);
-            req_moved = true;
+    let ri = stream.relay_buf_idx as i64;
+    let txi = stream.upstream_tx_buf_idx as i64;
+    if ri >= 0 && ri < w.relay_bufs.len && txi >= 0 && txi < w.io_16k_bufs.len {
+        let c2u_unread = proxy::relay_drain_to_upstream(w.relay_bufs[ri]);
+        let utx .= w.io_16k_bufs[txi].data;
+        let tx_free = utx.cap - utx.len;
+        if c2u_unread.len > 0 && tx_free > 0 {
+            let take = min(c2u_unread.len, tx_free);
+            if take > 0 && take <= c2u_unread.len && utx.try_append(c2u_unread[..take]) {
+                let _ = proxy::relay_advance_upstream(w.relay_bufs[ri], take);
+                req_moved = true;
+            }
         }
     }
     guard pump_h3_stream_tx_to_upstream(w, stream) else {
@@ -398,8 +425,9 @@ fn step_h3_stream_relay_body(
         let r_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
         stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, r_ms);
     }
-    if stream.resp_fin_sent && stream.tx_slab_bytes == 0 && stream.relay.resp_done &&
-       proxy::incoming_slice(stream.relay.u2c).len == 0 {
+    let ri = stream.relay_buf_idx as i64;
+    if stream.resp_fin_sent && stream.tx_slab_bytes == 0 && ri >= 0 && ri < w.relay_bufs.len &&
+       w.relay_bufs[ri].resp_done && proxy::incoming_slice(w.relay_bufs[ri].u2c).len == 0 {
         finish_h3_stream_relay(w, snap, stream_idx, now_ns);
     }
 }

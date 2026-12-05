@@ -50,12 +50,13 @@ fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplan
     guard raw.len > 0 else { return 0; }
     let take = min(raw.len, free_sp - H2_CHUNK_PREFIX_RESERVE);
     guard take > 0 && take <= raw.len else { return 0; }
-    var framed: u8[..16384] = [];
-    (take as u64).format_u64_hex(framed, false);
-    guard framed.try_append("\r\n") && framed.try_append(raw[..take])
-        && framed.try_append("\r\n") else { return -1; }
-    let acc, ok = proxy::relay_feed_client(w.relay_bufs[ri], framed[..]);
-    guard ok && acc == framed.len else { return -1; }
+    var hdr_wire: u8[..24] = [];
+    (take as u64).format_u64_hex(hdr_wire, false);
+    guard hdr_wire.try_append("\r\n") else { return -1; }
+    let n1, o1 = proxy::relay_feed_client(w.relay_bufs[ri], hdr_wire[..]);
+    let n2, o2 = proxy::relay_feed_client(w.relay_bufs[ri], raw[..take]);
+    let n3, o3 = proxy::relay_feed_client(w.relay_bufs[ri], "\r\n");
+    guard o1 && o2 && o3 && n1 == hdr_wire.len && n2 == take && n3 == 2 else { return -1; }
     let had_body = stream.req_body_bytes > 0;
     h2_slab_consume(
         w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, take,

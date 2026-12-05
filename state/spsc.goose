@@ -14,7 +14,7 @@ const SPSC_SLAB_BYTES:        i64 = 4096;
 const MAX_SPSC_PARTIAL_SLABS: i64 = 16384;
 
 inline fn pack_tail_word_le(tail: const u8[:]) -> u64 {
-    var word: u64 = 0;
+    var word = 0 as u64;
     for b, i in tail {
         word |= (b as u64) << ((i as u64) * 8);
     }
@@ -245,7 +245,7 @@ fn resume_spsc_partial_frame(
     }
 
     while slot.words_read < slot.data_words {
-        var word: u64 = 0;
+        var word = 0 as u64;
         if !core::spsc_pop(ring, word) { break; }
         let rem = slot.payload_len - slot.buf_len;
         let take = min(rem, 8);
@@ -327,7 +327,7 @@ fn recv_spsc_data_words(
     var rem = payload_len as i64;
     var w_idx: i64 = 0;
     while w_idx < data_words {
-        var word: u64 = 0;
+        var word = 0 as u64;
         if !core::spsc_pop(ring, word) { break; }
         let take = min(rem, 8);
         unpack_word_le(word, take, out_payload);
@@ -369,7 +369,7 @@ fn spsc_try_recv_framed_msg(
         guard has_free_spsc_partial_slot() else { return false; }
     }
 
-    var hdr_word: u64 = 0;
+    var hdr_word = 0 as u64;
     guard core::spsc_pop(ring, hdr_word) else { return false; }
 
     let tag = ((hdr_word >> 32) & 0xFFFFFFFF) as! u32;

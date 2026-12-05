@@ -53,25 +53,32 @@ fn init_h3_stream_from_decision(
         w.free_h3_streams.push(s_idx);
         return -1, false;
     }
+    let rx_bi, ok_rx = dataplane_internal::alloc_stream_io_buf(w);
+    let tx_bi, ok_tx = dataplane_internal::alloc_stream_io_buf(w);
+    let rel_bi, ok_rel = dataplane_internal::alloc_relay_buf(w);
+    guard ok_rx && ok_tx && ok_rel && rel_bi >= 0 && rel_bi < w.relay_bufs.len else {
+        var r_idx = rx_bi;
+        var t_idx = tx_bi;
+        var l_idx = rel_bi;
+        if ok_rx { dataplane_internal::free_stream_io_buf(w, r_idx); }
+        if ok_tx { dataplane_internal::free_stream_io_buf(w, t_idx); }
+        if ok_rel { dataplane_internal::free_relay_buf(w, l_idx); }
+        reset_h3_stream_slot(w, w.h3_streams[si]);
+        w.free_h3_streams.push(s_idx);
+        return -1, false;
+    }
+    let stream .= w.h3_streams[si];
+    stream.upstream_rx_buf_idx = rx_bi;
+    stream.upstream_tx_buf_idx = tx_bi;
+    stream.relay_buf_idx = rel_bi;
     let req_mode = if req_head.body_mode == proxy::StreamBodyMode.Chunked {
         proxy::StreamBodyMode.RawTunnel
     } else {
         proxy::StreamBodyMode.FixedLength
     };
-    stream.relay.req_mode = req_mode;
-    stream.relay.resp_mode = proxy::StreamBodyMode.UntilEof;
-    stream.relay.req_remaining = if req_mode == proxy::StreamBodyMode.FixedLength {
-        max(req_head.content_length, 0)
-    } else {
-        0
-    };
-    stream.relay.resp_remaining = 0;
-    stream.relay.req_done = req_mode == proxy::StreamBodyMode.FixedLength && req_head.content_length <= 0;
-    stream.relay.resp_done = false;
-    stream.relay.c2u.buf.clear();
-    stream.relay.c2u.read_pos = 0;
-    stream.relay.u2c.buf.clear();
-    stream.relay.u2c.read_pos = 0;
+    dataplane_internal::init_relay_buf_in_place(
+        w.relay_bufs[rel_bi], req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
+    );
     stream.h3_conn_slot = conn_slot;
     if ci < w.h3_conns.len {
         w.h3_conns[ci].active_streams += 1;
@@ -169,14 +176,14 @@ fn handle_h3_req_head_event(
         return true;
     }
 
-    var req_head = dataplane::ProxyRequestHead { .. };
+    dataplane::reset_proxy_request_head(w.h2_req_head_scratch);
     var req_arena = http::OverflowArena { .. };
     defer {
-        dataplane::reset_proxy_request_head(req_head);
+        dataplane::reset_proxy_request_head(w.h2_req_head_scratch);
         http::reset_overflow_arena(req_arena);
     };
     guard extract_h2_request_meta(
-        ev.headers, conn.peer_ip[..], ev.end_stream, req_head, req_arena,
+        ev.headers, conn.peer_ip[..], ev.end_stream, w.h2_req_head_scratch, req_arena,
     ) else {
         send_and_log_h3_local_status(
             w, snap, ep_slot, conn_slot, ev.stream_id, "", "",
@@ -184,7 +191,7 @@ fn handle_h3_req_head_event(
         );
         return true;
     }
-    let is_head = req_head.method[..] == "HEAD";
+    let is_head = w.h2_req_head_scratch.method[..] == "HEAD";
 
     guard li >= 0 && li < snap.listeners.len else { return true; }
     let lcfg .= snap.listeners[li];
@@ -193,11 +200,11 @@ fn handle_h3_req_head_event(
         raw:     req_arena.spill_raw[..],
     };
     let _ = dataplane_internal::evaluate_request_core_slices(
-        snap, w.limiters, lcfg, req_head, spill, now_ns, dec,
+        snap, w.limiters, lcfg, w.h2_req_head_scratch, spill, now_ns, dec,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         send_and_log_h3_local_decision(
-            w, snap, ep_slot, conn_slot, ev.stream_id, dec, req_head, is_head, now_ns,
+            w, snap, ep_slot, conn_slot, ev.stream_id, dec, w.h2_req_head_scratch, is_head, now_ns,
         );
         return true;
     }
@@ -206,7 +213,7 @@ fn handle_h3_req_head_event(
     let dec_p = dec.pool_idx;
     let dec_t = dec.target_idx;
     let _, ok_s = init_h3_stream_from_decision(
-        w, snap, dec, ep_slot, conn_slot, ev.stream_id, req_head, ev.end_stream, now_ns,
+        w, snap, dec, ep_slot, conn_slot, ev.stream_id, w.h2_req_head_scratch, ev.end_stream, now_ns,
     );
     if !ok_s {
         let pi = dec_p as i64;
@@ -214,7 +221,8 @@ fn handle_h3_req_head_event(
             proxy::release_upstream_connection(snap.pools[pi].cluster, dec_t);
         }
         send_and_log_h3_local_status(
-            w, snap, ep_slot, conn_slot, ev.stream_id, req_head.method[..], req_head.uri[..],
+            w, snap, ep_slot, conn_slot, ev.stream_id,
+            w.h2_req_head_scratch.method[..], w.h2_req_head_scratch.uri[..],
             rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", is_head, dec_r, dec_p,
             "stream_limit", now_ns,
         );

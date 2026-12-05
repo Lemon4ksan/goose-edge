@@ -47,7 +47,7 @@ fn run_gateway_from_file(config_path: const u8[:], ready_ring: core::SpscRing) -
     var st = state::CoordinatorState { .. };
     var snap = state::RuntimeSnapshot { .. };
     var gw = gateway_internal::GatewayHandles { .. };
-    var drain_seq:       u64  = 0;
+    var drain_seq = 0 as u64;
     var need_snap_retry: bool = false;
     var log_sink = gateway_internal::CoordinatorLogSink { .. };
     defer log_sink.buf.clear();

@@ -10,6 +10,7 @@ import .types;
 import .runtime_types;
 
 namespace core = wing_core;
+namespace http_internal = wing_http_internal;
 namespace http2 = wing_http2;
 namespace net = wing_net;
 namespace proxy = wing_proxy;
@@ -217,6 +218,29 @@ fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     w.tls_bufs[bi].tx.clear();
     w.free_tls_bufs.push(idx);
     idx = -1;
+}
+
+fn init_relay_buf_in_place(
+    rel:       proxy::StreamRelayState&,
+    req_mode:  proxy::StreamBodyMode,
+    req_len:   i64,
+    resp_mode: proxy::StreamBodyMode,
+    resp_len:  i64,
+) {
+    let eff_req_rem = if req_mode == proxy::StreamBodyMode.FixedLength { max(req_len, 0) } else { 0 };
+    let eff_resp_rem = if resp_mode == proxy::StreamBodyMode.FixedLength { max(resp_len, 0) } else { 0 };
+    rel.req_mode = req_mode;
+    rel.resp_mode = resp_mode;
+    rel.req_remaining = eff_req_rem;
+    rel.resp_remaining = eff_resp_rem;
+    rel.req_chunk_fsm = http_internal::new_chunk_fsm_decoder();
+    rel.resp_chunk_fsm = http_internal::new_chunk_fsm_decoder();
+    rel.c2u.buf.clear();
+    rel.c2u.read_pos = 0;
+    rel.u2c.buf.clear();
+    rel.u2c.read_pos = 0;
+    rel.req_done = req_mode == proxy::StreamBodyMode.FixedLength && eff_req_rem == 0;
+    rel.resp_done = resp_mode == proxy::StreamBodyMode.FixedLength && eff_resp_rem == 0;
 }
 
 fn alloc_relay_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
@@ -761,11 +785,11 @@ fn emit_h1_slot_access_log(
         state::AccessLogProto.Http1
     };
     let bi = slot.h1_buf_idx as i64;
-    var m_buf:   u8[..16]   = [];
-    var uri_buf: u8[..2048] = [];
+    var m_buf:   u8[..16]  = [];
+    var uri_buf: u8[..256] = [];
     if bi >= 0 && bi < w.h1_bufs.len {
-        let _ = m_buf.try_set(w.h1_bufs[bi].req_head.method[..]);
-        let _ = uri_buf.try_set(w.h1_bufs[bi].req_head.uri[..]);
+        set_bounded_log_str(m_buf, w.h1_bufs[bi].req_head.method[..]);
+        set_bounded_log_str(uri_buf, w.h1_bufs[bi].req_head.uri[..]);
     }
     emit_access_log(
         w, snap, proto, l_name, slot.client_ip[..],
@@ -1104,7 +1128,7 @@ fn try_acquire_pooled_upstream(
         }
         let idle_since = w.up_conns[ui].idle_since_ns;
         let expired = now_ns > idle_since &&
-            core::sub_sat_u64(now_ns, idle_since) >= (dataplane::WORKER_UPSTREAM_IDLE_NS as u64);
+            (now_ns - idle_since) >= (dataplane::WORKER_UPSTREAM_IDLE_NS as u64);
         if w.up_conns[ui].dead || w.up_conns[ui].fd <= 0 || expired {
             let last_i = w.idle_upstreams.len - 1;
             if idx != last_i { w.idle_upstreams[idx] = w.idle_upstreams[last_i]; }
@@ -1123,7 +1147,7 @@ fn try_acquire_pooled_upstream(
         if idx != last_i { w.idle_upstreams[idx] = w.idle_upstreams[last_i]; }
         w.idle_upstreams.resize(last_i);
         let fd = w.up_conns[ui].fd;
-        let age_ns = if now_ns >= idle_since { core::sub_sat_u64(now_ns, idle_since) } else { 0 };
+        let age_ns = if now_ns >= idle_since { now_ns - idle_since } else { 0 };
         if age_ns >= dataplane::WORKER_IDLE_UPSTREAM_PEEK_NS {
             var peek_b: u8[1] = [0];
             if net::tcp_recv_peek(fd, peek_b[..]) != -2 {

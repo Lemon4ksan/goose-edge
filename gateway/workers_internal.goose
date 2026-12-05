@@ -44,8 +44,8 @@ thread_fn acceptor_thread(args: AcceptorArgs) {
         args.num_workers <= config::MAX_WORKERS else {
         return;
     }
-    var stop_val:  u64 = 0;
-    var rr_cursor: u64 = 0;
+    var stop_val = 0 as u64;
+    var rr_cursor = 0 as u64;
     while !core::spsc_pop(args.stop_ring, stop_val) && !net::shutdown_requested() {
         let cfd = net::tcp_accept(args.listener_fd, ACCEPTOR_POLL_TIMEOUT_MS);
         if cfd < 0 {
@@ -131,7 +131,7 @@ inline fn accept_from_ring(
     now_ns:  u64,
 ) {
     for _ in max_pop {
-        var packed: u64 = 0;
+        var packed = 0 as u64;
         if !core::spsc_pop(ring, packed) { break; }
         unpack_and_accept_conn(w, snap, packed, now_ns);
     }
@@ -221,7 +221,7 @@ fn drain_unused_accept_rings(args: const WorkerArgs&) {
     for li in (config::MAX_LISTENERS as i64) {
         if li >= l_cnt { break; }
         while true {
-            var packed: u64 = 0;
+            var packed = 0 as u64;
             if !core::spsc_pop(args.accept_rings[li], packed) { break; }
             let cfd = (packed & FD_PACK_MASK) as i64;
             if cfd > 0 { net::tcp_close(cfd); }
@@ -285,12 +285,12 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
     };
     w.upstream_insecure_skip_verify = local_args.upstream_insecure;
 
-    var rx_tag:              u32                        = 0;
-    var rx_wire:             u8[>..]                    = [];
-    var telem_buf:           state::TelemetryBatch[>..] = [];
-    var log_buf:             state::AccessLogEntry[>..] = [];
-    var stop_val:            u64                        = 0;
-    var last_telem_flush_ns: u64                        = 0;
+    var rx_tag:    u32                        = 0;
+    var rx_wire:   u8[>..]                    = [];
+    var telem_buf: state::TelemetryBatch[>..] = [];
+    var log_buf:   state::AccessLogEntry[>..] = [];
+    var stop_val = 0 as u64;
+    var last_telem_flush_ns = 0 as u64;
     defer core::secure_zeroize_slice(rx_wire[..]);
 
     while !core::spsc_pop(local_args.stop_ring, stop_val) {
@@ -299,11 +299,12 @@ thread_fn dataplane_worker_thread(args: WorkerArgs) {
         let step_ns = core::as_nanos(core::monotonic_now());
         let _ = dataplane::worker_step_once(w, snap, dec, WORKER_POLL_TIMEOUT_MS, step_ns);
         if w.telem_urgent || w.telem_queue.len >= 16 ||
-            core::sub_sat_u64(step_ns, last_telem_flush_ns) >= WORKER_TELEM_FLUSH_NS {
-            flush_worker_telemetry(w, telem_buf);
-            w.telem_urgent = false;
-            last_telem_flush_ns = step_ns;
-        }
+            (step_ns >= last_telem_flush_ns &&
+             (step_ns - last_telem_flush_ns) >= WORKER_TELEM_FLUSH_NS) {
+                flush_worker_telemetry(w, telem_buf);
+                w.telem_urgent = false;
+                last_telem_flush_ns = step_ns;
+            }
         if w.access_log_queue.len > 0 {
             flush_worker_access_logs(w, log_buf);
         }

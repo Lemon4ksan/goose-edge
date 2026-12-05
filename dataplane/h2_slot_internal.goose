@@ -141,14 +141,13 @@ fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return -1; }
     var cur = w.conns[ci].h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
         if hs.in_use && hs.stream_id == stream_id {
             return cur;
         }
         cur = hs.next_on_conn;
-        guard_steps += 1;
     }
     return -1;
 }
@@ -277,11 +276,11 @@ fn close_all_h2_streams_for_conn(
 ) {
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len else { return; }
-    var guard_steps: i64 = 0;
-    while w.conns[ci].h2_stream_head >= 0 && guard_steps <= w.h2_streams.len {
+    let max_steps = w.h2_streams.len;
+    for _ in max_steps {
         let si = w.conns[ci].h2_stream_head;
+        guard si >= 0 else { break; }
         close_h2_stream_slot(w, snap, si, dataplane::UpstreamEndMode.CloseSocket, now_ns);
-        guard_steps += 1;
     }
 }
 

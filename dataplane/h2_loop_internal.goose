@@ -484,45 +484,11 @@ fn h2_conn_has_pending_local_work(
     }
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
     var cur = slot.h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
         if hs.in_use && h2_stream_has_pending_local_work(w, hs, tx_pressured) { return true; }
         cur = hs.next_on_conn;
-        guard_steps += 1;
-    }
-    return false;
-}
-
-fn h2_slot_needs_step(
-    w:        const dataplane::WorkerRuntime&,
-    conn_idx: i32,
-    slot:     const dataplane::ConnSlot&,
-    now_ns:   u64,
-) -> bool {
-    if slot.client_readable || slot.client_writable || slot.client_err || slot.client_hup {
-        return true;
-    }
-    if slot.deadline_ns > 0 && now_ns >= slot.deadline_ns {
-        return true;
-    }
-    if h2_conn_has_pending_local_work(w, conn_idx, slot) {
-        return true;
-    }
-    var cur = slot.h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
-        let hs .= w.h2_streams[cur];
-        if hs.in_use {
-            if hs.upstream_readable || hs.upstream_writable || hs.upstream_err || hs.upstream_hup {
-                return true;
-            }
-            if hs.deadline_ns > 0 && now_ns >= hs.deadline_ns {
-                return true;
-            }
-        }
-        cur = hs.next_on_conn;
-        guard_steps += 1;
     }
     return false;
 }
@@ -599,8 +565,8 @@ fn sync_h2_conn_poll_interests(
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
     var ok_all = ok_c;
     var cur = slot.h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let nxt = w.h2_streams[cur].next_on_conn;
         if w.h2_streams[cur].in_use {
             if !sync_h2_stream_upstream_poll(w, cur, w.h2_streams[cur], tx_pressured) {
@@ -608,7 +574,6 @@ fn sync_h2_conn_poll_interests(
             }
         }
         cur = nxt;
-        guard_steps += 1;
     }
     return ok_all;
 }
@@ -619,14 +584,13 @@ fn clear_h2_conn_stream_window_stalls(w: dataplane::WorkerRuntime&, conn_idx: i3
     guard w.conns[ci].h2_window_stalled_streams > 0 else { return; }
     w.conns[ci].h2_window_stalled_streams = 0;
     var cur = w.conns[ci].h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    for _ in w.h2_streams.len {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
         if hs.in_use {
             hs.h2_send_window_stalled = false;
         }
         cur = hs.next_on_conn;
-        guard_steps += 1;
     }
 }
 
@@ -758,15 +722,15 @@ fn step_h2_multiplex_conn(
     handle_h2_session_events(w, snap, dec, conn_idx, now_ns);
     guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
     var cur = slot.h2_stream_head;
-    var guard_steps: i64 = 0;
-    while cur >= 0 && cur < w.h2_streams.len && guard_steps <= w.h2_streams.len {
+    let n_streams = w.h2_streams.len;
+    for _ in n_streams {
+        guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let nxt = w.h2_streams[cur].next_on_conn;
         if w.h2_streams[cur].in_use && h2_stream_should_step(w.h2_streams[cur], now_ns) {
             step_h2_stream_slot(w, snap, dec, slot, cur, now_ns);
             guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
         }
         cur = nxt;
-        guard_steps += 1;
     }
     guard pump_h2_tx_to_tls(w, slot) else {
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);

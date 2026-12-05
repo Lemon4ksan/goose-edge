@@ -661,7 +661,26 @@ fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) ->
     );
 }
 
+fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
+    cfg.kind = tls::TlsBackendKind.PureGoose;
+    cfg.min_version = tls::TlsMinVersion.Tls13;
+    cfg.is_server = false;
+    cfg.defer_sni_credentials = false;
+    cfg.server_name.clear();
+    cfg.alpn_wire.clear();
+    cfg.require_alpn_match = false;
+    cfg.insecure_skip_verify = false;
+    cfg.use_system_roots = false;
+    cfg.cert_pem_file.clear();
+    cfg.key_pem_file.clear();
+    cfg.enable_session_tickets = false;
+    if cfg.trust_store.anchors.len > 0 {
+        cfg.trust_store.anchors.clear();
+    }
+}
+
 fn open_server_tls_for_slot(
+    w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
 ) -> tls::TlsEndpoint, bool {
@@ -670,39 +689,29 @@ fn open_server_tls_for_slot(
         return tls::TlsEndpoint { .. }, false;
     }
     let lcfg .= snap.listeners[li];
+    let cfg .= w.tls_cfg_scratch;
     if lcfg.sni_certs.len == 0 && !lcfg.acme_enabled && snap.sni.count == 0 &&
         lcfg.tls.cert_file.len > 0 && lcfg.tls.key_file.len > 0 &&
         file_exists(lcfg.tls.cert_file[..]) && file_exists(lcfg.tls.key_file[..]) &&
         tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
-        var ncfg = tls::TlsBackendConfig {
-            kind:                   tls::TlsBackendKind.SystemOpenSsl,
-            min_version:            tls::TlsMinVersion.Tls13,
-            is_server:              true,
-            defer_sni_credentials:  false,
-            require_alpn_match:     true,
-            use_system_roots:       false,
-            enable_session_tickets: true,
-            ..
-        };
-        if ncfg.cert_pem_file.try_set(lcfg.tls.cert_file[..]) &&
-            ncfg.key_pem_file.try_set(lcfg.tls.key_file[..]) &&
-            encode_listener_alpn_wire(lcfg, ncfg.alpn_wire) {
-            let nep, nst = tls::tls_endpoint_open(ncfg);
+        reset_worker_tls_cfg_scratch(cfg);
+        cfg.kind = tls::TlsBackendKind.SystemOpenSsl;
+        cfg.is_server = true;
+        cfg.require_alpn_match = true;
+        cfg.enable_session_tickets = true;
+        if cfg.cert_pem_file.try_set(lcfg.tls.cert_file[..]) &&
+            cfg.key_pem_file.try_set(lcfg.tls.key_file[..]) &&
+            encode_listener_alpn_wire(lcfg, cfg.alpn_wire) {
+            let nep, nst = tls::tls_endpoint_open(cfg);
             if nst == tls::TlsBackendStatus.Ok {
                 return nep, true;
             }
         }
     }
-    var cfg = tls::TlsBackendConfig {
-        kind:                   tls::TlsBackendKind.PureGoose,
-        min_version:            tls::TlsMinVersion.Tls13,
-        is_server:              true,
-        defer_sni_credentials:  true,
-        require_alpn_match:     true,
-        use_system_roots:       false,
-        enable_session_tickets: false,
-        ..
-    };
+    reset_worker_tls_cfg_scratch(cfg);
+    cfg.is_server = true;
+    cfg.defer_sni_credentials = true;
+    cfg.require_alpn_match = true;
     guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
         return tls::TlsEndpoint { .. }, false;
     }
@@ -711,22 +720,15 @@ fn open_server_tls_for_slot(
 }
 
 fn open_client_tls_for_target(
-    w:      const dataplane::WorkerRuntime&,
+    w:      dataplane::WorkerRuntime&,
     target: const proxy::UpstreamTarget&,
 ) -> tls::TlsEndpoint, bool {
-    var cfg = tls::TlsBackendConfig {
-        kind:                   tls::TlsBackendKind.PureGoose,
-        min_version:            tls::TlsMinVersion.Tls13,
-        is_server:              false,
-        enable_session_tickets: false,
-        ..
-    };
+    let cfg .= w.tls_cfg_scratch;
+    reset_worker_tls_cfg_scratch(cfg);
     if w.upstream_trust_store.anchors.len > 0 {
         cfg.trust_store = w.upstream_trust_store;
-        cfg.use_system_roots = false;
     } else if w.upstream_insecure_skip_verify {
         cfg.insecure_skip_verify = true;
-        cfg.use_system_roots = false;
     } else {
         cfg.use_system_roots = true;
     }

@@ -311,8 +311,8 @@ fn dispatch_forward_upstream(
             return;
         }
         slot.relay_buf_idx = ridx;
-        w.relay_bufs[ridx] = proxy::relay_init(
-            req_body_mode, req_cl, proxy::StreamBodyMode.UntilEof, 0,
+        init_relay_buf_in_place(
+            w.relay_bufs[ridx], req_body_mode, req_cl, proxy::StreamBodyMode.UntilEof, 0,
         );
     }
     let c_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Connect);
@@ -506,8 +506,8 @@ fn enter_tcp_stream_tunnel(
     slot.last_resp_status = 200;
     slot.req_mode = proxy::StreamBodyMode.RawTunnel;
     slot.resp_mode = proxy::StreamBodyMode.RawTunnel;
-    w.relay_bufs[ridx] = proxy::relay_init(
-        proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
+    init_relay_buf_in_place(
+        w.relay_bufs[ridx], proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
     );
     let pi = slot.pool_idx as i64;
     let ti = slot.target_idx as i64;
@@ -865,8 +865,6 @@ fn parse_upstream_head_for_worker(
     out_res.body_offset = 0;
     http::reset_for_keep_alive(out_res.headers);
     http::reset_for_keep_alive(tmp_hdrs);
-    var tmp_arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(tmp_arena);
 
     let hdr_end = core::fast_find_crlfcrlf(raw);
     guard hdr_end >= 0 else {
@@ -875,12 +873,8 @@ fn parse_upstream_head_for_worker(
     let local_end = core::add_sat_i64(hdr_end, 4);
     guard local_end > 0 && local_end <= raw.len && local_end <= 16384 else { return -1; };
 
-    let err = http::parse_response_headers_with_overflow(
-        raw[..local_end], tmp_hdrs, tmp_arena, false,
-    );
-    guard err == http::HeaderParseError.None &&
-        tmp_arena.spill_entries.len == 0 &&
-        tmp_arena.spill_raw.len == 0 else {
+    let err = http::parse_response_headers(raw[..local_end], tmp_hdrs, false);
+    guard err == http::HeaderParseError.None else {
         return -1;
     }
     let sc = tmp_hdrs.status_code;
@@ -949,8 +943,8 @@ fn enter_ws_tunnel_stage(
     slot.resp_head_sent = true;
     slot.req_mode = proxy::StreamBodyMode.RawTunnel;
     slot.resp_mode = proxy::StreamBodyMode.RawTunnel;
-    w.relay_bufs[ri] = proxy::relay_init(
-        proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
+    init_relay_buf_in_place(
+        w.relay_bufs[ri], proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
     );
     if !slot.indices_orphaned {
         let live = dataplane::worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
@@ -1021,7 +1015,9 @@ fn setup_final_upstream_relay(
             return false;
         }
         slot.relay_buf_idx = ridx;
-        w.relay_bufs[ridx] = proxy::relay_init(slot.req_mode, slot.req_remaining, r_mode, r_len);
+        init_relay_buf_in_place(
+            w.relay_bufs[ridx], slot.req_mode, slot.req_remaining, r_mode, r_len,
+        );
         w.relay_bufs[ridx].req_done = slot.req_done;
     }
     let ri = slot.relay_buf_idx as i64;
@@ -1191,7 +1187,7 @@ fn serialize_fast_h1_upstream_head(
         if http::is_hop_by_hop_header_name(hn) { continue; }
         if hn.len == 14 && hn.eq_ascii_fold("content-length") {
             guard out.try_append("Content-Length: ") &&
-                core::sub_sat_i64(out.cap, out.len) >= 24 else { return false; }
+                out.len <= out.cap && (out.cap - out.len) >= 24 else { return false; }
             (scan.cl_val as u64).format_u64_dec(out);
             guard out.try_append("\r\n") else { return false; }
             continue;
@@ -1254,14 +1250,10 @@ fn try_fast_process_h1_upstream_head(
         return -1;
     }
     http::reset_for_keep_alive(w.tmp_hdrs_scratch);
-    var tmp_arena = http::OverflowArena { .. };
-    defer http::reset_overflow_arena(tmp_arena);
-    let err = http::parse_response_headers_with_overflow(
-        w.h1_bufs[bi].upstream_rx[..local_end], w.tmp_hdrs_scratch, tmp_arena, false,
+    let err = http::parse_response_headers(
+        w.h1_bufs[bi].upstream_rx[..local_end], w.tmp_hdrs_scratch, false,
     );
-    guard err == http::HeaderParseError.None &&
-        tmp_arena.spill_entries.len == 0 &&
-        tmp_arena.spill_raw.len == 0 else {
+    guard err == http::HeaderParseError.None else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
     }

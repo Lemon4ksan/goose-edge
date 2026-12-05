@@ -99,14 +99,6 @@ enum TlsRxPumpPolicy {
     PumpRxSkipped,
 }
 
-struct SerializedHeadView {
-    status_code:   i32             = 200,
-    presence_mask: u16             = 0,
-    headers:       http::HeaderMap = http::HeaderMap { .. },
-    trailers:      http::HeaderMap = http::HeaderMap { .. },
-    body:          u8[..1]         = [],
-}
-
 enum UpstreamOwnerKind {
     Idle,
     H1Conn,
@@ -440,9 +432,9 @@ struct H3StreamSlot {
     tx_head_slab:              i32                            = -1,
     tx_tail_slab:              i32                            = -1,
     tx_slab_bytes:             i64                            = 0,
-    upstream_rx:               u8[..16384]                    = [],
-    upstream_tx:               u8[..16384]                    = [],
-    relay:                     proxy::StreamRelayState        = proxy::StreamRelayState { .. },
+    upstream_rx_buf_idx:       i32                            = -1,
+    upstream_tx_buf_idx:       i32                            = -1,
+    relay_buf_idx:             i32                            = -1,
     h3_send_stalled:           bool                           = false,
     pending_err_status:        i32                            = 0,
     req_body_bytes_relayed:    i64                            = 0,
@@ -499,6 +491,7 @@ root struct WorkerRuntime {
     idle_upstreams:                i32[>..]                       = [],
     limiters:                      security::EdgeRateLimiter[>..] = [],
     upstream_trust_store:          tls::TrustAnchorStore          = tls::TrustAnchorStore { .. },
+    tls_cfg_scratch:               tls::TlsBackendConfig          = tls::TlsBackendConfig { .. },
     upstream_insecure_skip_verify: bool                           = false,
     target_active_conns:           i32[16][16]                    = [[0; 16]; 16],
     telem_queue:                   state::TelemetryBatch[>..]     = [],

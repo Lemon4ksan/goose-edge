@@ -63,14 +63,17 @@ fn select_retry_upstream_target(
     } else {
         fallback_scheme
     };
-    let pcfg = dataplane_internal::build_route_proxy_config(
-        snap.runtime, pool_cfg, route_cfg, slot.is_ws_upgrade,
-        dataplane_internal::resolve_via_name(snap),
-    );
+    let pol = dataplane_internal::RouteSerializePolicy {
+        preserve_host:      route_cfg.preserve_host,
+        trust_incoming_xff: snap.runtime.trust_xff,
+        allow_ws:           slot.is_ws_upgrade,
+        max_conns_per_t:    worker_cap,
+        via_name:           dataplane_internal::resolve_via_name(snap),
+    };
     var new_head: u8[>..] = [];
     let empty_spill = dataplane_internal::SpillSliceView { .. };
     let new_idx, prep_st = dataplane_internal::select_and_serialize_upstream_head(
-        pool_cfg.cluster, pcfg, slot.tried_target_mask, worker_cap,
+        pool_cfg.cluster, pol, slot.tried_target_mask, worker_cap,
         h1.req_head, empty_spill, rewritten_uri[..],
         slot.client_ip[..], eff_scheme, hash_key[..], new_head,
     );

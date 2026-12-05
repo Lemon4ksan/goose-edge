@@ -251,8 +251,8 @@ fn feed_relay_upstream_resp(
         let ridx, ok_r = alloc_relay_buf(w);
         guard ok_r && ridx >= 0 && ridx < w.relay_bufs.len else { return false; }
         slot.relay_buf_idx = ridx;
-        w.relay_bufs[ridx] = proxy::relay_init(
-            slot.req_mode, slot.req_remaining, slot.resp_mode, slot.resp_remaining,
+        init_relay_buf_in_place(
+            w.relay_bufs[ridx], slot.req_mode, slot.req_remaining, slot.resp_mode, slot.resp_remaining,
         );
         w.relay_bufs[ridx].req_done = slot.req_done;
         w.relay_bufs[ridx].resp_done = slot.resp_done;

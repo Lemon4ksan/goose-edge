@@ -308,27 +308,25 @@ fn select_masked_cluster_target(
     return proxy::select_upstream_with_key(cluster, hash_key);
 }
 
-fn build_route_proxy_config(
-    rt_cfg:   const config::RuntimeConfig&,
-    pool:     const state::SnapshotPool&,
-    rt:       const config::RouteConfig&,
-    allow_ws: bool,
-    via_name: const u8[:],
-) -> proxy::Config {
-    var cfg = proxy::Config {
-        preserve_host:               rt.preserve_host,
-        trust_incoming_xff:          rt_cfg.trust_xff,
-        max_active_conns_per_target: calc_worker_target_cap(pool.max_conns_per_target, rt_cfg.workers),
-        enable_rate_limiting:        false,
-        upgrade_policy: if allow_ws {
-            proxy::UpgradePolicy.AllowWebSocket
-        } else {
-            proxy::UpgradePolicy.Strip
-        },
-        ..
+struct RouteSerializePolicy {
+    preserve_host:      bool        = false,
+    trust_incoming_xff: bool        = false,
+    allow_ws:           bool        = false,
+    max_conns_per_t:    i32         = 0,
+    via_name:           const u8[:] = "",
+}
+
+fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Config&) {
+    out_cfg.preserve_host = pol.preserve_host;
+    out_cfg.trust_incoming_xff = pol.trust_incoming_xff;
+    out_cfg.max_active_conns_per_target = pol.max_conns_per_t;
+    out_cfg.enable_rate_limiting = false;
+    out_cfg.upgrade_policy = if pol.allow_ws {
+        proxy::UpgradePolicy.AllowWebSocket
+    } else {
+        proxy::UpgradePolicy.Strip
     };
-    let _ = cfg.via_pseudonym.try_set(via_name);
-    return cfg;
+    let _ = out_cfg.via_pseudonym.try_set(pol.via_name);
 }
 
 const SYNTH_HDR_HOST:    u8 = 1;
@@ -514,7 +512,7 @@ fn validate_fast_up_head_entries(
 }
 
 inline fn append_fast_up_head_trailers(
-    cfg:          const proxy::Config&,
+    pol:          const RouteSerializePolicy&,
     head:         const dataplane::ProxyRequestHead&,
     host_ent_idx: i64,
     host_buf:     const u8[:],
@@ -522,11 +520,11 @@ inline fn append_fast_up_head_trailers(
     eff_scheme:   const u8[:],
     out_wire:     u8[>..]&,
 ) {
-    if cfg.preserve_host && host_ent_idx < 0 {
+    if pol.preserve_host && host_ent_idx < 0 {
         out_wire.append("Host: ");
         out_wire.append(head.host[..].trim_lws());
         out_wire.append("\r\n");
-    } else if !cfg.preserve_host && host_buf.len > 0 {
+    } else if !pol.preserve_host && host_buf.len > 0 {
         out_wire.append("Host: ");
         out_wire.append(host_buf);
         out_wire.append("\r\n");
@@ -541,7 +539,7 @@ inline fn append_fast_up_head_trailers(
         out_wire.append(eff_scheme);
         out_wire.append("\r\n");
     }
-    if !cfg.preserve_host {
+    if !pol.preserve_host {
         let xfh = if host_ent_idx >= 0 && host_ent_idx < head.headers.entries.len {
             http::entry_value(head.headers, head.headers.entries[host_ent_idx]).trim_lws()
         } else {
@@ -553,18 +551,18 @@ inline fn append_fast_up_head_trailers(
             out_wire.append("\r\n");
         }
     }
-    if cfg.via_pseudonym.len > 0 {
+    if pol.via_name.len > 0 {
         out_wire.append("Via: 1.1 ");
-        out_wire.append(cfg.via_pseudonym[..]);
+        out_wire.append(pol.via_name);
         out_wire.append("\r\n");
     }
     out_wire.append("\r\n");
 }
 
 // Fast single-pass HTTP/1.1 upstream request serializer for clean GET/HEAD requests,
-// avoiding the 10-20 KiB stack HeaderMap allocation on the hot path.
+// avoiding the 10-20 KiB stack HeaderMap and 4.7 KiB proxy::Config allocations on the hot path.
 fn try_fast_serialize_upstream_head(
-    cfg:           const proxy::Config&,
+    pol:           const RouteSerializePolicy&,
     target:        const proxy::UpstreamTarget&,
     head:          const dataplane::ProxyRequestHead&,
     spill:         const SpillSliceView&,
@@ -578,26 +576,22 @@ fn try_fast_serialize_upstream_head(
         (m == "GET" || m == "HEAD") &&
         head.body_mode == proxy::StreamBodyMode.FixedLength &&
         head.content_length == 0 &&
-        cfg.strip_hop_by_hop &&
-        cfg.append_forwarded &&
-        !cfg.emit_rfc7239_forwarded &&
-        !cfg.trust_incoming_xff &&
-        cfg.upgrade_policy == proxy::UpgradePolicy.Strip &&
-        (cfg.http_version.len == 0 || cfg.http_version[..] == "HTTP/1.1") &&
+        !pol.trust_incoming_xff &&
+        !pol.allow_ws &&
         rewritten_uri.len > 0 && rewritten_uri[0] == '/' &&
         wire::is_valid_h1_request_target(rewritten_uri) else {
         return false;
     }
     if client_ip.len > 0 && !http::is_valid_header_value(client_ip) { return false; }
     if eff_scheme.len > 0 && !http::is_valid_header_value(eff_scheme) { return false; }
-    if cfg.via_pseudonym.len > 0 && !http::is_valid_header_value(cfg.via_pseudonym[..]) {
+    if pol.via_name.len > 0 && !http::is_valid_header_value(pol.via_name) {
         return false;
     }
 
     var host_ent_idx: i64 = -1;
     guard validate_fast_up_head_entries(head, host_ent_idx) else { return false; }
     var host_buf: u8[..160] = [];
-    if !cfg.preserve_host {
+    if !pol.preserve_host {
         guard proxy_internal::format_upstream_authority(
             target.host[..], target.port, false, host_buf,
         ) && wire::is_valid_h1_host_value(host_buf[..]) else {
@@ -613,19 +607,19 @@ fn try_fast_serialize_upstream_head(
     for &ent in head.headers.entries {
         let hn = http::entry_name(head.headers, ent);
         if hn.len == 10 && hn.eq_ascii_fold("connection") { continue; }
-        if !cfg.preserve_host && hn.len == 4 && hn.eq_ascii_fold("host") { continue; }
+        if !pol.preserve_host && hn.len == 4 && hn.eq_ascii_fold("host") { continue; }
         out_wire.append(hn);
         out_wire.append(": ");
         out_wire.append(http::entry_value(head.headers, ent));
         out_wire.append("\r\n");
     }
-    append_fast_up_head_trailers(cfg, head, host_ent_idx, host_buf[..], client_ip, eff_scheme, out_wire);
+    append_fast_up_head_trailers(pol, head, host_ent_idx, host_buf[..], client_ip, eff_scheme, out_wire);
     return true;
 }
 
 fn select_and_serialize_upstream_head(
     cluster:       proxy::UpstreamCluster&,
-    cfg:           const proxy::Config&,
+    pol:           const RouteSerializePolicy&,
     tried_mask:    u16,
     worker_cap:    i32,
     head:          const dataplane::ProxyRequestHead&,
@@ -648,14 +642,16 @@ fn select_and_serialize_upstream_head(
     };
     let target .= cluster.targets[ti];
     guard !proxy_internal::is_target_concurrency_saturated(
-        target, cfg.max_active_conns_per_target,
+        target, pol.max_conns_per_t,
     ) else { return -1, rfc::STATUS_SERVICE_UNAVAILABLE; }
     if try_fast_serialize_upstream_head(
-        cfg, target, head, spill, rewritten_uri, client_ip, eff_scheme, out_wire,
+        pol, target, head, spill, rewritten_uri, client_ip, eff_scheme, out_wire,
     ) {
         committed = true;
         return t_idx, rfc::STATUS_OK;
     }
+    var cfg = proxy::Config { .. };
+    fill_route_proxy_config(pol, cfg);
     let synth_mask = calc_forwarded_header_synth_mask(head, spill);
     if synth_mask != 0 {
         let st = serialize_upstream_head_with_synth(
@@ -803,11 +799,15 @@ fn dispatch_matched_route(
         let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fb };
         var hash_key: u8[..256] = [];
         build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, spill, hash_key);
-        let pcfg = build_route_proxy_config(
-            snap.runtime, pool, rt, rt.allow_websocket && head.is_ws_upgrade, via_name,
-        );
+        let pol = RouteSerializePolicy {
+            preserve_host:      rt.preserve_host,
+            trust_incoming_xff: snap.runtime.trust_xff,
+            allow_ws:           rt.allow_websocket && head.is_ws_upgrade,
+            max_conns_per_t:    worker_cap,
+            via_name:           via_name,
+        };
         target_idx, err_st = select_and_serialize_upstream_head(
-            pool.cluster, pcfg, 0, worker_cap, head, spill, rewritten_uri,
+            pool.cluster, pol, 0, worker_cap, head, spill, rewritten_uri,
             head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head,
         );
     }

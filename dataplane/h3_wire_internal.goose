@@ -285,17 +285,19 @@ fn send_h3_local_status(
     body:        const u8[:],
     is_head:     bool,
 ) -> i64 {
-    var hdrs = http::HeaderMap { .. };
+    http::reset_for_keep_alive(w.tmp_hdrs_scratch);
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
-    guard http::append_header_spill(hdrs, arena, "content-type", "text/plain; charset=utf-8") else {
+    guard http::append_header_spill(
+        w.tmp_hdrs_scratch, arena, "content-type", "text/plain; charset=utf-8",
+    ) else {
         if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
             http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
         }
         return -1;
     }
     return send_h3_local_response(
-        w, snap, ep_slot, conn_slot, stream_id, status_code, hdrs, arena, body, is_head,
+        w, snap, ep_slot, conn_slot, stream_id, status_code, w.tmp_hdrs_scratch, arena, body, is_head,
     );
 }
 
@@ -308,13 +310,13 @@ fn send_h3_local_decision(
     dec:       const dataplane::CoreDecision&,
     is_head:   bool,
 ) -> i64 {
-    var hdrs = http::HeaderMap { .. };
+    http::reset_for_keep_alive(w.tmp_hdrs_scratch);
     var arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(arena);
     for &ent in dec.response_headers.entries {
         let nm = http::entry_name(dec.response_headers, ent);
         let vl = http::entry_value(dec.response_headers, ent);
-        guard http::append_header_spill(hdrs, arena, nm, vl) else {
+        guard http::append_header_spill(w.tmp_hdrs_scratch, arena, nm, vl) else {
             if conn_slot >= 0 && conn_slot < w.h3_conns.len && w.h3_conns[conn_slot].h3_opened {
                 http3::h3_edge_reset_stream(w.h3_conns[conn_slot].h3_sess, stream_id);
             }
@@ -323,7 +325,7 @@ fn send_h3_local_decision(
     }
     return send_h3_local_response(
         w, snap, ep_slot, conn_slot, stream_id, dec.status_code,
-        hdrs, arena, dec.response_body[..], is_head,
+        w.tmp_hdrs_scratch, arena, dec.response_body[..], is_head,
     );
 }
 
