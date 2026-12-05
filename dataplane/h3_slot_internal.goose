@@ -172,6 +172,9 @@ fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3Strea
     stream = dataplane::H3StreamSlot { .. };
 }
 
+const H3_STREAM_MAX_PER_WORKER: i64 = 1024;
+const H3_CONN_MAX_PER_WORKER:   i64 = 256;
+
 fn alloc_h3_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h3_streams.len > 0 {
         let last = w.free_h3_streams.len - 1;
@@ -179,11 +182,10 @@ fn alloc_h3_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         w.free_h3_streams.resize(last);
         let si = idx as i64;
         guard si >= 0 && si < w.h3_streams.len else { return -1, false; }
-        let s .= w.h3_streams[si];
-        reset_h3_stream_slot(w, s);
-        s.in_use = true;
+        w.h3_streams[si].in_use = true;
         return idx, true;
     }
+    guard w.h3_streams.len < H3_STREAM_MAX_PER_WORKER else { return -1, false; }
     let idx = w.h3_streams.len as i32;
     w.h3_streams.push(dataplane::H3StreamSlot { in_use: true, .. });
     return idx, true;
@@ -209,6 +211,7 @@ fn alloc_h3_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         w.h3_active_conn_count = core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
         return idx, true;
     }
+    guard w.h3_conns.len < H3_CONN_MAX_PER_WORKER else { return -1, false; }
     let idx = w.h3_conns.len as i32;
     w.h3_conns.push(dataplane::H3ConnSlot { in_use: true, .. });
     w.h3_active_conn_count = core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
@@ -251,20 +254,10 @@ fn close_h3_stream_upstream(
     mode:   dataplane::UpstreamEndMode,
     now_ns: u64,
 ) {
-    let was_counted = stream.counted_target_active;
-    let orphaned = stream.indices_orphaned;
-    let pi: i64 = stream.pool_idx;
-    let ti: i64 = stream.target_idx;
     dataplane_internal::close_slot_upstream_core(w, snap, stream, mode, now_ns);
     stream.upstream_rx.clear();
     stream.upstream_tx.clear();
     stream.up_head_sent_off = 0;
-    if was_counted && !orphaned && pi >= 0 && pi < snap.pools.len {
-        let cl .= snap.pools[pi].cluster;
-        if ti >= 0 && ti < cl.targets.len {
-            proxy::release_upstream_connection(cl, stream.target_idx);
-        }
-    }
 }
 
 fn emit_h3_stream_access_log(

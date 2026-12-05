@@ -455,6 +455,7 @@ fn feed_h2_stream_upstream_resp(
             stream, w.io_16k_bufs[rbi].data, w.relay_bufs[ri], moved,
         );
         if rc < 0 { return false; }
+        stream.resp_chunk_stalled = (rc == 0);
         if rc != 1 { break; }
     }
     stream.resp_done = w.relay_bufs[ri].resp_done;
@@ -547,7 +548,12 @@ fn pump_h2_stream_buffered_rx(w: dataplane::WorkerRuntime&, stream: dataplane::H
     guard ensure_h2_stream_rx_buf(w, stream) else { return false; }
     let rbi = stream.upstream_rx_buf_idx as i64;
     guard rbi >= 0 && rbi < w.io_16k_bufs.len else { return false; }
-    return pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rbi].data);
+    let prev_rx = w.io_16k_bufs[rbi].data.len;
+    let ok = pump_stream_upstream_rx_buf(w, stream, w.io_16k_bufs[rbi].data);
+    if ok && (w.io_16k_bufs[rbi].data.len > prev_rx || stream.upstream_eof) {
+        stream.resp_chunk_stalled = false;
+    }
+    return ok;
 }
 
 fn flush_h2_req_body_and_io(

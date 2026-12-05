@@ -54,8 +54,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc curl ca-certificates
-          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-linux-x64.tar.gz | sudo tar -xz -C /opt
-          sudo ln -sf /opt/goose-v2026.4-linux-x64/goose /usr/local/bin/goose
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz | sudo tar -xz -C /opt
+          sudo ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose
 
       - name: Set up Goose toolchain (macOS)
         if: runner.os == 'macOS'
@@ -63,12 +63,12 @@ jobs:
         run: |
           ARCH="$(uname -m)"
           if [ "$ARCH" = "arm64" ]; then
-            PKG="goose-v2026.4-macos-arm64"
+            PKG="goose-v2026.5-macos-arm64"
           else
-            PKG="goose-v2026.4-macos-x64"
+            PKG="goose-v2026.5-macos-x64"
           fi
           mkdir -p "$HOME/.local/goose"
-          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused "https://github.com/aardappel/goose/releases/download/v2026.4/${PKG}.tar.gz" | tar -xz -C "$HOME/.local/goose"
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused "https://github.com/aardappel/goose/releases/download/v2026.5/${PKG}.tar.gz" | tar -xz -C "$HOME/.local/goose"
           GOOSE_BIN="$(find "$HOME/.local/goose" -type f -name goose | head -n 1)"
           chmod +x "$GOOSE_BIN"
           echo "$(dirname "$GOOSE_BIN")" >> "$GITHUB_PATH"
@@ -82,9 +82,9 @@ jobs:
           } elseif (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
             Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\mingw64\bin"
           }
-          $zip = Join-Path $env:RUNNER_TEMP "goose-v2026.4-windows-x64.zip"
-          $dst = Join-Path $env:RUNNER_TEMP "goose-v2026.4"
-          curl.exe -sSL --retry 5 --retry-delay 2 --retry-connrefused -o $zip https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-windows-x64.zip
+          $zip = Join-Path $env:RUNNER_TEMP "goose-v2026.5-windows-x64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "goose-v2026.5"
+          curl.exe -sSL --retry 5 --retry-delay 2 --retry-connrefused -o $zip https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-windows-x64.zip
           Expand-Archive -Path $zip -DestinationPath $dst -Force
           $bin = Get-ChildItem -Path $dst -Recurse -Filter "goose.exe" | Select-Object -First 1
           if (-not $bin) { throw "goose.exe not found in release archive" }

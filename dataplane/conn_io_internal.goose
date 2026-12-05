@@ -211,7 +211,7 @@ fn serialize_framed_proxy_head(
     if !pres.has_date {
         guard out.try_append(server::get_cached_http_date_header(0)) else { return false; }
     }
-    if !is_empty && !emit_chunked && !pres.has_cl {
+    if !is_empty && !is_head && !emit_chunked && !pres.has_cl {
         let eff_len = if up_res.content_length >= 0 { up_res.content_length } else { 0 };
         guard out.try_append("Content-Length: ") &&
             core::sub_sat_i64(out.cap, out.len) >= 24 else {
@@ -448,18 +448,20 @@ fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
     let app_tx .= w.h1_bufs[bi].upstream_tx;
-    if app_tx.len > 0 {
-        slot.upstream_wrote_any = true;
-    }
+    let prev_len = app_tx.len;
     if !slot.has_upstream_tls {
-        return flush_plain_side_tx(slot.upstream_fd, app_tx);
+        let ok = flush_plain_side_tx(slot.upstream_fd, app_tx);
+        if app_tx.len < prev_len { slot.upstream_wrote_any = true; }
+        return ok;
     }
     let ti = slot.upstream_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    return flush_tls_side_tx(
+    let ok = flush_tls_side_tx(
         slot.upstream_fd, slot.upstream_tls, app_tx,
         w.tls_bufs[ti].tx, slot.upstream_tls_wire_pending, w.io_scratch[..],
     );
+    if app_tx.len < prev_len { slot.upstream_wrote_any = true; }
+    return ok;
 }
 
 fn pump_plain_side_rx(

@@ -41,8 +41,10 @@ inline fn zeroize_control_request(req: http::Request&) {
 
 fn send_all_transport(tr: net::Transport, data: const u8[:]) -> bool {
     guard data.len > 0 else { return true; }
+    let dl = core::deadline_after(core::Duration { nanos: (CONTROL_RECV_TIMEOUT_MS as i64) * 1000000 });
     var rest = data;
     while rest.len > 0 {
+        guard dl.remaining().nanos > 0 else { return false; }
         let sent = tr.send(rest);
         guard sent > 0 && sent <= rest.len else { return false; }
         rest = rest[sent..];
@@ -124,7 +126,7 @@ fn read_control_wire_request(
     defer core::secure_zeroize_slice(chunk[..]);
 
     let dl = core::deadline_after(core::Duration { nanos: (CONTROL_RECV_TIMEOUT_MS as i64) * 1000000 });
-    for _ in 64 {
+    for _ in 256 {
         let rem_ns = dl.remaining().nanos;
         guard rem_ns > 0 else { break; }
         let rem_ms = min(div_euclid(min(rem_ns, 0x7FFFFFFFFF000000) + 999999, 1000000), 0x7FFFFFFF) as! u32;

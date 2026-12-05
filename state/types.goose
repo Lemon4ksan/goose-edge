@@ -89,6 +89,7 @@ struct CoordinatorPool {
 
 struct TelemetryBatch {
     worker_id:             i32  = 0,
+    config_version:        u64  = 0,
     pool_idx:              i32  = -1,
     target_idx:            i32  = -1,
     requests_delta:        u64  = 0,

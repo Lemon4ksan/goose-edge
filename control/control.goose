@@ -123,6 +123,7 @@ fn serve_control_listener<Exec, StopFn: fn() -> bool>(
         let conn = net::tcp_accept(listener_fd, 100);
         if conn <= 0 { continue; }
         let _ = net::tcp_set_nodelay(conn, true);
+        let _ = net::tcp_set_user_timeout(conn, control_internal::CONTROL_RECV_TIMEOUT_MS);
         serve_control_connection(conn, cfg, use_tls, tls_cfg, exec);
     }
     return true;

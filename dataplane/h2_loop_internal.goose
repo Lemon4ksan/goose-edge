@@ -193,10 +193,15 @@ fn eval_and_init_h2_stream(
     }
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
+    let dec_t = dec.target_idx;
     let sidx, ok_s = init_h2_stream_from_decision(
         w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch, ev.end_stream, now_ns,
     );
     guard ok_s else {
+        let pi = dec_p as i64;
+        if pi >= 0 && pi < snap.pools.len {
+            proxy::release_upstream_connection(snap.pools[pi].cluster, dec_t);
+        }
         let ok_dr = send_and_log_h2_local_status(
             w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch.method[..],
             w.h2_req_head_scratch.uri[..],
@@ -430,12 +435,13 @@ fn h2_stream_relay_resp_work(
     let has_rel = ri >= 0 && ri < w.relay_bufs.len;
     let r_done = if has_rel { w.relay_bufs[ri].resp_done } else { hs.resp_done };
     let u2c_free = if has_rel { ring_free_space(w.relay_bufs[ri].u2c) } else { 16384 };
-    if !r_done && urx_len > 0 && u2c_free > 0 {
+    let can_emit = !tx_pressured && !hs.h2_send_window_stalled;
+    if !r_done && urx_len > 0 && (if has_rel { u2c_free > 0 && !hs.resp_chunk_stalled } else { can_emit }) {
         return true;
     }
     if stream_upstream_plaintext_drained_len(w, hs, urx_len) && !r_done { return true; }
     let u2c_unread = has_rel && w.relay_bufs[ri].u2c.read_pos < w.relay_bufs[ri].u2c.buf.len;
-    return !tx_pressured && !hs.h2_send_window_stalled && (u2c_unread || r_done);
+    return can_emit && (u2c_unread || r_done);
 }
 
 fn h2_stream_relay_local_work(

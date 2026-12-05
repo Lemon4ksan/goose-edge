@@ -506,13 +506,11 @@ fn close_slot_upstream_core<S>(
     if can_park {
         var parked = false;
         if slot.upstream_pool_conn_id >= 0 {
-            parked = park_existing_pooled_upstream(w, slot.upstream_pool_conn_id, now_ns);
+            let _ = park_existing_pooled_upstream(w, slot.upstream_pool_conn_id, now_ns);
             slot.upstream_pool_conn_id = -1;
-            if parked {
-                slot.upstream_fd = -1;
-                slot.upstream_registered = false;
-                slot.upstream_interest = core::PollInterest.None;
-            }
+            slot.upstream_fd = -1;
+            slot.upstream_registered = false;
+            slot.upstream_interest = core::PollInterest.None;
         } else {
             parked = park_fresh_upstream_fd(w, snap, slot, now_ns);
             if parked {
@@ -595,7 +593,10 @@ fn emit_slot_telemetry(
     if !is_pf && w.telem_queue.len > 0 {
         let last_i = w.telem_queue.len - 1;
         let prev .= w.telem_queue[last_i];
-        if prev.pool_idx == pool_idx && prev.target_idx == target_idx && !prev.passive_failure {
+        if prev.pool_idx == pool_idx &&
+            prev.target_idx == target_idx &&
+            prev.config_version == w.last_snapshot_gen &&
+            !prev.passive_failure {
             prev.requests_delta = core::add_sat_u64(prev.requests_delta, req_delta);
             prev.status_2xx_delta = core::add_sat_u64(prev.status_2xx_delta, s2);
             prev.status_4xx_delta = core::add_sat_u64(prev.status_4xx_delta, s4);
@@ -608,6 +609,7 @@ fn emit_slot_telemetry(
     }
     let batch = state::TelemetryBatch {
         worker_id:             w.worker_id,
+        config_version:        w.last_snapshot_gen,
         pool_idx:              pool_idx,
         target_idx:            target_idx,
         requests_delta:        req_delta,

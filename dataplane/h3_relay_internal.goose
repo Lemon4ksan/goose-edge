@@ -53,15 +53,15 @@ fn emit_final_h3_stream_resp_head(
         return RespHeadStep.Fail502;
     }
 
+    let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], is_empty);
+    w.h3_wire_scratch.clear();
+    guard ok_q else { return RespHeadStep.Invalid; }
+
     stream.upstream_rx.compact_wire_buffer(meta.consumed);
     stream.resp_head_parsed = true;
     stream.resp_head_sent = true;
     stream.last_resp_status = meta.status_code;
     apply_stream_resp_body_framing_common(stream, stream.relay, meta, is_empty);
-
-    let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], is_empty);
-    w.h3_wire_scratch.clear();
-    guard ok_q else { return RespHeadStep.Invalid; }
     return RespHeadStep.FinalSent;
 }
 
@@ -169,7 +169,10 @@ fn process_h3_stream_response_head(
         );
         return false;
     }
-    if st == RespHeadStep.Invalid { return false; }
+    if st == RespHeadStep.Invalid {
+        close_h3_stream_slot(w, snap, stream_idx, dataplane::UpstreamEndMode.CloseSocket, now_ns);
+        return false;
+    }
     let si: i64 = stream_idx;
     return si >= 0 && si < w.h3_streams.len && w.h3_streams[si].in_use;
 }

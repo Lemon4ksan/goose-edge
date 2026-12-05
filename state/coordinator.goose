@@ -468,6 +468,9 @@ fn apply_telemetry_batch(
     batch:   const TelemetryBatch&,
     now_sec: i64,
 ) {
+    if batch.config_version > 0 && batch.config_version != st.config_version {
+        return;
+    }
     let p_i = batch.pool_idx as i64;
     guard p_i >= 0 && p_i < st.pools.len else { return; }
     let pool .= st.pools[p_i];

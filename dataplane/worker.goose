@@ -41,6 +41,7 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.worker_id = worker_id;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
+    w.last_limiter_sig = 0;
     w.active_conn_count = 0;
     w.earliest_deadline_ns = 0;
     w.telem_urgent = false;
@@ -75,17 +76,35 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     return true;
 }
 
-// Reconciles worker state when `snap.config_version` changes (releases stale route limiters,
-// remaps live connections by pool/target/route/listener identity, and resynchronizes counts).
+fn hash_route_limiters_sig(routes: const config::RouteConfig[:]) -> u64 {
+    var h = (core::FNV1A_64_OFFSET ^ (routes.len as u64)) * core::FNV1A_64_PRIME;
+    for i in routes.len {
+        let rt .= routes[i];
+        let en = if rt.rate_limit.enabled { 1 as u64 } else { 0 as u64 };
+        h = (h ^ core::fnv1a_64(rt.name[..])) * core::FNV1A_64_PRIME;
+        h = (h ^ en) * core::FNV1A_64_PRIME;
+        h = (h ^ rt.rate_limit.rps) * core::FNV1A_64_PRIME;
+        h = (h ^ rt.rate_limit.burst) * core::FNV1A_64_PRIME;
+    }
+    return h;
+}
+
+// Reconciles worker state when `snap.config_version` changes (releases stale route limiters
+// only when route rate-limit definitions changed, remaps live connections by identity, and
+// resynchronizes target active counts).
 fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     guard snap.config_version > 0 else { return; }
     if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
         return;
     }
-    for &lim in w.limiters {
-        security::release_edge_rate_limiter(lim);
+    let lim_sig = hash_route_limiters_sig(snap.routes[..]);
+    if !w.has_snapshot || lim_sig != w.last_limiter_sig {
+        for &lim in w.limiters {
+            security::release_edge_rate_limiter(lim);
+        }
+        w.limiters.clear();
+        w.last_limiter_sig = lim_sig;
     }
-    w.limiters.clear();
     w.target_active_conns = [[0; 16]; 16];
     for i in w.conns.len {
         if w.conns[i].in_use {

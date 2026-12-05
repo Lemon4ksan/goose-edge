@@ -136,6 +136,11 @@ fn step_h3_stream_upstream_tls(
     guard si >= 0 && si < w.h3_streams.len else { return; }
     let stream .= w.h3_streams[si];
     for _ in 4 {
+        guard flush_stream_upstream_tls_tx(w, stream) &&
+            pump_stream_upstream_rx_buf(w, stream, stream.upstream_rx) else {
+            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+            return;
+        }
         let st = tls::tls_endpoint_step_handshake(stream.upstream_tls);
         stream.upstream_tls_wire_pending = true;
         guard flush_stream_upstream_tls_tx(w, stream) else {
@@ -154,12 +159,9 @@ fn step_h3_stream_upstream_tls(
             stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, w_ms);
             return;
         }
-        let prev_len = dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx);
-        guard pump_stream_upstream_rx_buf(w, stream, stream.upstream_rx) else {
-            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-            return;
+        if !stream.upstream_tls_more_in && tls::tls_endpoint_pending_wire(stream.upstream_tls) == 0 {
+            break;
         }
-        if dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx) == prev_len { break; }
     }
     if stream.upstream_eof && !stream.upstream_tls_more_in {
         handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);

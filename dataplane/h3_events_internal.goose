@@ -204,10 +204,15 @@ fn handle_h3_req_head_event(
 
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
+    let dec_t = dec.target_idx;
     let _, ok_s = init_h3_stream_from_decision(
         w, snap, dec, ep_slot, conn_slot, ev.stream_id, req_head, ev.end_stream, now_ns,
     );
     if !ok_s {
+        let pi = dec_p as i64;
+        if pi >= 0 && pi < snap.pools.len {
+            proxy::release_upstream_connection(snap.pools[pi].cluster, dec_t);
+        }
         send_and_log_h3_local_status(
             w, snap, ep_slot, conn_slot, ev.stream_id, req_head.method[..], req_head.uri[..],
             rfc::STATUS_SERVICE_UNAVAILABLE, "Service Unavailable", is_head, dec_r, dec_p,
