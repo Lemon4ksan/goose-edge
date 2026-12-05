@@ -298,7 +298,7 @@ dataplane/h2_relay_internal.goose 605 rfcwing_rfc::finish_h2_stream_relay 36.00 
 dataplane/h2_relay_internal.goose 650 rfcwing_rfc::try_direct_h2_fixed_resp_send 829.00 2 0.00
 dataplane/h2_relay_internal.goose 710 rfcwing_rfc::spill_scratch_to_h2_stream_rx 16.00 0 0.00
 dataplane/h2_relay_internal.goose 724 rfcwing_rfc::fail_h2_stream_after_drain 4.00 0 0.00
-dataplane/h2_relay_internal.goose 742 rfcwing_rfc::send_h2_fast_scratch_body 149.00 1 0.00
+dataplane/h2_relay_internal.goose 742 rfcwing_rfc::send_h2_fast_scratch_body 174.00 1 0.00
 dataplane/h2_relay_internal.goose 783 rfcwing_rfc::try_fast_h2_scratch_rx_and_send 841.00 0 0.00
 dataplane/h2_relay_internal.goose 908 rfcwing_rfc::pump_h2_relay_resp_phase 324.00 0 0.00
 dataplane/h2_relay_internal.goose 956 rfcwing_rfc::step_h2_stream_relay_body 289.00 0 0.00
@@ -577,7 +577,7 @@ dataplane/runtime_internal.goose 1041 tlswing_tls::resolve_via_name 4.00 0 0.00
 dataplane/runtime_internal.goose 1049 tlswing_tls::enter_closing_stage 1.00 0 0.00
 dataplane/runtime_internal.goose 1054 tlswing_tls::sync_one_poll_fd 100.00 0 0.00
 dataplane/runtime_internal.goose 1090 tlswing_tls::sync_slot_upstream_poll 64.00 1 0.00
-dataplane/runtime_internal.goose 1115 tlswing_tls::try_acquire_pooled_upstream 1421.00 1 0.00
+dataplane/runtime_internal.goose 1115 tlswing_tls::try_acquire_pooled_upstream 1421.00 2 0.00
 dataplane/runtime_types.goose 504 tlswing_tls::worker_live_target_conns 4.00 0 0.00
 dataplane/stream_shared_internal.goose 45 tlswing_tls::unpack_h2_slab_chain 49.00 0 0.00
 dataplane/stream_shared_internal.goose 60 tlswing_tls::unpack_and_parse_slab_up_head 16.00 0 0.00
