@@ -577,7 +577,7 @@ dataplane/runtime_internal.goose 1041 tlswing_tls::resolve_via_name 4.00 0 0.00
 dataplane/runtime_internal.goose 1049 tlswing_tls::enter_closing_stage 1.00 0 0.00
 dataplane/runtime_internal.goose 1054 tlswing_tls::sync_one_poll_fd 100.00 0 0.00
 dataplane/runtime_internal.goose 1090 tlswing_tls::sync_slot_upstream_poll 64.00 1 0.00
-dataplane/runtime_internal.goose 1115 tlswing_tls::try_acquire_pooled_upstream 1421.00 2 0.00
+dataplane/runtime_internal.goose 1115 tlswing_tls::try_acquire_pooled_upstream 1496.00 2 0.00
 dataplane/runtime_types.goose 504 tlswing_tls::worker_live_target_conns 4.00 0 0.00
 dataplane/stream_shared_internal.goose 45 tlswing_tls::unpack_h2_slab_chain 49.00 0 0.00
 dataplane/stream_shared_internal.goose 60 tlswing_tls::unpack_and_parse_slab_up_head 16.00 0 0.00
