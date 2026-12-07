@@ -159,12 +159,14 @@ inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -
     h[3] = if l.redirect_to_https { 1 } else { 0 };
     out.append(h[..]);
     guard put_str_u8(out, l.tcp_pool[..]) else { return false; }
-    let lflags: u8[5] = [
+    let lflags: u8[7] = [
         if l.proxy_protocol_v2 { 1 } else { 0 },
         if l.accept_proxy_protocol_v2 { 1 } else { 0 },
         if l.strict_sni_host { 1 } else { 0 },
         enum_to_wire(l.tls_min_version),
         if l.tls_enable_mlkem { 1 } else { 0 },
+        enum_to_wire(l.tls_backend),
+        if l.tls_require_mlkem { 1 } else { 0 },
     ];
     out.append(lflags[..]);
     guard put_str_u16(out, l.tls.cert_file[..]) && put_str_u16(out, l.tls.key_file[..]) else {
@@ -429,15 +431,18 @@ fn decode_listener_cfg(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool
     l.protocol = proto;
     l.redirect_to_https = h[3] != 0;
     guard read_str_u8_into(c, l.tcp_pool) else { return false; }
-    let lf, ok_lf = core::read_bytes(c, 5);
-    guard ok_lf && lf.len == 5 else { return false; }
+    let lf, ok_lf = core::read_bytes(c, 7);
+    guard ok_lf && lf.len == 7 else { return false; }
     let min_ver, ok_mv = wire_to_enum<tls::TlsMinVersion>(lf[3]);
-    guard ok_mv else { return false; }
+    let tls_backend, ok_tb = wire_to_enum<config::TlsBackendPolicy>(lf[5]);
+    guard ok_mv && ok_tb else { return false; }
     l.proxy_protocol_v2 = lf[0] != 0;
     l.accept_proxy_protocol_v2 = lf[1] != 0;
     l.strict_sni_host = lf[2] != 0;
     l.tls_min_version = min_ver;
     l.tls_enable_mlkem = lf[4] != 0;
+    l.tls_backend = tls_backend;
+    l.tls_require_mlkem = lf[6] != 0;
 
     guard read_str_u16_into(c, l.tls.cert_file) &&
         read_str_u16_into(c, l.tls.key_file) else {

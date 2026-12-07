@@ -19,6 +19,7 @@ BENCH = Path("/bench")
 BIN_EDGE = "/bench/bin/goose-edge"
 BIN_ORIGIN = "/bench/bin/speedup_origin"
 BIN_FLOOD = "/bench/bin/hs_flood"
+BIN_FLOOD_PQ = "/bench/bin/hs_flood_pq"
 WRK_SHIM = "/bench/bin/wrk_monotonic_gtod.so"
 CERTS = BENCH / "certs"
 
@@ -125,6 +126,9 @@ def write_edge_cfg(
     http_origin_port: int = 18080,
     extra_features: bool = False,
     n_sni_extra: int = 0,
+    tls_enable_mlkem: bool | None = None,
+    tls_require_mlkem: bool | None = None,
+    tls_backend: str = "",
 ) -> Path:
     listener: dict = {
         "name": "https-main",
@@ -152,6 +156,12 @@ def write_edge_cfg(
         listener["strict_sni_host"] = True
         listener["tls_min_version"] = "1.2"
         listener["tls_enable_mlkem"] = True
+    if tls_enable_mlkem is not None:
+        listener["tls_enable_mlkem"] = tls_enable_mlkem
+    if tls_require_mlkem is not None:
+        listener["tls_require_mlkem"] = tls_require_mlkem
+    if tls_backend:
+        listener["tls_backend"] = tls_backend
 
     use_tls = https_origin_port > 0
     target: dict = {
@@ -302,7 +312,16 @@ def run_h2load(port: int, path: str, conns: int, max_streams: int, dur: int, pro
     return res
 
 
-def run_s3_case(proxy_pid: int, port: int, conns: int, dur: int, load_cpus: str, sni: str = "dev.example.com") -> dict:
+def run_s3_case(
+    proxy_pid: int,
+    port: int,
+    conns: int,
+    dur: int,
+    load_cpus: str,
+    sni: str = "dev.example.com",
+    flood_bin: str = BIN_FLOOD,
+    groups: str = "",
+) -> dict:
     peak_rss = [get_tree_rss_mb(proxy_pid)]
     stop_ev = threading.Event()
     def sampler():
@@ -312,11 +331,13 @@ def run_s3_case(proxy_pid: int, port: int, conns: int, dur: int, load_cpus: str,
     st = threading.Thread(target=sampler, daemon=True)
     st.start()
     cpu0 = get_tree_cpu_ns(proxy_pid)
-    p = subprocess.run(
-        ["taskset", "-c", load_cpus, BIN_FLOOD, "--host", "127.0.0.1", "--port", str(port),
-         "--sni", sni, "-c", str(conns), "-t", "4", "-d", str(dur)],
-        capture_output=True, text=True, timeout=dur + 20,
-    )
+    cmd = [
+        "taskset", "-c", load_cpus, flood_bin, "--host", "127.0.0.1", "--port", str(port),
+        "--sni", sni, "-c", str(conns), "-t", "4", "-d", str(dur),
+    ]
+    if groups:
+        cmd += ["--groups", groups]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=dur + 20)
     cpu1 = get_tree_cpu_ns(proxy_pid)
     stop_ev.set()
     st.join(timeout=2)
@@ -360,10 +381,15 @@ def find_perf_bin() -> str:
     return cands[0] if cands else "perf"
 
 
-def edge_env(pure: bool) -> dict:
+def edge_env(pure: bool, ossl35: bool = False) -> dict:
     env = dict(os.environ)
     if pure:
         env["GOOSE_EDGE_TLS_BACKEND"] = "pure"
+    if ossl35:
+        env["WING_OPENSSL_LIB"] = "/opt/openssl35/lib/libssl.so.3"
+        env["WING_CRYPTO_LIB"] = "/opt/openssl35/lib/libcrypto.so.3"
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"/opt/openssl35/lib:{prev_ld}" if prev_ld else "/opt/openssl35/lib"
     return env
 
 
@@ -398,7 +424,7 @@ def run_perf_pure(port: int, workers: int, proxy_cpus: str, load_cpus: str) -> d
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suites", default="s3,s1_ka1k,s1_30k,s1_https,s7_post,s4,s5,slow_body,early_resp,probes")
+    ap.add_argument("--suites", default="s3,s3_pq,s1_ka1k,s1_30k,s1_https,s7_post,s4,s5,slow_body,early_resp,probes")
     ap.add_argument("--modes", default="G-ossl,G-sni,G-pure")
     ap.add_argument("--vcpus", type=int, default=2)
     ap.add_argument("--duration", type=int, default=10)
@@ -458,6 +484,41 @@ def main() -> int:
                 }
             stop_proc(np)
             results["results"]["s3"] = s3
+
+        if "s3_pq" in suites:
+            s3_pq: dict = {}
+            flood_bin = BIN_FLOOD_PQ if os.path.exists(BIN_FLOOD_PQ) else BIN_FLOOD
+            pq_cases = [
+                ("Pure-X25519", "pure", False, False, False, "X25519"),
+                ("Pure-MLKEM768", "auto", True, True, False, "X25519MLKEM768"),
+            ]
+            if os.path.exists("/opt/openssl35/lib/libssl.so.3"):
+                pq_cases += [
+                    ("OSSL35-X25519", "openssl", False, False, True, "X25519"),
+                    ("OSSL35-MLKEM768", "openssl", True, True, True, "X25519MLKEM768"),
+                ]
+            for tag, backend, en_mlkem, req_mlkem, use_ossl35, groups in pq_cases:
+                cfg = write_edge_cfg(
+                    Path(f"/tmp/edge_pq_{tag}.json"),
+                    18443,
+                    w,
+                    sni_mode=True,
+                    tls_enable_mlkem=en_mlkem,
+                    tls_require_mlkem=req_mlkem,
+                    tls_backend=backend,
+                )
+                p = start_proc([BIN_EDGE, "--config", str(cfg)], cpus=proxy_cpus, env=edge_env(False, ossl35=use_ossl35))
+                if wait_port(18443):
+                    entry = {
+                        "groups": groups,
+                        "hs_c64": run_s3_case(p.pid, 18443, 64, args.duration, load_cpus, flood_bin=flood_bin, groups=groups),
+                        "alive_after": p.poll() is None,
+                    }
+                    if "MLKEM" in tag:
+                        entry["probe"] = probes.probe_pq_hybrid(18443)
+                    s3_pq[tag] = entry
+                stop_proc(p)
+            results["results"]["s3_pq"] = s3_pq
 
         if "perf" in suites:
             results["results"]["perf"] = run_perf_pure(18443, w, proxy_cpus, load_cpus)
@@ -590,6 +651,29 @@ def main() -> int:
                     "sni_41_domains_loaded": True,
                 }
             stop_proc(p)
+            # Standalone strict PQ probe on Ubuntu 24.04 system OpenSSL 3.0.13 (auto -> PureGoose ML-KEM)
+            pq_cfg = write_edge_cfg(
+                Path("/tmp/edge_probes_pq.json"),
+                18443,
+                w,
+                sni_mode=True,
+                tls_enable_mlkem=True,
+                tls_require_mlkem=True,
+                tls_backend="auto",
+            )
+            p_pq = start_proc([BIN_EDGE, "--config", str(pq_cfg)], cpus=proxy_cpus)
+            if wait_port(18443):
+                results["results"]["probes"]["pq_hybrid_strict_auto"] = probes.probe_pq_hybrid(18443)
+            stop_proc(p_pq)
+            if os.path.exists("/opt/openssl35/lib/libssl.so.3"):
+                p_pq_o = start_proc(
+                    [BIN_EDGE, "--config", str(pq_cfg)],
+                    cpus=proxy_cpus,
+                    env=edge_env(False, ossl35=True),
+                )
+                if wait_port(18443):
+                    results["results"]["probes"]["pq_hybrid_strict_ossl35"] = probes.probe_pq_hybrid(18443)
+                stop_proc(p_pq_o)
     finally:
         stop_proc(origin)
 

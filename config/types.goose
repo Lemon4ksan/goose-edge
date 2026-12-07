@@ -80,6 +80,12 @@ enum AcmeChallengeType {
     TlsAlpn01,
 }
 
+enum TlsBackendPolicy {
+    Auto,
+    OpenSsl,
+    Pure,
+}
+
 struct CompressionConfig {
     enabled:   bool = false,
     gzip:      bool = true,
@@ -126,6 +132,8 @@ struct ListenerConfig {
     strict_sni_host:          bool                = true,
     tls_min_version:          tls::TlsMinVersion  = tls::TlsMinVersion.Tls13,
     tls_enable_mlkem:         bool                = true,
+    tls_backend:              TlsBackendPolicy    = TlsBackendPolicy.Auto,
+    tls_require_mlkem:        bool                = false,
 }
 
 struct ControlConfig {

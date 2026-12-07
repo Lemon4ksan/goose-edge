@@ -12,6 +12,8 @@ import edge from "../..";
 namespace client = wing_client;
 namespace core = wing_core;
 namespace http = wing_http;
+namespace proxy = wing_proxy;
+namespace rfc = wing_rfc;
 namespace tls = wing_tls;
 
 struct AlpnMockBridge {
@@ -213,6 +215,160 @@ fn test_config_40_sni_and_speedup_knobs() {
     assert(cfg.runtime.compression.enabled && cfg.runtime.compression.gzip && cfg.runtime.compression.zstd);
 }
 
+fn pq_pump_tls(src: tls::TlsEndpoint&, dst: tls::TlsEndpoint&) {
+    var buf: u8[16384] = [0; 16384];
+    while true {
+        let n, st_d = tls::tls_endpoint_drain_wire(src, buf[..]);
+        assert(st_d == tls::TlsBackendStatus.Ok);
+        if n <= 0 { break; }
+        let fed, st_f = tls::tls_endpoint_feed_wire(dst, buf[..n]);
+        assert(st_f == tls::TlsBackendStatus.Ok && fed == n);
+    }
+}
+
+fn pq_complete_edge_handshake(
+    cli:      tls::TlsEndpoint&,
+    srv:      tls::TlsEndpoint&,
+    cert_pem: const u8[:],
+    key_pem:  const u8[:],
+) {
+    var cred_loaded = false;
+    for _ in 16 {
+        let cs = tls::tls_endpoint_step_handshake(cli);
+        assert(cs == tls::TlsBackendStatus.Ok || cs == tls::TlsBackendStatus.WantRead);
+        pq_pump_tls(cli, srv);
+        var ss = tls::tls_endpoint_step_handshake(srv);
+        if ss == tls::TlsBackendStatus.NeedSniCredentials {
+            assert(!cred_loaded);
+            assert(tls::tls_endpoint_set_server_credentials_pem(srv, cert_pem, key_pem) == tls::TlsBackendStatus.Ok);
+            cred_loaded = true;
+            ss = tls::tls_endpoint_step_handshake(srv);
+        }
+        assert(ss == tls::TlsBackendStatus.Ok || ss == tls::TlsBackendStatus.WantRead);
+        pq_pump_tls(srv, cli);
+        if tls::tls_endpoint_is_established(cli) && tls::tls_endpoint_is_established(srv) {
+            break;
+        }
+    }
+    assert(tls::tls_endpoint_is_established(cli) && tls::tls_endpoint_is_established(srv));
+}
+
+fn test_pq_hybrid_config_and_snapshot() {
+    var cert_pem: u8[>..] = [];
+    var key_pem:  u8[>..] = [];
+    assert(acme_mgr::build_tls_alpn01_cert_pem("pq-edge.example.test", "pq.thumb", 1704067200, cert_pem, key_pem));
+    let cert_path = "tmp_pq_edge_cfg.crt";
+    let key_path = "tmp_pq_edge_cfg.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+    assert(write_file(cert_path, cert_pem[..]) && write_file(key_path, key_pem[..]));
+
+    var js: u8[>..] = [];
+    js.append("{\"listeners\":[{\"name\":\"pq-https\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,");
+    js.append("\"protocol\":\"https\",\"tls_enable_mlkem\":true,\"tls_require_mlkem\":true,");
+    js.append("\"tls_backend\":\"pure\",\"tls\":{\"cert_file\":\"tmp_pq_edge_cfg.crt\",");
+    js.append("\"key_file\":\"tmp_pq_edge_cfg.key\"}}],\"control\":{\"bind_host\":\"127.0.0.1\",");
+    js.append("\"bind_port\":9090,\"bearer_token\":\"0123456789abcdef0123456789abcdef\"},");
+    js.append("\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    js.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}");
+
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(js[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].tls_backend == config::TlsBackendPolicy.Pure);
+    assert(cfg.listeners[0].tls_require_mlkem && cfg.listeners[0].tls_enable_mlkem);
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 4000, st));
+    var snap = state::RuntimeSnapshot { .. };
+    var snap_dec = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    defer state::zeroize_runtime_snapshot(snap_dec);
+    assert(state::build_runtime_snapshot(st, snap));
+    var wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap, wire));
+    assert(state::decode_runtime_snapshot(wire[..], snap_dec));
+    assert(snap_dec.listeners[0].tls_backend == config::TlsBackendPolicy.Pure);
+    assert(snap_dec.listeners[0].tls_require_mlkem && snap_dec.listeners[0].tls_enable_mlkem);
+
+    // Reject unknown tls_backend and contradictory tls_require_mlkem && !tls_enable_mlkem.
+    var bad_backend_js: u8[>..] = [];
+    bad_backend_js.append("{\"listeners\":[{\"name\":\"b\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,");
+    bad_backend_js.append("\"protocol\":\"https\",\"tls_backend\":\"unknown\",");
+    bad_backend_js.append("\"tls\":{\"cert_file\":\"tmp_pq_edge_cfg.crt\",\"key_file\":\"tmp_pq_edge_cfg.key\"}}],");
+    bad_backend_js.append("\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,");
+    bad_backend_js.append("\"bearer_token\":\"0123456789abcdef0123456789abcdef\"},");
+    bad_backend_js.append("\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    bad_backend_js.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}");
+    var bad_cfg = config::EdgeConfig { .. };
+    assert(!config::parse_config_json(bad_backend_js[..], bad_cfg));
+
+    cfg.listeners[0].tls_enable_mlkem = false;
+    cfg.listeners[0].tls_require_mlkem = true;
+    assert(!config::validate_config(cfg));
+}
+
+fn test_pq_hybrid_dataplane_endpoints() {
+    var scratch = tls::TlsBackendConfig { enable_pq_hybrid: true, .. };
+    dataplane_internal::reset_worker_tls_cfg_scratch(scratch);
+    assert(!scratch.enable_pq_hybrid);
+
+    var cert_pem: u8[>..] = [];
+    var key_pem:  u8[>..] = [];
+    assert(acme_mgr::build_tls_alpn01_cert_pem("pq-edge.example.test", "pq.thumb", 1704067200, cert_pem, key_pem));
+
+    var w = dataplane::WorkerRuntime { force_pure_tls: false, upstream_insecure_skip_verify: true, .. };
+    defer dataplane_internal::release_worker_tls_ctxs(w);
+
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    var l = config::ListenerConfig {
+        name:              "pq-pure",
+        bind_host:         "127.0.0.1",
+        bind_port:         8443,
+        protocol:          config::ListenerProtocol.Https,
+        tls_enable_mlkem:  true,
+        tls_require_mlkem: true,
+        tls_backend:       config::TlsBackendPolicy.Pure,
+        ..
+    };
+    assert(l.alpn_protocols.try_push("http/1.1"));
+    snap.listeners.push(l);
+
+    // Fail closed if OpenSSL override is forced while ML-KEM is required on pre-3.5 OpenSSL.
+    if !tls::tls_openssl_supports_mlkem() {
+        snap.listeners[0].tls_backend = config::TlsBackendPolicy.OpenSsl;
+        var fail_srv, ok_fail = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+        assert(!ok_fail);
+        tls::tls_endpoint_close(fail_srv);
+    }
+
+    // Auto + tls_require_mlkem negotiates X25519MLKEM768 end-to-end (PureGoose fallback when OpenSSL < 3.5).
+    snap.listeners[0].tls_backend = config::TlsBackendPolicy.Auto;
+    var srv, ok_srv = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_srv);
+    defer tls::tls_endpoint_close(srv);
+
+    w.force_pure_tls = true;
+    let target = proxy::UpstreamTarget {
+        host:     "pq-edge.example.test",
+        port:     8443,
+        sni_host: "pq-edge.example.test",
+        use_tls:  true,
+        ..
+    };
+    var cli, ok_cli = dataplane_internal::open_client_tls_for_target(w, target);
+    assert(ok_cli);
+    defer tls::tls_endpoint_close(cli);
+
+    pq_complete_edge_handshake(cli, srv, cert_pem[..], key_pem[..]);
+    assert(tls::tls_endpoint_selected_group(cli) == rfc::GROUP_X25519_MLKEM768);
+    assert(tls::tls_endpoint_selected_group(srv) == rfc::GROUP_X25519_MLKEM768);
+}
+
 fn main() {
     test_proxy_v2_roundtrip_and_errors();
     test_large_http1_limits_spill();
@@ -220,5 +376,7 @@ fn main() {
     test_sni_host_421_policy();
     test_acme_tls_alpn01_cert_gen();
     test_config_40_sni_and_speedup_knobs();
+    test_pq_hybrid_config_and_snapshot();
+    test_pq_hybrid_dataplane_endpoints();
     print("SPEEDUP_FEATURES_OK\n");
 }

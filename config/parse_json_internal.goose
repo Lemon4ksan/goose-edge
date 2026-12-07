@@ -263,6 +263,18 @@ inline fn parse_alpn_arr(r: json::Reader&, l: config::ListenerConfig&, had_err: 
     };
 }
 
+// Parses a TLS backend policy string (`"auto"`, `"openssl"`, or `"pure"`).
+//
+// Example:
+//   raw = "pure"
+//   returns: config::TlsBackendPolicy.Pure, true
+fn parse_tls_backend_policy(raw: const u8[:]) -> config::TlsBackendPolicy, bool {
+    if raw.eq_ascii_fold("auto") { return config::TlsBackendPolicy.Auto, true; }
+    if raw.eq_ascii_fold("openssl") { return config::TlsBackendPolicy.OpenSsl, true; }
+    if raw.eq_ascii_fold("pure") { return config::TlsBackendPolicy.Pure, true; }
+    return config::TlsBackendPolicy.Auto, false;
+}
+
 // Parses TLS/security member keys of a listener JSON object into `out.listeners[l_idx]`.
 //
 // Example:
@@ -306,6 +318,17 @@ inline fn parse_listener_tls_member(
     }
     if key == "tls_enable_mlkem" {
         l.tls_enable_mlkem = read_json_bool_val(r, had_err);
+        return true;
+    }
+    if key == "tls_backend" {
+        var b_buf: u8[..16] = [];
+        read_json_str(r, b_buf, had_err);
+        let pol, ok_b = parse_tls_backend_policy(b_buf[..]);
+        if ok_b { l.tls_backend = pol; } else { had_err = true; }
+        return true;
+    }
+    if key == "tls_require_mlkem" {
+        l.tls_require_mlkem = read_json_bool_val(r, had_err);
         return true;
     }
     return false;
