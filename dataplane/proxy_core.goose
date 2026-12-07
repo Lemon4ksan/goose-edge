@@ -4,8 +4,9 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
+import router.router;
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -25,4 +26,20 @@ fn evaluate_request_core(
     return dataplane_internal::evaluate_request_core_slices(
         snap, limiters, listener_cfg, head, empty_spill, now_ns, out_dec,
     );
+}
+
+// Normalizes `raw_host` (stripping port/trailing dot) and verifies strict TLS SNI vs HTTP `Host`
+// alignment (RFC 9110 §15.5.22 / RFC 9113 §9.1.2). Returns `false` when 421 should be emitted.
+//
+// Example:
+//   tls_sni = "a.example.com", raw_host = "b.example.com:443" -> returns false
+fn validate_sni_host_match(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    tls_sni:      const u8[:],
+    raw_host:     const u8[:],
+) -> bool {
+    var norm_host: u8[..255] = [];
+    guard router::normalize_host_header(raw_host, norm_host) else { return false; }
+    return dataplane_internal::is_sni_host_allowed(snap, listener_cfg, tls_sni, norm_host[..]);
 }

@@ -1,0 +1,299 @@
+{
+  "meta": {
+    "vcpus": 2,
+    "ncpu": 12,
+    "duration_s": 8,
+    "suites": [
+      "s3",
+      "s1_ka1k",
+      "s1_30k",
+      "s1_https",
+      "s7_post",
+      "s4",
+      "s5",
+      "slow_body",
+      "early_resp"
+    ]
+  },
+  "results": {
+    "s3": {
+      "G-ossl": {
+        "hs_c64": {
+          "ok": 6576,
+          "err": 0,
+          "elapsed_s": 8.0364,
+          "hs_per_sec": 818.28,
+          "cpu_us_per_hs": 2403.48,
+          "peak_rss_mb": 91.46
+        },
+        "hs_c256": {
+          "ok": 6548,
+          "err": 0,
+          "elapsed_s": 8.0079,
+          "hs_per_sec": 817.69,
+          "cpu_us_per_hs": 2426.59,
+          "peak_rss_mb": 228.25
+        },
+        "resumption": {
+          "resumed": false,
+          "has_session_ticket": false,
+          "stderr": "depth=0 CN = dev.example.com\nverify error:num=18:self-signed certificate\nverify return:1\ndepth=0 CN = dev.example.com\nverify return:1\nDONE\n"
+        },
+        "alive_after": true
+      },
+      "G-sni": {
+        "hs_c64": {
+          "ok": 12947,
+          "err": 0,
+          "elapsed_s": 8.0037,
+          "hs_per_sec": 1617.63,
+          "cpu_us_per_hs": 1230.72,
+          "peak_rss_mb": 165.91
+        },
+        "hs_c256": {
+          "ok": 12937,
+          "err": 0,
+          "elapsed_s": 8.0081,
+          "hs_per_sec": 1615.49,
+          "cpu_us_per_hs": 1214.28,
+          "peak_rss_mb": 552.97
+        },
+        "resumption": {
+          "resumed": false,
+          "has_session_ticket": false,
+          "stderr": "depth=0 CN = dev.example.com\nverify error:num=18:self-signed certificate\nverify return:1\ndepth=0 CN = dev.example.com\nverify return:1\nDONE\n"
+        },
+        "alive_after": true
+      },
+      "nginx": {
+        "hs_c64": {
+          "ok": 21473,
+          "err": 0,
+          "elapsed_s": 8.0042,
+          "hs_per_sec": 2682.71,
+          "cpu_us_per_hs": 736.72,
+          "peak_rss_mb": 32.83
+        },
+        "resumption": {
+          "resumed": false,
+          "has_session_ticket": false,
+          "stderr": "depth=0 CN = dev.example.com\nverify error:num=18:self-signed certificate\nverify return:1\ndepth=0 CN = dev.example.com\nverify return:1\nDONE\n"
+        }
+      }
+    },
+    "throughput": {
+      "G-ossl": {
+        "ka1k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 50.13
+        },
+        "ka1k_h2": {
+          "rps": 0.0,
+          "reqs": 65195,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 75.02
+        },
+        "get30k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 75.3
+        },
+        "post1m_h1": {
+          "rps": 324.1,
+          "reqs": 2596,
+          "p99_ms": 34.64,
+          "cpu_us_per_req": 6175.6,
+          "rss_mb": 79.41
+        },
+        "post1m_h2": {
+          "rps": 0.0,
+          "reqs": 300,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 76.61
+        }
+      },
+      "G-sni": {
+        "ka1k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 94.53
+        },
+        "ka1k_h2": {
+          "rps": 0.0,
+          "reqs": 64981,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 122.91
+        },
+        "get30k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 122.91
+        },
+        "post1m_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 122.91
+        },
+        "post1m_h2": {
+          "rps": 0.0,
+          "reqs": 300,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 122.92
+        }
+      },
+      "nginx": {
+        "ka1k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 30.36
+        },
+        "get30k_h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 30.45
+        }
+      }
+    },
+    "s1_https": {
+      "G-ossl": {
+        "h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 90.29,
+          "new_origin_conn_pct": 6400.0
+        },
+        "h2": {
+          "rps": 0.0,
+          "reqs": 65069,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 113.0,
+          "new_origin_conn_pct": 0.0
+        }
+      },
+      "G-sni": {
+        "h1": {
+          "rps": 0.0,
+          "reqs": 0,
+          "p99_ms": 0.0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 94.36,
+          "new_origin_conn_pct": 0.0
+        },
+        "h2": {
+          "rps": 0.0,
+          "reqs": 65035,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 123.04,
+          "new_origin_conn_pct": 0.0
+        }
+      }
+    },
+    "s4": {
+      "G-ossl": {
+        "target_conns": 3000,
+        "held": 3000,
+        "failed": 0,
+        "base_rss_mb": 11.88,
+        "idle_rss_mb": 299.73,
+        "end_rss_mb": 299.79,
+        "peak_rss_mb": 299.79,
+        "delta_mib_per_1000": 95.95,
+        "total_mib_per_1000": 99.91,
+        "alive_after": true,
+        "visitor_ramp": {
+          "visitor_ok": 75,
+          "visitor_total": 75,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 64.55
+        },
+        "visitor_hold": {
+          "visitor_ok": 92,
+          "visitor_total": 92,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 7.14
+        }
+      },
+      "G-sni": {
+        "target_conns": 3000,
+        "held": 3000,
+        "failed": 0,
+        "base_rss_mb": 22.04,
+        "idle_rss_mb": 591.35,
+        "end_rss_mb": 591.53,
+        "peak_rss_mb": 591.53,
+        "delta_mib_per_1000": 189.77,
+        "total_mib_per_1000": 197.12,
+        "alive_after": true,
+        "visitor_ramp": {
+          "visitor_ok": 94,
+          "visitor_total": 94,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 55.97
+        },
+        "visitor_hold": {
+          "visitor_ok": 53,
+          "visitor_total": 53,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 48.37
+        }
+      }
+    },
+    "s5": {
+      "G-ossl": {
+        "target_conns": 1500,
+        "opened": 1500,
+        "surviving_at_end": 1500,
+        "base_rss_mb": 31.66,
+        "peak_rss_mb": 279.01,
+        "final_rss_mb": 279.01,
+        "peak_mib_per_1000": 186.01,
+        "alive_after": true,
+        "visitor": {
+          "visitor_ok": 294,
+          "visitor_total": 294,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 123.25
+        }
+      },
+      "G-sni": {
+        "target_conns": 1500,
+        "opened": 1500,
+        "surviving_at_end": 1500,
+        "base_rss_mb": 32.25,
+        "peak_rss_mb": 430.75,
+        "final_rss_mb": 430.75,
+        "peak_mib_per_1000": 287.16,
+        "alive_after": true,
+        "visitor": {
+          "visitor_ok": 176,
+          "visitor_total": 176,
+          "visitor_ok_pct": 100.0,
+          "visitor_p99_ms": 72.51
+        }
+      }
+    }
+  }
+}

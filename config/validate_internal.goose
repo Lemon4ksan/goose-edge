@@ -4,7 +4,7 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import .types;
 
 namespace core = wing_core;
@@ -35,24 +35,84 @@ fn is_valid_acme_domain(dom: const u8[:]) -> bool {
     return tls::validate_san_dns_name(dom);
 }
 
-fn validate_listener(l: const config::ListenerConfig&, acme: const config::AcmeConfig&) -> bool {
+fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
+    guard dom.len > 0 && dom.len <= config::MAX_DOMAIN_NAME_LEN else { return false; }
+    if dom.starts_with("*.") {
+        let rest = dom[2..];
+        return rest.len > 0 && rest.contains_byte('.') && !rest.contains_byte('*') &&
+            tls::validate_san_dns_name(rest);
+    }
+    return !dom.contains_byte('*') && tls::validate_san_dns_name(dom);
+}
+
+fn listener_has_sni_passthrough(
+    lname:  const u8[:],
+    routes: const config::SniPassthroughRoute[:],
+) -> bool {
+    for &pt in routes {
+        if pt.listener_name.len == 0 || pt.listener_name[..] == lname {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn listener_has_extra_sni_cert(l_idx: i32, extras: const config::ExtraSniCertConfig[:]) -> bool {
+    for &ex in extras {
+        if ex.listener_idx == l_idx { return true; }
+    }
+    return false;
+}
+
+inline fn validate_listener_https_creds(
+    l:      const config::ListenerConfig&,
+    cfg:    const config::EdgeConfig&,
+    has_pt: bool,
+) -> bool {
+    let has_cert = l.tls.cert_file.len > 0;
+    guard l.protocol == config::ListenerProtocol.Https && !has_cert && !has_pt else {
+        return true;
+    }
+    let has_acme_doms = cfg.acme.domains.len > 0 || cfg.extra_acme_domains.len > 0;
+    return l.acme_enabled && cfg.acme.enabled && has_acme_doms;
+}
+
+fn validate_extra_sni_certs(cfg: const config::EdgeConfig&, total_sni: i64) -> bool {
+    guard total_sni <= config::MAX_SNI_CERTS else { return false; }
+    for &ex in cfg.extra_sni_certs {
+        let li = ex.listener_idx as i64;
+        guard li >= 0 && li < cfg.listeners.len else { return false; }
+        guard ex.domain.len > 0 && ex.cert_file.len > 0 && ex.key_file.len > 0 else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn validate_listener(
+    l:     const config::ListenerConfig&,
+    l_idx: i32,
+    cfg:   const config::EdgeConfig&,
+) -> bool {
     guard l.name.len > 0 && config::is_valid_bind_host(l.bind_host[..]) && l.bind_port > 0 else {
         return false;
     }
     let has_cert = l.tls.cert_file.len > 0;
     let has_key = l.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
+    let has_pt = listener_has_sni_passthrough(l.name[..], cfg.sni_passthrough[..]);
     if l.protocol == config::ListenerProtocol.Tcp {
-        guard l.tcp_pool.len > 0 && !l.redirect_to_https && !l.acme_enabled else { return false; }
-        return !has_cert && l.sni_certs.len == 0;
+        let has_ex = listener_has_extra_sni_cert(l_idx, cfg.extra_sni_certs[..]);
+        guard (l.tcp_pool.len > 0 || has_pt) && !l.redirect_to_https && !l.acme_enabled else {
+            return false;
+        }
+        return !has_cert && l.sni_certs.len == 0 && !has_ex;
     }
     guard l.tcp_pool.len == 0 && !l.proxy_protocol_v2 else { return false; }
     if l.protocol == config::ListenerProtocol.Https && l.redirect_to_https {
         return false;
     }
-    if l.protocol == config::ListenerProtocol.Https && !has_cert {
-        guard l.acme_enabled && acme.enabled && acme.domains.len > 0 else { return false; }
-    }
+    guard validate_listener_https_creds(l, cfg, has_pt) else { return false; }
     for &sni in l.sni_certs {
         guard sni.domain.len > 0 && sni.cert_file.len > 0 && sni.key_file.len > 0 else {
             return false;
@@ -64,14 +124,14 @@ fn validate_listener(l: const config::ListenerConfig&, acme: const config::AcmeC
     return true;
 }
 
-fn validate_listeners(
-    listeners: const config::ListenerConfig[:],
-    acme:      const config::AcmeConfig&,
-) -> bool {
+fn validate_listeners(cfg: const config::EdgeConfig&) -> bool {
+    let listeners = cfg.listeners[..];
     guard listeners.len > 0 && listeners.len <= config::MAX_LISTENERS else { return false; }
+    var total_sni = cfg.extra_sni_certs.len;
     for i in listeners.len {
         let l .= listeners[i];
-        guard validate_listener(l, acme) else { return false; }
+        total_sni = core::add_sat_i64(total_sni, l.sni_certs.len);
+        guard validate_listener(l, i as i32, cfg) else { return false; }
         for j in i {
             let prev .= listeners[j];
             if prev.name[..] == l.name[..] { return false; }
@@ -81,7 +141,7 @@ fn validate_listeners(
             }
         }
     }
-    return true;
+    return validate_extra_sni_certs(cfg, total_sni);
 }
 
 fn validate_control(ctrl: const config::ControlConfig&) -> bool {
@@ -98,15 +158,27 @@ fn validate_control(ctrl: const config::ControlConfig&) -> bool {
     return true;
 }
 
-fn validate_acme(acme: const config::AcmeConfig&) -> bool {
+fn validate_acme_domain_slice(domains: const u8[..255][:]) -> bool {
+    for &dom in domains {
+        guard is_valid_acme_domain(dom[..]) else { return false; }
+    }
+    return true;
+}
+
+fn validate_acme(acme: const config::AcmeConfig&, extra_domains: const u8[..255][:]) -> bool {
     if !acme.enabled { return true; }
     let dir_url = acme.directory_url[..];
     let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");
     guard has_http_scheme && dir_url.len > 8 else { return false; }
     guard config::is_valid_acme_email(acme.contact_email[..]) else { return false; }
-    guard acme.storage_dir.len > 0 && acme.domains.len > 0 else { return false; }
-    for &dom in acme.domains {
-        guard is_valid_acme_domain(dom[..]) else { return false; }
+    let total_doms = core::add_sat_i64(acme.domains.len, extra_domains.len);
+    guard acme.storage_dir.len > 0 && total_doms > 0 &&
+        total_doms <= config::MAX_ACME_DOMAINS else {
+        return false;
+    }
+    guard validate_acme_domain_slice(acme.domains[..]) &&
+        validate_acme_domain_slice(extra_domains) else {
+        return false;
     }
     guard acme.accept_tos else { return false; }
     return acme.renew_before_days >= config::MIN_ACME_RENEW_DAYS &&
@@ -246,6 +318,48 @@ fn validate_routes(
     return true;
 }
 
+fn validate_runtime_limits(rt: const config::RuntimeConfig&) -> bool {
+    guard rt.max_conns_per_worker >= 1 &&
+        rt.max_conns_per_worker <= config::MAX_CONNS_PER_WORKER_LIMIT else {
+        return false;
+    }
+    guard rt.max_conns_per_ip >= 0 &&
+        rt.max_conns_per_ip <= config::MAX_CONNS_PER_WORKER_LIMIT else {
+        return false;
+    }
+    guard rt.max_header_bytes >= 1 &&
+        rt.max_header_bytes <= config::MAX_HEADER_BYTES_LIMIT else {
+        return false;
+    }
+    guard rt.max_uri_bytes >= 1 && rt.max_uri_bytes <= config::MAX_URI_BYTES_LIMIT else {
+        return false;
+    }
+    guard rt.max_header_value_bytes >= 1 &&
+        rt.max_header_value_bytes <= config::MAX_HEADER_VALUE_BYTES_LIMIT else {
+        return false;
+    }
+    guard rt.tls_handshake_timeout_ms >= config::MIN_TLS_HANDSHAKE_TIMEOUT_MS &&
+        rt.tls_handshake_timeout_ms <= config::MAX_TLS_HANDSHAKE_TIMEOUT_MS else {
+        return false;
+    }
+    guard rt.min_body_rate_bps <= config::MAX_BODY_RATE_BPS_LIMIT &&
+        rt.body_rate_window_ms >= config::MIN_BODY_RATE_WINDOW_MS &&
+        rt.body_rate_window_ms <= config::MAX_BODY_RATE_WINDOW_MS &&
+        rt.max_body_timeout_ms <= config::MAX_BODY_TIMEOUT_MS_LIMIT else {
+        return false;
+    }
+    guard rt.early_response_drain_bytes >= 0 &&
+        rt.early_response_drain_bytes <= config::MAX_EARLY_RESPONSE_DRAIN_BYTES else {
+        return false;
+    }
+    guard rt.compression.min_bytes >= 0 &&
+        rt.compression.level >= config::MIN_COMPRESSION_LEVEL &&
+        rt.compression.level <= config::MAX_COMPRESSION_LEVEL else {
+        return false;
+    }
+    return true;
+}
+
 fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
     if rt.node_id.len > 0 {
         guard is_valid_node_id(rt.node_id[..]) else { return false; }
@@ -253,15 +367,7 @@ fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
     guard rt.workers >= config::MIN_WORKERS && rt.workers <= config::MAX_WORKERS else {
         return false;
     }
-    guard rt.max_conns_per_worker >= 1 &&
-        rt.max_conns_per_worker <= config::MAX_CONNS_PER_WORKER_LIMIT else {
-        return false;
-    }
-    guard rt.drain_timeout_sec >= 1 else { return false; }
-    guard rt.max_header_bytes >= 1 &&
-        rt.max_header_bytes <= config::MAX_HEADER_BYTES_LIMIT else {
-        return false;
-    }
+    guard rt.drain_timeout_sec >= 1 && validate_runtime_limits(rt) else { return false; }
     guard rt.via_pseudonym.len > 0 && is_valid_log_level(rt.log_level[..]) else {
         return false;
     }
@@ -277,11 +383,40 @@ fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
     return true;
 }
 
+fn listener_name_exists(listeners: const config::ListenerConfig[:], name: const u8[:]) -> bool {
+    for &l in listeners {
+        if l.name[..] == name { return true; }
+    }
+    return false;
+}
+
+fn validate_sni_passthrough_routes(cfg: const config::EdgeConfig&) -> bool {
+    guard cfg.sni_passthrough.len <= config::MAX_SNI_PASSTHROUGH_ROUTES else { return false; }
+    for &pt in cfg.sni_passthrough {
+        guard is_valid_sni_passthrough_domain(pt.domain[..]) else { return false; }
+        guard pt.pool.len > 0 && pool_exists(cfg.pools[..], pt.pool[..]) else { return false; }
+        if pt.listener_name.len > 0 {
+            guard listener_name_exists(cfg.listeners[..], pt.listener_name[..]) else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn validate_tcp_listener_pool_ref(
+    l:     const config::ListenerConfig&,
+    pools: const config::PoolConfig[:],
+) -> bool {
+    return l.tcp_pool.len == 0 || pool_exists(pools, l.tcp_pool[..]);
+}
+
 fn validate_tcp_listeners_and_routes(cfg: const config::EdgeConfig&) -> bool {
+    guard validate_sni_passthrough_routes(cfg) else { return false; }
     var has_l7_listener = false;
     for &l in cfg.listeners {
         if l.protocol == config::ListenerProtocol.Tcp {
-            guard pool_exists(cfg.pools[..], l.tcp_pool[..]) else { return false; }
+            guard validate_tcp_listener_pool_ref(l, cfg.pools[..]) else { return false; }
         } else {
             has_l7_listener = true;
         }

@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import router.router;
 import state.state;
 import .types;
@@ -12,6 +12,7 @@ import .proxy_core_internal;
 import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
+import .stream_shared_internal;
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -44,7 +45,7 @@ fn select_retry_upstream_target(
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
     let h1 .= w.h1_bufs[bi];
     let raw_path, raw_query, has_q = h1.req_head.uri[..].split_once_byte('?');
-    var rewritten_uri: u8[..2048] = [];
+    var rewritten_uri: u8[..8192] = [];
     guard router::rewrite_route_uri(
         raw_path, raw_query, has_q, route_cfg.strip_prefix[..], rewritten_uri,
     ) else { return false; }
@@ -95,7 +96,7 @@ fn select_retry_upstream_target(
 // Example:
 //   client_ip = "203.0.113.10", dst_port = 1080
 //   returns: true (appends 28-byte IPv4 PROXY v2 header to `out`)
-fn encode_proxy_protocol_v2(client_ip: const u8[:], dst_port: u16, out: u8[..16384]&) -> bool {
+fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -> bool {
     let saved_len = out.len;
     var committed = false;
     defer if !committed { out.resize(saved_len); };
@@ -134,11 +135,129 @@ fn encode_proxy_protocol_v2(client_ip: const u8[:], dst_port: u16, out: u8[..163
     return true;
 }
 
+// Parses a binary HAProxy PROXY Protocol v2 header (IPv4/IPv6/UNIX/UNSPEC + TLVs + LOCAL)
+// from `raw` into `out` without allocating. Resets `out` on `NeedMore` or `Invalid`.
+//
+// Example:
+//   raw = <28-byte IPv4 PROXY v2 header for 203.0.113.10:54321 -> 127.0.0.1:443>
+//   returns: ProxyV2ParseStatus.Ok, out.src_ip = "203.0.113.10", out.consumed = 28
+fn parse_proxy_protocol_v2(raw: const u8[:], out: ProxyV2Header&) -> ProxyV2ParseStatus {
+    out = ProxyV2Header { .. };
+    guard raw.len > 0 else { return ProxyV2ParseStatus.NeedMore; }
+    let sig_check = min(raw.len, PROXY_V2_SIG.len);
+    for i in sig_check {
+        guard raw[i] == PROXY_V2_SIG[i] else { return ProxyV2ParseStatus.Invalid; }
+    }
+    guard raw.len >= dataplane_internal::PROXY_V2_FIXED_HDR_LEN else {
+        return ProxyV2ParseStatus.NeedMore;
+    }
+
+    let ver_cmd = raw[12];
+    let fam_proto = raw[13];
+    let cmd = ver_cmd & dataplane_internal::PROXY_V2_CMD_MASK;
+    let fam = fam_proto & dataplane_internal::PROXY_V2_FAM_MASK;
+    let proto = fam_proto & dataplane_internal::PROXY_V2_PROTO_MASK;
+    guard (ver_cmd & dataplane_internal::PROXY_V2_VER_MASK) == dataplane_internal::PROXY_V2_VER_2 &&
+        (cmd == dataplane_internal::PROXY_V2_CMD_LOCAL ||
+         cmd == dataplane_internal::PROXY_V2_CMD_PROXY) &&
+        dataplane_internal::is_valid_proxy_v2_fam_proto(fam, proto) else {
+        return ProxyV2ParseStatus.Invalid;
+    }
+
+    let payload_len = core::read_be_u16(raw, 14) as i64;
+    let total_len = dataplane_internal::PROXY_V2_FIXED_HDR_LEN + payload_len;
+    guard total_len >= dataplane_internal::PROXY_V2_FIXED_HDR_LEN &&
+        total_len <= MAX_PROXY_V2_HEADER_BYTES else {
+        return ProxyV2ParseStatus.Invalid;
+    }
+    guard raw.len >= total_len else { return ProxyV2ParseStatus.NeedMore; }
+
+    var committed = false;
+    defer if !committed { out = ProxyV2Header { .. }; };
+    if cmd == dataplane_internal::PROXY_V2_CMD_LOCAL {
+        out.command = ProxyV2Command.Local;
+        out.consumed = total_len;
+        committed = true;
+        return ProxyV2ParseStatus.Ok;
+    }
+
+    out.command = ProxyV2Command.Proxy;
+    let payload = raw[dataplane_internal::PROXY_V2_FIXED_HDR_LEN..total_len];
+    var tlv_off: i64 = 0;
+    if fam == dataplane_internal::PROXY_V2_FAM_INET {
+        let off, ok = dataplane_internal::parse_proxy_v2_ipv4_addrs(payload, out);
+        guard ok else { return ProxyV2ParseStatus.Invalid; }
+        tlv_off = off;
+    } else if fam == dataplane_internal::PROXY_V2_FAM_INET6 {
+        let off, ok = dataplane_internal::parse_proxy_v2_ipv6_addrs(payload, out);
+        guard ok else { return ProxyV2ParseStatus.Invalid; }
+        tlv_off = off;
+    } else if fam == dataplane_internal::PROXY_V2_FAM_UNIX {
+        guard payload.len >= dataplane_internal::PROXY_V2_UNIX_ADDR_LEN else {
+            return ProxyV2ParseStatus.Invalid;
+        }
+        tlv_off = dataplane_internal::PROXY_V2_UNIX_ADDR_LEN;
+    }
+    if tlv_off >= 0 && tlv_off <= payload.len &&
+        dataplane_internal::validate_proxy_v2_tlvs(payload[tlv_off..]) {
+        out.consumed = total_len;
+        committed = true;
+        return ProxyV2ParseStatus.Ok;
+    }
+    return ProxyV2ParseStatus.Invalid;
+}
+
+// Peeks the TLS ClientHello SNI hostname from `raw` without decrypting or allocating.
+// Returns `(sni_slice, ok, need_more)`.
+//
+// Example:
+//   raw = <TLS ClientHello record for "pass.example.com">
+//   returns: ("pass.example.com", true, false)
+fn peek_client_hello_sni(raw: const u8[:]) -> const u8[:], bool, bool {
+    let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions(raw);
+    if need_more { return raw[..0], false, true; }
+    guard ok_ch else { return raw[..0], false, false; }
+
+    var ec = core::cursor_from(exts);
+    while ec.buf.len > 0 {
+        let ext_type, ok_et = ec.read_u16();
+        let ext_data, ok_ed = ec.read_u16_prefixed();
+        guard ok_et && ok_ed else { return raw[..0], false, false; }
+        if ext_type == dataplane_internal::TLS_EXT_SERVER_NAME {
+            let sni, ok_sni = dataplane_internal::extract_sni_from_ext_payload(ext_data);
+            return sni, ok_sni, false;
+        }
+    }
+    return raw[..0], false, false;
+}
+
+// Peeks whether a TLS ClientHello offers the RFC 8737 `acme-tls/1` ALPN protocol.
+// Returns `(is_acme_tls_alpn, need_more)`.
+//
+// Example:
+//   raw = <TLS ClientHello record with ALPN "acme-tls/1">
+//   returns: (true, false)
+fn peek_client_hello_is_acme_alpn(raw: const u8[:]) -> bool, bool {
+    let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions(raw);
+    if need_more { return false, true; }
+    guard ok_ch else { return false, false; }
+
+    var ec = core::cursor_from(exts);
+    while ec.buf.len > 0 {
+        let ext_type, ok_et = ec.read_u16();
+        let ext_data, ok_ed = ec.read_u16_prefixed();
+        guard ok_et && ok_ed else { return false, false; }
+        if ext_type == dataplane_internal::TLS_EXT_ALPN {
+            return dataplane_internal::alpn_ext_contains_protocol(ext_data, "acme-tls/1"), false;
+        }
+    }
+    return false, false;
+}
+
 // Returns desired Poller interest mask for the client socket of `slot`.
 fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) -> core::PollInterest {
     let want_write = dataplane_internal::slot_has_client_tx_pending(w, slot);
-    let bi = slot.h1_buf_idx as i64;
-    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
+    let crx_room = dataplane_internal::slot_client_rx_has_room(w, slot);
     let want_read = !slot.client_eof &&
         dataplane_internal::stage_pumps_client_rx(slot.stage) &&
         crx_room &&
@@ -154,9 +273,7 @@ fn conn_slot_has_pending_local_work(w: const WorkerRuntime&, slot: const ConnSlo
     if slot.stage == ConnStage.ConnectUpstream && slot.upstream_fd < 0 {
         return true;
     }
-    let bi = slot.h1_buf_idx as i64;
-    if slot.stage == ConnStage.KeepAliveIdle &&
-        bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_rx.len > 0 {
+    if slot.stage == ConnStage.KeepAliveIdle && dataplane_internal::slot_client_rx_len(w, slot) > 0 {
         return true;
     }
     let c_pending = dataplane_internal::slot_has_client_tx_pending(w, slot);

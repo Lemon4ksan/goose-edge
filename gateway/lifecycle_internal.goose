@@ -4,7 +4,7 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 import control.control;
@@ -301,11 +301,18 @@ fn spawn_gateway_workers_and_acceptors(
     gw.ctrl_spawned = true;
 
     if cfg.acme.enabled {
+        var extra_sent: i32 = 0;
+        for &ed in cfg.extra_acme_domains {
+            if qput(AcmeExtraDomainMsg { domain: ed }) {
+                extra_sent += 1;
+            }
+        }
         gw.acme_tid = thread_spawn(acme_manager_thread, AcmeThreadArgs {
-            acme_cfg:  cfg.acme,
-            node_id:   node_id,
-            stop_ring: gw.acme_stop_ring,
-            ack_ring:  gw.acme_ack_ring,
+            acme_cfg:           cfg.acme,
+            extra_domain_count: extra_sent,
+            node_id:            node_id,
+            stop_ring:          gw.acme_stop_ring,
+            ack_ring:           gw.acme_ack_ring,
         });
         gw.acme_spawned = true;
     }

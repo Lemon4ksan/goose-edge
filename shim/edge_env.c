@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Minimal portable process environment setter for goose-edge (Goose slice ABI).
+// Minimal portable process environment, RLIMIT_NOFILE, and cgroup memory helpers (Goose ABI).
 
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -14,6 +14,12 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 typedef struct {
@@ -59,5 +65,174 @@ int32_t edge_setenv(edge_bytes_ro key, edge_bytes_ro val) {
         return unsetenv(ckey) == 0 ? 0 : -1;
     }
     return setenv(ckey, cval, 1) == 0 ? 0 : -1;
+#endif
+}
+
+int64_t edge_raise_nofile_limit(int64_t desired) {
+#ifdef _WIN32
+    (void)desired;
+    return 0;
+#else
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+        return -1;
+    }
+    rlim_t want = desired > 0 ? (rlim_t)desired : (rlim_t)1048576;
+    if (rl.rlim_max != RLIM_INFINITY && want > rl.rlim_max) {
+        want = rl.rlim_max;
+    }
+    if (rl.rlim_cur < want) {
+        rl.rlim_cur = want;
+        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+            if (rl.rlim_max != RLIM_INFINITY) {
+                rl.rlim_cur = rl.rlim_max;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            } else {
+                rl.rlim_cur = 65536;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            }
+            if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+                return -1;
+            }
+        }
+    }
+    return (int64_t)rl.rlim_cur;
+#endif
+}
+
+#ifdef __linux__
+static pthread_once_t g_cgroup_path_once = PTHREAD_ONCE_INIT;
+static char g_cgroup_v2_dir[512] = "/sys/fs/cgroup";
+
+static void edge_init_cgroup_v2_dir(void) {
+    char buf[1024];
+    int fd = open("/proc/self/cgroup", O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return;
+    }
+    buf[n] = '\0';
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        if (strncmp(line, "0::", 3) == 0) {
+            const char *rel = line + 3;
+            if (rel[0] == '/' && rel[1] != '\0') {
+                char candidate[512];
+                int w = snprintf(candidate, sizeof(candidate), "/sys/fs/cgroup%s", rel);
+                if (w > 0 && (size_t)w < sizeof(candidate)) {
+                    char probe[560];
+                    int pw = snprintf(probe, sizeof(probe), "%s/memory.current", candidate);
+                    if (pw > 0 && (size_t)pw < sizeof(probe) && access(probe, R_OK) == 0) {
+                        memcpy(g_cgroup_v2_dir, candidate, (size_t)w + 1);
+                    }
+                }
+            }
+            break;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+}
+
+static int edge_read_u64_file(const char *path, int64_t *out_val) {
+    char buf[64];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    if (strncmp(buf, "max", 3) == 0) {
+        *out_val = 0;
+        return 1;
+    }
+    char *endp = NULL;
+    unsigned long long v = strtoull(buf, &endp, 10);
+    if (endp == buf) {
+        return 0;
+    }
+    if (v >= ((unsigned long long)1 << 60)) {
+        *out_val = 0;
+        return 1;
+    }
+    *out_val = (int64_t)v;
+    return 1;
+}
+
+static int64_t edge_read_proc_rss_bytes(void) {
+    char buf[128];
+    int fd = open("/proc/self/statm", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    char *sp = strchr(buf, ' ');
+    if (!sp) {
+        return 0;
+    }
+    unsigned long long rss_pages = strtoull(sp + 1, NULL, 10);
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) {
+        page_sz = 4096;
+    }
+    return (int64_t)(rss_pages * (unsigned long long)page_sz);
+}
+#endif
+
+int64_t edge_cgroup_memory_max(void) {
+#ifdef __linux__
+    pthread_once(&g_cgroup_path_once, edge_init_cgroup_v2_dir);
+    int64_t val = 0;
+    char path[560];
+    int w = snprintf(path, sizeof(path), "%s/memory.max", g_cgroup_v2_dir);
+    if (w > 0 && (size_t)w < sizeof(path) && edge_read_u64_file(path, &val) && val > 0) {
+        return val;
+    }
+    if (edge_read_u64_file("/sys/fs/cgroup/memory.max", &val) && val > 0) {
+        return val;
+    }
+    if (edge_read_u64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &val) && val > 0) {
+        return val;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+int64_t edge_cgroup_memory_current(void) {
+#ifdef __linux__
+    pthread_once(&g_cgroup_path_once, edge_init_cgroup_v2_dir);
+    int64_t val = 0;
+    char path[560];
+    int w = snprintf(path, sizeof(path), "%s/memory.current", g_cgroup_v2_dir);
+    if (w > 0 && (size_t)w < sizeof(path) && edge_read_u64_file(path, &val) && val > 0) {
+        return val;
+    }
+    if (edge_read_u64_file("/sys/fs/cgroup/memory.current", &val) && val > 0) {
+        return val;
+    }
+    if (edge_read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &val) && val > 0) {
+        return val;
+    }
+    return edge_read_proc_rss_bytes();
+#else
+    return 0;
 #endif
 }

@@ -4,32 +4,47 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
-const MAX_LISTENERS:                 i64 = 16;
-const MAX_SNI_CERTS:                 i64 = 32;
-const MAX_ALPN_PROTOCOLS:            i64 = 4;
-const MAX_ACME_DOMAINS:              i64 = 32;
-const MAX_POOLS:                     i64 = 16;
-const MAX_TARGETS_PER_POOL:          i64 = 16;
-const MAX_ROUTES:                    i64 = 64;
-const MIN_CONTROL_TOKEN_LEN:         i64 = 16;
-const MIN_WORKERS:                   i32 = 1;
-const MAX_WORKERS:                   i32 = 32;
-const MAX_CONNS_PER_WORKER_LIMIT:    i32 = 65536;
-const MAX_HEADER_BYTES_LIMIT:        i64 = 8192;
-const MAX_RETRY_CONNECT_FAIL:        u8  = 2;
-const MIN_ACME_RENEW_DAYS:           u32 = 1;
-const MAX_ACME_RENEW_DAYS:           u32 = 89;
-const MAX_ACME_CONTACT_LEN:          i64 = 128;
-const MAX_DOMAIN_NAME_LEN:           i64 = 253;
-const MIN_DNS_DISCOVERY_INTERVAL_MS: u64 = 500;
-const MAX_DNS_DISCOVERY_INTERVAL_MS: u64 = 300000;
-const MIN_DNS_DISCOVERY_WEIGHT:      u16 = 1;
-const MAX_DNS_DISCOVERY_WEIGHT:      u16 = 1000;
+const MAX_LISTENERS:                  i64 = 16;
+const MAX_INLINE_SNI_CERTS:           i64 = 32;
+const MAX_SNI_CERTS:                  i64 = 2048;
+const MAX_ALPN_PROTOCOLS:             i64 = 4;
+const MAX_INLINE_ACME_DOMAINS:        i64 = 32;
+const MAX_ACME_DOMAINS:               i64 = 2048;
+const MAX_SNI_PASSTHROUGH_ROUTES:     i64 = 1024;
+const MAX_POOLS:                      i64 = 16;
+const MAX_TARGETS_PER_POOL:           i64 = 16;
+const MAX_ROUTES:                     i64 = 64;
+const MIN_CONTROL_TOKEN_LEN:          i64 = 16;
+const MIN_WORKERS:                    i32 = 1;
+const MAX_WORKERS:                    i32 = 32;
+const MAX_CONNS_PER_WORKER_LIMIT:     i32 = 65536;
+const MAX_HEADER_BYTES_LIMIT:         i64 = 65536;
+const MAX_URI_BYTES_LIMIT:            i64 = 8192;
+const MAX_HEADER_VALUE_BYTES_LIMIT:   i64 = 32768;
+const MIN_TLS_HANDSHAKE_TIMEOUT_MS:   u64 = 500;
+const MAX_TLS_HANDSHAKE_TIMEOUT_MS:   u64 = 60000;
+const MAX_BODY_RATE_BPS_LIMIT:        u64 = 104857600;
+const MIN_BODY_RATE_WINDOW_MS:        u64 = 1000;
+const MAX_BODY_RATE_WINDOW_MS:        u64 = 300000;
+const MAX_BODY_TIMEOUT_MS_LIMIT:      u64 = 3600000;
+const MAX_EARLY_RESPONSE_DRAIN_BYTES: i64 = 67108864;
+const MIN_COMPRESSION_LEVEL:          i32 = 1;
+const MAX_COMPRESSION_LEVEL:          i32 = 9;
+const MAX_RETRY_CONNECT_FAIL:         u8  = 2;
+const MIN_ACME_RENEW_DAYS:            u32 = 1;
+const MAX_ACME_RENEW_DAYS:            u32 = 89;
+const MAX_ACME_CONTACT_LEN:           i64 = 128;
+const MAX_DOMAIN_NAME_LEN:            i64 = 253;
+const MIN_DNS_DISCOVERY_INTERVAL_MS:  u64 = 500;
+const MAX_DNS_DISCOVERY_INTERVAL_MS:  u64 = 300000;
+const MIN_DNS_DISCOVERY_WEIGHT:       u16 = 1;
+const MAX_DNS_DISCOVERY_WEIGHT:       u16 = 1000;
 
 enum ListenerProtocol {
     Http,
@@ -60,26 +75,57 @@ struct ListenerTlsConfig {
     key_file:  u8[..256] = [],
 }
 
+enum AcmeChallengeType {
+    Http01,
+    TlsAlpn01,
+}
+
+struct CompressionConfig {
+    enabled:   bool = false,
+    gzip:      bool = true,
+    zstd:      bool = true,
+    min_bytes: i64  = 1024,
+    level:     i32  = 3,
+}
+
 struct SniCertConfig {
     domain:    u8[..255] = [],
     cert_file: u8[..256] = [],
     key_file:  u8[..256] = [],
 }
 
+struct ExtraSniCertConfig {
+    listener_idx: i32       = -1,
+    domain:       u8[..255] = [],
+    cert_file:    u8[..256] = [],
+    key_file:     u8[..256] = [],
+}
+
+struct SniPassthroughRoute {
+    listener_name:     u8[..64]  = [],
+    domain:            u8[..255] = [],
+    pool:              u8[..64]  = [],
+    proxy_protocol_v2: bool      = false,
+}
+
 struct ListenerConfig {
-    name:              u8[..64]            = [],
-    bind_host:         u8[..64]            = "0.0.0.0",
-    bind_port:         u16                 = 0,
-    protocol:          ListenerProtocol    = ListenerProtocol.Http,
-    redirect_to_https: bool                = false,
-    tls:               ListenerTlsConfig   = ListenerTlsConfig { .. },
-    sni_certs:         SniCertConfig[..32] = [],
-    acme_enabled:      bool                = false,
-    enable_h2:         bool                = true,
-    enable_h3:         bool                = true,
-    alpn_protocols:    u8[..16][..4]       = [],
-    tcp_pool:          u8[..64]            = [],
-    proxy_protocol_v2: bool                = false,
+    name:                     u8[..64]            = [],
+    bind_host:                u8[..64]            = "0.0.0.0",
+    bind_port:                u16                 = 0,
+    protocol:                 ListenerProtocol    = ListenerProtocol.Http,
+    redirect_to_https:        bool                = false,
+    tls:                      ListenerTlsConfig   = ListenerTlsConfig { .. },
+    sni_certs:                SniCertConfig[..32] = [],
+    acme_enabled:             bool                = false,
+    enable_h2:                bool                = true,
+    enable_h3:                bool                = true,
+    alpn_protocols:           u8[..16][..4]       = [],
+    tcp_pool:                 u8[..64]            = [],
+    proxy_protocol_v2:        bool                = false,
+    accept_proxy_protocol_v2: bool                = false,
+    strict_sni_host:          bool                = true,
+    tls_min_version:          tls::TlsMinVersion  = tls::TlsMinVersion.Tls13,
+    tls_enable_mlkem:         bool                = true,
 }
 
 struct ControlConfig {
@@ -91,13 +137,14 @@ struct ControlConfig {
 }
 
 struct AcmeConfig {
-    enabled:           bool            = false,
-    directory_url:     u8[..256]       = [],
-    contact_email:     u8[..256]       = [],
-    storage_dir:       u8[..256]       = [],
-    domains:           u8[..255][..32] = [],
-    renew_before_days: u32             = 30,
-    accept_tos:        bool            = false,
+    enabled:           bool              = false,
+    challenge_type:    AcmeChallengeType = AcmeChallengeType.Http01,
+    directory_url:     u8[..256]         = [],
+    contact_email:     u8[..256]         = [],
+    storage_dir:       u8[..256]         = [],
+    domains:           u8[..255][..32]   = [],
+    renew_before_days: u32               = 30,
+    accept_tos:        bool              = false,
 }
 
 struct PoolTimeouts {
@@ -171,25 +218,37 @@ struct RouteConfig {
 }
 
 struct RuntimeConfig {
-    node_id:               u8[..64]  = [],
-    workers:               i32       = 4,
-    max_conns_per_worker:  i32       = 512,
-    drain_timeout_sec:     i32       = 30,
-    max_header_bytes:      i64       = 8192,
-    trust_xff:             bool      = false,
-    via_pseudonym:         u8[..32]  = "goose-edge",
-    log_level:             u8[..16]  = "info",
-    log_path:              u8[..256] = [],
-    maintenance_html_file: u8[..256] = [],
+    node_id:                    u8[..64]          = [],
+    workers:                    i32               = 4,
+    max_conns_per_worker:       i32               = 512,
+    max_conns_per_ip:           i32               = 0,
+    drain_timeout_sec:          i32               = 30,
+    max_header_bytes:           i64               = 32768,
+    max_uri_bytes:              i64               = 8192,
+    max_header_value_bytes:     i64               = 32768,
+    tls_handshake_timeout_ms:   u64               = 5000,
+    min_body_rate_bps:          u64               = 512,
+    body_rate_window_ms:        u64               = 10000,
+    max_body_timeout_ms:        u64               = 20000,
+    early_response_drain_bytes: i64               = 1048576,
+    compression:                CompressionConfig = CompressionConfig { .. },
+    trust_xff:                  bool              = false,
+    via_pseudonym:              u8[..32]          = "goose-edge",
+    log_level:                  u8[..16]          = "info",
+    log_path:                   u8[..256]         = [],
+    maintenance_html_file:      u8[..256]         = [],
 }
 
 root struct EdgeConfig {
-    listeners: ListenerConfig[>..<] = [],
-    control:   ControlConfig        = ControlConfig { .. },
-    acme:      AcmeConfig           = AcmeConfig { .. },
-    pools:     PoolConfig[>..<]     = [],
-    routes:    RouteConfig[>..<]    = [],
-    runtime:   RuntimeConfig        = RuntimeConfig { .. },
+    listeners:          ListenerConfig[>..<]      = [],
+    extra_sni_certs:    ExtraSniCertConfig[>..<]  = [],
+    sni_passthrough:    SniPassthroughRoute[>..<] = [],
+    control:            ControlConfig             = ControlConfig { .. },
+    acme:               AcmeConfig                = AcmeConfig { .. },
+    extra_acme_domains: u8[..255][>..<]           = [],
+    pools:              PoolConfig[>..<]          = [],
+    routes:             RouteConfig[>..<]         = [],
+    runtime:            RuntimeConfig             = RuntimeConfig { .. },
 }
 
 // Wipes sensitive token material from `cfg` in constant-time-safe fashion and clears slices.
@@ -202,8 +261,11 @@ fn zeroize_config_secrets(cfg: EdgeConfig&) {
 fn reset_edge_config(cfg: EdgeConfig&) {
     zeroize_config_secrets(cfg);
     cfg.listeners.clear();
+    cfg.extra_sni_certs.clear();
+    cfg.sni_passthrough.clear();
     cfg.control = ControlConfig { .. };
     cfg.acme = AcmeConfig { .. };
+    cfg.extra_acme_domains.clear();
     cfg.pools.clear();
     cfg.routes.clear();
     cfg.runtime = RuntimeConfig { .. };

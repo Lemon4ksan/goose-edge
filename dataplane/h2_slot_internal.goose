@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 import .types;
@@ -16,6 +16,7 @@ import .conn_io_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
 
+namespace core = wing_core;
 namespace http2 = wing_http2;
 namespace rfc = wing_rfc;
 
@@ -177,11 +178,89 @@ fn resolve_upstream_fail_err_code(was_sent: bool, status_code: i32) -> const u8[
     }
     return match status_code {
         400 => "bad_request",
+        408 => "request_timeout",
         413 => "body_too_large",
+        421 => "misdirected_request",
         500 => "internal_err",
         504 => "upstream_timeout",
         _ => "upstream_err",
     };
+}
+
+// Clamps a generic request-body relay deadline to both the sliding rate checkpoint
+// and absolute total-body timeout while client body bytes remain incomplete.
+fn clamp_req_body_deadline_ns(
+    snap:             const state::RuntimeSnapshot&,
+    base_deadline_ns: u64,
+    body_start_ns:    u64,
+    win_start_ns:     u64,
+) -> u64 {
+    var dl = base_deadline_ns;
+    let abs_ms = snap.runtime.max_body_timeout_ms;
+    if abs_ms > 0 && body_start_ns > 0 {
+        let abs_dl = dataplane_internal::calc_deadline_ns(body_start_ns, abs_ms);
+        dl = if dl > 0 { min(dl, abs_dl) } else { abs_dl };
+    }
+    let min_bps = snap.runtime.min_body_rate_bps;
+    let win_ms = snap.runtime.body_rate_window_ms;
+    if min_bps > 0 && win_ms > 0 && win_start_ns > 0 {
+        let win_dl = dataplane_internal::calc_deadline_ns(win_start_ns, win_ms);
+        dl = if dl > 0 { min(dl, win_dl) } else { win_dl };
+    }
+    return dl;
+}
+
+// Evaluates minimum body rate and absolute total-body timeout for an active request body.
+// Returns `1` (within budget), `0` (rate window elapsed and met; window reset), or `-1` (violated).
+fn eval_req_body_budget(
+    snap:          const state::RuntimeSnapshot&,
+    body_start_ns: u64,
+    win_start_ns:  u64&,
+    win_bytes:     i64&,
+    now_ns:        u64,
+) -> i32 {
+    let abs_ms = snap.runtime.max_body_timeout_ms;
+    if abs_ms > 0 && body_start_ns > 0 {
+        let abs_dl = dataplane_internal::calc_deadline_ns(body_start_ns, abs_ms);
+        if now_ns >= abs_dl {
+            return -1;
+        }
+    }
+    let min_bps = snap.runtime.min_body_rate_bps;
+    let win_ms = snap.runtime.body_rate_window_ms;
+    guard min_bps > 0 && win_ms > 0 && win_start_ns > 0 else { return 1; }
+    let elapsed_ns = if now_ns >= win_start_ns { now_ns - win_start_ns } else { 0 };
+    let win_ns = core::mul_sat_u64(win_ms, 1000000);
+    guard elapsed_ns >= win_ns else { return 1; }
+    let elapsed_ms = elapsed_ns / 1000000;
+    let req_bytes = core::mul_sat_u64(min_bps, elapsed_ms) / 1000;
+    let got_bytes: u64 = if win_bytes > 0 { win_bytes as u64 } else { 0 };
+    if got_bytes < req_bytes {
+        return -1;
+    }
+    win_start_ns = now_ns;
+    win_bytes = 0;
+    return 0;
+}
+
+fn calc_h2_stream_relay_deadline(
+    snap:   const state::RuntimeSnapshot&,
+    stream: const dataplane::H2StreamSlot&,
+    now_ns: u64,
+) -> u64 {
+    let kind = if stream.disable_buffering {
+        dataplane::PoolTimeoutKind.Idle
+    } else {
+        dataplane::PoolTimeoutKind.Read
+    };
+    let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
+    let base_dl = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
+    if !stream.req_done && !stream.req_end_seen {
+        return clamp_req_body_deadline_ns(
+            snap, base_dl, stream.req_body_start_ns, stream.req_body_window_start_ns,
+        );
+    }
+    return base_dl;
 }
 
 fn emit_h2_stream_access_log(

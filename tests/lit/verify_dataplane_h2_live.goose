@@ -5,7 +5,7 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -608,7 +608,7 @@ fn check_h2_worker_access_logs(all: const state::AccessLogEntry[:]) -> i64 {
            e.pool[..] == "up" && e.target[..] == "t0" && e.bytes_sent > 0 {
             seen_hook = true;
         }
-        if e.status_code == 404 && e.err_code[..] == "no_route" { seen_404 = true; }
+        if e.status_code == 421 { seen_404 = true; }
         if e.status_code == 502 { seen_502 = true; }
         if e.status_code == 503 { seen_503 = true; }
     }
@@ -1565,7 +1565,8 @@ fn run_h2_chunked_eof_and_spill_cases(cli: H2TestClient&, expected_altsvc: const
     assert(tls_send_app_all(cli.fd, cli.ep, cli.tls_rx, miss_wire[..]));
     pump_h2_until_stream_end(cli, 9);
     let s9 .= cli.streams[find_or_add_h2_stream(cli, 9)];
-    assert(s9.status == rfc::STATUS_NOT_FOUND && s9.alt_svc[..] == expected_altsvc);
+    // Strict SNI vs :authority mismatch (TLS SNI is edge.local) -> 421 Misdirected Request
+    assert(s9.status == 421 && s9.alt_svc[..] == expected_altsvc);
 
     // Chunked H2 POST (no Content-Length) verifying 0\r\n\r\n delivery & 64 KiB echo
     h2_send_request_headers(cli, 11, "POST", "/post-64k", "", "", "", false);

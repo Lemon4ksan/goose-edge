@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -367,6 +367,27 @@ fn send_h2_up_head_slabs_direct(w: dataplane::WorkerRuntime&, stream: dataplane:
     return true;
 }
 
+fn send_h2_up_head_slabs_tls_direct(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+    for _ in 4 {
+        guard stream.up_head_bytes > 0 else { break; }
+        let chunk = h2_slab_peek(w, stream.up_head_head_slab);
+        guard chunk.len > 0 else { break; }
+        let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, chunk);
+        if wn > 0 {
+            stream.upstream_wrote_any = true;
+            stream.upstream_tls_wire_pending = true;
+            h2_slab_consume(
+                w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, wn,
+            );
+        }
+        if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
+            break;
+        }
+        guard st == tls::TlsBackendStatus.Ok else { return false; }
+    }
+    return flush_stream_upstream_tls_tx(w, stream);
+}
+
 fn step_h2_stream_send_head(
     w:          dataplane::WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
@@ -388,13 +409,24 @@ fn step_h2_stream_send_head(
         if stream.up_head_bytes == 0 {
             stream.upstream_wrote_any = true;
             stream.stage = dataplane::H2StreamStage.RelayBody;
-            let kind = if stream.disable_buffering {
-                dataplane::PoolTimeoutKind.Idle
-            } else {
-                dataplane::PoolTimeoutKind.Read
-            };
-            let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
-            stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
+            stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
+        }
+        return;
+    }
+    if stream.has_upstream_tls && stream.upstream_tx_buf_idx < 0 {
+        guard send_h2_up_head_slabs_tls_direct(w, stream) else {
+            fail_h2_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+                dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+            );
+            return;
+        }
+        let tls_pend = stream.upstream_tls_wire_pending ||
+            dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0;
+        if stream.up_head_bytes == 0 && !tls_pend {
+            stream.upstream_wrote_any = true;
+            stream.stage = dataplane::H2StreamStage.RelayBody;
+            stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
         }
         return;
     }
@@ -416,12 +448,6 @@ fn step_h2_stream_send_head(
     let utx_len = dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx);
     if stream.up_head_bytes == 0 && utx_len == 0 && !tls_pend {
         stream.stage = dataplane::H2StreamStage.RelayBody;
-        let kind = if stream.disable_buffering {
-            dataplane::PoolTimeoutKind.Idle
-        } else {
-            dataplane::PoolTimeoutKind.Read
-        };
-        let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
+        stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
     }
 }

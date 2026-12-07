@@ -4,7 +4,7 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import state.state;
 import control.control;
 import acme_mgr.acme_mgr;
@@ -174,6 +174,32 @@ fn wing_client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token
     }
 }
 
+fn acme_mgr::acme_publish_tls_alpn01(
+    b:        gateway_internal::GatewayAcmeBridge&,
+    domain:   const u8[:],
+    cert_pem: const u8[:],
+    key_pem:  const u8[:],
+) -> bool {
+    var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.PublishTlsAlpn01, .. };
+    defer state::zeroize_acme_event(ev);
+    guard ev.domain.try_set(domain) && ev.key_pem.try_set(key_pem) else { return false; }
+    ev.cert_pem.append(cert_pem);
+    guard qput(ev) else { return false; }
+    return gateway_internal::wait_acme_coord_ack(b.ack_ring);
+}
+
+fn acme_mgr::acme_clear_tls_alpn01(
+    b:      gateway_internal::GatewayAcmeBridge&,
+    domain: const u8[:],
+) {
+    var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.ClearTlsAlpn01, .. };
+    defer state::zeroize_acme_event(ev);
+    guard ev.domain.try_set(domain) else { return; }
+    if qput(ev) {
+        let _ = gateway_internal::wait_acme_coord_ack(b.ack_ring);
+    }
+}
+
 fn acme_mgr::acme_install_sni_cert(
     b:        gateway_internal::GatewayAcmeBridge&,
     domain:   const u8[:],
@@ -190,14 +216,19 @@ fn acme_mgr::acme_install_sni_cert(
 
 thread_fn acme_manager_thread(args: AcmeThreadArgs) {
     g_acme_stop_ring = args.stop_ring;
+    var extra_domains: u8[..255][>..] = [];
+    for _ in (args.extra_domain_count as i64) {
+        let msg = qget<AcmeExtraDomainMsg>();
+        extra_domains.push(msg.domain);
+    }
     var sess = client::new_session(client::Config { timeout_ms: DEFAULT_ACME_TIMEOUT_MS, .. });
     defer sess.close();
     var bridge = GatewayAcmeBridge {
         ack_ring:         args.ack_ring,
         acme_storage_dir: args.acme_cfg.storage_dir,
     };
-    let _ = acme_mgr::run_acme_renewal_loop(
-        args.acme_cfg, sess, bridge, args.node_id[..], gateway_acme_should_stop,
+    let _ = acme_mgr::run_acme_renewal_loop_alpn(
+        args.acme_cfg, extra_domains[..], sess, bridge, args.node_id[..], gateway_acme_should_stop,
     );
 }
 

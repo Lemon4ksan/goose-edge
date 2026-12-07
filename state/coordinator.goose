@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import .types;
 import .snapshot;
@@ -113,6 +113,35 @@ fn load_pem_pair_from_disk(
     return upsert_sni_cert_storage(st, domain, cert_raw[..], key_raw[..], listener_idx, kind);
 }
 
+fn load_config_listeners_and_certs(cfg: const config::EdgeConfig&, out: CoordinatorState&) -> bool {
+    for &l, l_idx in cfg.listeners {
+        out.listeners.push(l);
+        guard load_pem_pair_from_disk(
+            out, "", l.tls.cert_file[..], l.tls.key_file[..], l_idx as i32, true,
+        ) else {
+            return false;
+        }
+        for &sc in l.sni_certs {
+            guard load_pem_pair_from_disk(
+                out, sc.domain[..], sc.cert_file[..], sc.key_file[..], l_idx as i32, false,
+            ) else {
+                return false;
+            }
+        }
+    }
+    for &ex in cfg.extra_sni_certs {
+        guard load_pem_pair_from_disk(
+            out, ex.domain[..], ex.cert_file[..], ex.key_file[..], ex.listener_idx, false,
+        ) else {
+            return false;
+        }
+    }
+    for &pt in cfg.sni_passthrough {
+        out.sni_passthrough.push(pt);
+    }
+    return true;
+}
+
 // Initializes `out` from validated configuration `cfg` at timestamp `now_sec`.
 // Zeroizes and resets `out` on any pool, target, or certificate loading failure.
 fn init_coordinator_state(
@@ -129,6 +158,9 @@ fn init_coordinator_state(
     out.is_draining = false;
     out.control = cfg.control;
     out.acme = cfg.acme;
+    for &ed in cfg.extra_acme_domains {
+        out.extra_acme_domains.push(ed);
+    }
     out.runtime = cfg.runtime;
     if cfg.runtime.maintenance_html_file.len > 0 && file_exists(cfg.runtime.maintenance_html_file[..]) {
         var maint_raw: u8[>..] = [];
@@ -144,21 +176,7 @@ fn init_coordinator_state(
         state_internal::generate_edge_node_id(out.node_id);
     }
 
-    for &l, l_idx in cfg.listeners {
-        out.listeners.push(l);
-        guard load_pem_pair_from_disk(
-            out, "", l.tls.cert_file[..], l.tls.key_file[..], l_idx as i32, true,
-        ) else {
-            return false;
-        }
-        for &sc in l.sni_certs {
-            guard load_pem_pair_from_disk(
-                out, sc.domain[..], sc.cert_file[..], sc.key_file[..], l_idx as i32, false,
-            ) else {
-                return false;
-            }
-        }
-    }
+    guard load_config_listeners_and_certs(cfg, out) else { return false; }
     for &p_cfg in cfg.pools {
         guard state_internal::init_single_pool(p_cfg, out) else { return false; }
     }
@@ -307,9 +325,33 @@ fn handle_set_weight(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: C
     return true;
 }
 
-// Copies active HTTP-01 challenges and ACME-issued certificates from `old_st` into `staged`.
+fn preserve_acme_alpn_certs_on_reload(
+    old_st: const CoordinatorState&,
+    staged: CoordinatorState&,
+) -> bool {
+    for &am in old_st.acme_alpn_certs {
+        let creds, ok_a = extract_alpn_arena_creds(
+            old_st.sni_cert_arena[..], old_st.sni_key_arena[..], am,
+        );
+        guard ok_a else { return false; }
+        let meta = AcmeAlpnCertMeta {
+            domain:   am.domain,
+            cert_off: staged.sni_cert_arena.len,
+            cert_len: creds.cert_pem.len,
+            key_off:  staged.sni_key_arena.len,
+            key_len:  creds.key_pem.len,
+        };
+        staged.sni_cert_arena.append(creds.cert_pem);
+        staged.sni_key_arena.append(creds.key_pem);
+        staged.acme_alpn_certs.push(meta);
+    }
+    return true;
+}
+
+// Copies active HTTP-01/TLS-ALPN-01 challenges and ACME-issued certificates from `old_st` into `staged`.
 fn preserve_acme_state_on_reload(old_st: const CoordinatorState&, staged: CoordinatorState&) -> bool {
     staged.acme_challenges = old_st.acme_challenges;
+    guard preserve_acme_alpn_certs_on_reload(old_st, staged) else { return false; }
     for &meta in old_st.sni_certs {
         if !meta.from_acme || meta.is_default || meta.domain.len == 0 { continue; }
         if state_internal::find_sni_meta_index(staged.sni_certs[..], meta.domain[..], -1, false) >= 0 {
@@ -576,12 +618,83 @@ fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -
     return true;
 }
 
-// Applies an ACME HTTP-01 challenge publish/clear or SNI certificate install event onto `st`.
+fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+    let norm_dom = tls::x509_strip_trailing_dot(ev.domain[..]);
+    guard norm_dom.len > 0 && norm_dom.len <= 255 &&
+        ev.cert_pem.len > 0 && ev.cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
+        ev.key_pem.len > 0 && ev.key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
+        return false;
+    }
+    let cert_off = st.sni_cert_arena.len;
+    st.sni_cert_arena.append(ev.cert_pem[..]);
+    let key_off = st.sni_key_arena.len;
+    st.sni_key_arena.append(ev.key_pem[..]);
+    for &am in st.acme_alpn_certs {
+        if am.domain[..].eq_ascii_fold(norm_dom) {
+            state_internal::zeroize_arena_span(st.sni_key_arena, am.key_off, am.key_len);
+            am.cert_off = cert_off;
+            am.cert_len = ev.cert_pem.len;
+            am.key_off = key_off;
+            am.key_len = ev.key_pem.len;
+            st.config_version = core::add_sat_u64(st.config_version, 1);
+            return true;
+        }
+    }
+    guard st.acme_alpn_certs.len < MAX_ACME_ALPN_CHALLENGES else {
+        state_internal::zeroize_arena_span(st.sni_key_arena, key_off, ev.key_pem.len);
+        return false;
+    }
+    var meta = AcmeAlpnCertMeta {
+        cert_off: cert_off,
+        cert_len: ev.cert_pem.len,
+        key_off:  key_off,
+        key_len:  ev.key_pem.len,
+        ..
+    };
+    guard meta.domain.try_set(norm_dom) else {
+        state_internal::zeroize_arena_span(st.sni_key_arena, key_off, ev.key_pem.len);
+        return false;
+    }
+    st.acme_alpn_certs.push(meta);
+    st.config_version = core::add_sat_u64(st.config_version, 1);
+    return true;
+}
+
+fn handle_clear_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+    let norm_dom = tls::x509_strip_trailing_dot(ev.domain[..]);
+    guard norm_dom.len > 0 else { return false; }
+    var found_idx: i64 = -1;
+    for &am, i in st.acme_alpn_certs {
+        if am.domain[..].eq_ascii_fold(norm_dom) {
+            state_internal::zeroize_arena_span(st.sni_key_arena, am.key_off, am.key_len);
+            found_idx = i;
+            break;
+        }
+    }
+    guard found_idx >= 0 else { return false; }
+    let last = st.acme_alpn_certs.len - 1;
+    for k in (last - found_idx) {
+        let i = found_idx + k;
+        let next_i = i + 1;
+        guard i >= 0 && next_i >= 0 &&
+            i < st.acme_alpn_certs.len && next_i < st.acme_alpn_certs.len else {
+            break;
+        }
+        st.acme_alpn_certs[i] = st.acme_alpn_certs[next_i];
+    }
+    st.acme_alpn_certs.resize(last);
+    st.config_version = core::add_sat_u64(st.config_version, 1);
+    return true;
+}
+
+// Applies an ACME HTTP-01/TLS-ALPN-01 challenge or SNI certificate install event onto `st`.
 // Returns true if `st.config_version` bumped and workers need a fresh snapshot.
 fn apply_acme_event(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
     return match ev.kind {
         PublishHttp01 => handle_publish_http01(st, ev),
         ClearHttp01 => handle_clear_http01(st, ev),
+        PublishTlsAlpn01 => handle_publish_tls_alpn01(st, ev),
+        ClearTlsAlpn01 => handle_clear_tls_alpn01(st, ev),
         InstallSniCert => {
             guard upsert_sni_cert_storage(
                 st, ev.domain[..], ev.cert_pem[..], ev.key_pem[..], -1, SniCertKind.AcmeManaged,

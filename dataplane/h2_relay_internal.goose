@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -22,6 +22,7 @@ namespace http2 = wing_http2;
 namespace net = wing_net;
 namespace proxy = wing_proxy;
 namespace rfc = wing_rfc;
+namespace tls = wing_tls;
 
 // ---- H2 Stream Relay Body & Response Translation -------------------------
 
@@ -87,25 +88,134 @@ fn drain_h2_chunked_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2
     return true;
 }
 
-fn drain_h2_fixed_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+fn spill_one_h2_slab_to_tx_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
+    guard ensure_h2_stream_tx_buf(w, stream) else { return; }
+    let tbi = stream.upstream_tx_buf_idx as i64;
+    guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return; }
+    let utx .= w.io_16k_bufs[tbi].data;
+    let raw = h2_slab_peek(w, stream.req_body_head_slab);
+    let take = min(min(raw.len, stream.req_remaining), utx.cap - utx.len);
+    guard take > 0 && take <= raw.len && utx.try_append(raw[..take]) else { return; }
+    let had_body = stream.req_body_bytes > 0;
+    h2_slab_consume(
+        w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, take,
+    );
+    stream.req_remaining = core::sub_sat_i64(stream.req_remaining, take);
+    if stream.req_remaining == 0 { stream.req_done = true; }
+    note_h2_req_body_drained(w, stream, had_body);
+}
+
+fn drain_h2_fixed_req_body_plain_once(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    raw:      const u8[:],
+    activity: bool&,
+) -> bool {
+    let n = net::tcp_send(stream.upstream_fd, raw);
+    if n > 0 {
+        stream.upstream_wrote_any = true;
+        let had_body = stream.req_body_bytes > 0;
+        h2_slab_consume(
+            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, n,
+        );
+        stream.req_remaining = core::sub_sat_i64(stream.req_remaining, n);
+        if stream.req_remaining == 0 { stream.req_done = true; }
+        note_h2_req_body_drained(w, stream, had_body);
+        activity = true;
+        return true;
+    }
+    if n == -2 {
+        spill_one_h2_slab_to_tx_buf(w, stream);
+    }
+    return false;
+}
+
+fn drain_h2_fixed_req_body_tls_once(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    raw:      const u8[:],
+    activity: bool&,
+) -> bool {
+    let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, raw);
+    if wn > 0 {
+        stream.upstream_wrote_any = true;
+        stream.upstream_tls_wire_pending = true;
+        let had_body = stream.req_body_bytes > 0;
+        h2_slab_consume(
+            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, wn,
+        );
+        stream.req_remaining = core::sub_sat_i64(stream.req_remaining, wn);
+        if stream.req_remaining == 0 { stream.req_done = true; }
+        note_h2_req_body_drained(w, stream, had_body);
+        activity = true;
+    }
+    if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
+        let _ = flush_stream_upstream_tls_tx(w, stream);
+        return false;
+    }
+    return st == tls::TlsBackendStatus.Ok;
+}
+
+// Drains fixed-length H2 request body slabs directly to the upstream socket/TLS endpoint,
+// bypassing StreamRelayState and intermediate TX copies on the hot path.
+fn drain_h2_fixed_req_body_direct(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    activity: bool&,
+) -> bool {
+    while stream.req_body_bytes > 0 {
+        let raw = h2_slab_peek(w, stream.req_body_head_slab);
+        guard raw.len > 0 else { break; }
+        guard raw.len <= stream.req_remaining else { return false; }
+        let cont = if !stream.has_upstream_tls {
+            drain_h2_fixed_req_body_plain_once(w, stream, raw, activity)
+        } else {
+            drain_h2_fixed_req_body_tls_once(w, stream, raw, activity)
+        };
+        if !cont { break; }
+    }
+    if stream.has_upstream_tls && stream.upstream_tls_wire_pending {
+        let _ = flush_stream_upstream_tls_tx(w, stream);
+    }
+    return true;
+}
+
+fn drain_h2_fixed_req_body_relay(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    activity: bool&,
+) -> bool {
+    let ri = stream.relay_buf_idx as i64;
+    guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
+    let rel .= w.relay_bufs[ri];
+    while stream.req_body_bytes > 0 {
+        let raw = h2_slab_peek(w, stream.req_body_head_slab);
+        guard raw.len > 0 else { break; }
+        let acc, ok = proxy::relay_feed_client(rel, raw);
+        guard ok else { return false; }
+        stream.req_done = rel.req_done;
+        stream.req_remaining = rel.req_remaining;
+        if acc == 0 { break; }
+        let had_body = stream.req_body_bytes > 0;
+        h2_slab_consume(
+            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, acc,
+        );
+        note_h2_req_body_drained(w, stream, had_body);
+        activity = true;
+    }
+    return true;
+}
+
+fn drain_h2_fixed_req_body(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    activity: bool&,
+) -> bool {
     if stream.req_body_bytes > 0 {
-        guard ensure_h2_stream_relay_buf(w, stream) else { return false; }
-        let ri = stream.relay_buf_idx as i64;
-        guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
-        let rel .= w.relay_bufs[ri];
-        while stream.req_body_bytes > 0 {
-            let raw = h2_slab_peek(w, stream.req_body_head_slab);
-            guard raw.len > 0 else { break; }
-            let acc, ok = proxy::relay_feed_client(rel, raw);
-            guard ok else { return false; }
-            stream.req_done = rel.req_done;
-            stream.req_remaining = rel.req_remaining;
-            if acc == 0 { break; }
-            let had_body = stream.req_body_bytes > 0;
-            h2_slab_consume(
-                w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, acc,
-            );
-            note_h2_req_body_drained(w, stream, had_body);
+        if stream.upstream_tx_buf_idx < 0 && stream.relay_buf_idx < 0 && stream.upstream_fd >= 0 {
+            guard drain_h2_fixed_req_body_direct(w, stream, activity) else { return false; }
+        } else if stream.relay_buf_idx >= 0 {
+            guard drain_h2_fixed_req_body_relay(w, stream, activity) else { return false; }
         }
     }
     if stream.req_end_seen && stream.req_body_bytes == 0 && !stream.req_end_flushed {
@@ -114,14 +224,18 @@ fn drain_h2_fixed_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2St
     return true;
 }
 
-fn drain_h2_req_body_slabs_to_relay(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+fn drain_h2_req_body_slabs_to_relay(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    activity: bool&,
+) -> bool {
     if stream.req_body_bytes == 0 && stream.req_end_flushed {
         return true;
     }
     if stream.req_body_mode == proxy::StreamBodyMode.Chunked {
         return drain_h2_chunked_req_body(w, stream);
     }
-    return drain_h2_fixed_req_body(w, stream);
+    return drain_h2_fixed_req_body(w, stream, activity);
 }
 
 // Parses an HTTP/1.x upstream response head block from `raw` using `out_arena`,
@@ -220,7 +334,7 @@ fn apply_h2_stream_resp_framing(
     if meta.is_sse || meta.accel.disable_buffering {
         stream.disable_buffering = true;
     }
-    let ka_ok = meta.keep_alive && !stream.upstream_use_tls && !stream.indices_orphaned;
+    let ka_ok = meta.keep_alive && !stream.indices_orphaned;
     if is_empty {
         stream.resp_is_chunked = false;
         stream.resp_mode = proxy::StreamBodyMode.FixedLength;
@@ -573,7 +687,8 @@ fn flush_h2_req_body_and_io(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return false; }
     let stream .= w.h2_streams[si];
-    guard drain_h2_req_body_slabs_to_relay(w, stream) else {
+    let tx_ok_pre = pump_h2_stream_tx_to_upstream(w, stream);
+    guard drain_h2_req_body_slabs_to_relay(w, stream, activity) else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_REQUEST, "Bad Request",
             dataplane::TelemetryOutcomeFlag.Normal, now_ns,
@@ -582,7 +697,7 @@ fn flush_h2_req_body_and_io(
     }
     if drain_relay_c2u_to_upstream_tx(w, stream) { activity = true; }
     if stream.req_end_seen && !stream.req_end_flushed && stream.req_body_bytes == 0 {
-        guard drain_h2_req_body_slabs_to_relay(w, stream) else {
+        guard drain_h2_req_body_slabs_to_relay(w, stream, activity) else {
             fail_h2_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_REQUEST, "Bad Request",
                 dataplane::TelemetryOutcomeFlag.Normal, now_ns,
@@ -592,7 +707,9 @@ fn flush_h2_req_body_and_io(
         if drain_relay_c2u_to_upstream_tx(w, stream) { activity = true; }
     }
     let rx_ok = (rx_mode == H2RxPressure.Backpressured) || pump_h2_stream_buffered_rx(w, stream);
-    guard pump_h2_stream_tx_to_upstream(w, stream) && rx_ok else {
+    let tx_ok = tx_ok_pre && pump_h2_stream_tx_to_upstream(w, stream);
+    let has_rx_data = dataplane_internal::stream_io_len(w, stream.upstream_rx_buf_idx) > 0;
+    guard rx_ok && (tx_ok || has_rx_data || stream.resp_head_parsed) else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
             dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
@@ -611,6 +728,9 @@ fn finish_h2_stream_relay(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[si];
+    let c_idx = stream.conn_idx;
+    let sid = stream.stream_id;
+    let req_end = stream.req_end_seen;
     let p_idx = stream.pool_idx;
     let t_idx = stream.target_idx;
     let orphaned = stream.indices_orphaned;
@@ -642,6 +762,12 @@ fn finish_h2_stream_relay(
     };
     emit_h2_stream_access_log(w, snap, stream, sc, 0, "", now_ns);
     close_h2_stream_slot(w, snap, stream_idx, end_mode, now_ns);
+    // RFC 9113 Section 8.1: send RST_STREAM(NO_ERROR) when early origin response finishes before client END_STREAM.
+    let ci: i64 = c_idx;
+    if !req_end && ci >= 0 && ci < w.conns.len && w.conns[ci].in_use {
+        let _ = http2::h2_edge_reset_stream(w.conns[ci].h2_sess, sid, rfc::H2_ERR_NO_ERROR);
+        let _ = drain_h2_session_or_abort(w, snap, c_idx, now_ns);
+    }
     dataplane_internal::record_stream_upstream_success(
         w, snap, p_idx, t_idx, orphaned, rstart, sc, now_ns,
     );
@@ -756,8 +882,10 @@ fn send_h2_fast_scratch_body(
     guard take > 0 && body_off >= 0 && end >= body_off && end <= n &&
         end <= w.io_scratch.len else { return true; }
     let is_tail = take == stream.resp_remaining;
+    let scratch_slice = w.io_scratch[..];
+    guard end <= scratch_slice.len else { return true; }
     let sent, ok_d = http2::h2_edge_send_data(
-        slot.h2_sess, stream.stream_id, w.io_scratch[body_off..end], is_tail,
+        slot.h2_sess, stream.stream_id, scratch_slice[body_off..end], is_tail,
     );
     if sent > 0 {
         stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
@@ -775,6 +903,86 @@ fn send_h2_fast_scratch_body(
         stream.resp_fin_sent = true;
     }
     return true;
+}
+
+fn try_send_compressed_h2_fast_resp(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    slot:       dataplane::ConnSlot&,
+    stream:     dataplane::H2StreamSlot&,
+    stream_idx: i32,
+    meta:       const dataplane_internal::UpstreamSpillHeadMeta&,
+    out_arena:  http::OverflowArena&,
+    n:          i64,
+    now_ns:     u64,
+) -> i32 {
+    let enc = stream.preferred_encoding;
+    guard snap.runtime.compression.enabled &&
+        enc != dataplane::ResponseEncoding.Identity &&
+        meta.content_len > 0 &&
+        meta.consumed >= 0 &&
+        meta.consumed + meta.content_len <= n &&
+        meta.consumed + meta.content_len <= w.io_scratch.len else {
+        return 0;
+    }
+    guard dataplane_internal::is_response_compressible_spill(
+        snap.runtime.compression, stream.req_method[..], meta.status_code,
+        w.up_head_scratch.headers, out_arena, meta.content_len,
+    ) else {
+        return 0;
+    }
+    let body_end = meta.consumed + meta.content_len;
+    var comp_buf: u8[>..] = [];
+    defer comp_buf.clear();
+    let scratch_slice = w.io_scratch[..];
+    guard meta.consumed >= 0 && body_end >= meta.consumed && body_end <= scratch_slice.len &&
+        dataplane_internal::compress_response_body(
+            enc, snap.runtime.compression.level, scratch_slice[meta.consumed..body_end], comp_buf,
+        ) && comp_buf.len < meta.content_len else {
+            return 0;
+        }
+    guard dataplane_internal::apply_compressed_response_headers_spill(
+        enc, comp_buf.len, w.up_head_scratch.headers, out_arena,
+    ) else {
+        return 0;
+    }
+    guard http2::h2_edge_send_headers_spill(
+        slot.h2_sess, stream.stream_id, meta.status_code,
+        w.up_head_scratch.headers, out_arena, false,
+    ) else {
+        if drain_h2_session_into_slabs(w, slot) {
+            fail_h2_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+                dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+            );
+        } else {
+            close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
+        }
+        return -1;
+    }
+    stream.resp_head_parsed = true;
+    stream.resp_head_sent = true;
+    stream.last_resp_status = meta.status_code;
+    guard apply_h2_stream_resp_framing(w, stream, meta, true) else {
+        close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
+        return -1;
+    }
+    let sent, ok_d = http2::h2_edge_send_data(slot.h2_sess, stream.stream_id, comp_buf[..], true);
+    if sent > 0 {
+        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+    }
+    if !ok_d || sent != comp_buf.len {
+        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
+        return -1;
+    }
+    stream.resp_fin_sent = true;
+    if body_end < n && !spill_scratch_to_h2_stream_rx(w, stream, body_end, n) {
+        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
+        return -1;
+    }
+    guard drain_h2_session_or_abort(w, snap, stream.conn_idx, now_ns) else { return -1; }
+    return 1;
 }
 
 // Fast scratch-direct upstream RX + head parse + FixedLength DATA send without allocating
@@ -870,6 +1078,13 @@ fn try_fast_h2_scratch_rx_and_send(
     }
     let is_empty = stream.req_method[..].eq_ascii_fold("HEAD") ||
         rfc::is_empty_body_status(meta.status_code) || meta.content_len == 0;
+    if !is_empty && snap.runtime.compression.enabled &&
+        stream.preferred_encoding != dataplane::ResponseEncoding.Identity {
+        let comp_rc = try_send_compressed_h2_fast_resp(
+            w, snap, dec, slot, stream, stream_idx, meta, out_arena, n, now_ns,
+        );
+        if comp_rc != 0 { return comp_rc; }
+    }
     guard http2::h2_edge_send_headers_spill(
         slot.h2_sess, stream.stream_id, meta.status_code,
         w.up_head_scratch.headers, out_arena, is_empty,
@@ -990,14 +1205,41 @@ fn step_h2_stream_relay_body(
         return;
     }
     if activity {
-        let kind = if stream.disable_buffering {
-            dataplane::PoolTimeoutKind.Idle
-        } else {
-            dataplane::PoolTimeoutKind.Read
-        };
-        let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
+        stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
     }
+}
+
+fn handle_h2_stream_deadline_expired(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    stream_idx: i32,
+    stream:     dataplane::H2StreamSlot&,
+    now_ns:     u64,
+) -> bool {
+    if stream.stage == dataplane::H2StreamStage.RelayBody && !stream.req_done && !stream.req_end_seen {
+        let brc = eval_req_body_budget(
+            snap, stream.req_body_start_ns, stream.req_body_window_start_ns,
+            stream.req_body_window_bytes, now_ns,
+        );
+        if brc == 0 {
+            stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
+            return true;
+        }
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_REQUEST_TIMEOUT, "Request Timeout",
+            dataplane::TelemetryOutcomeFlag.Normal, now_ns,
+        );
+        return false;
+    }
+    let is_dial = stream.stage == dataplane::H2StreamStage.ConnectUpstream ||
+        stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake;
+    let sc = if is_dial { rfc::STATUS_BAD_GATEWAY } else { rfc::STATUS_GATEWAY_TIMEOUT };
+    fail_h2_stream_upstream(
+        w, snap, dec, stream_idx, sc, rfc::status_phrase(sc),
+        dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+    );
+    return false;
 }
 
 fn step_h2_stream_slot(
@@ -1012,7 +1254,10 @@ fn step_h2_stream_slot(
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[si];
     guard stream.in_use else { return; }
-    if stream.upstream_err {
+    let allow_drain_first = stream.stage == dataplane::H2StreamStage.RelayBody &&
+        !stream.resp_done &&
+        (stream.upstream_readable || dataplane_internal::stream_io_len(w, stream.upstream_rx_buf_idx) > 0);
+    if stream.upstream_err && !allow_drain_first {
         if stream.stage == dataplane::H2StreamStage.ConnectUpstream ||
            stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
             handle_h2_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
@@ -1025,14 +1270,24 @@ fn step_h2_stream_slot(
         return;
     }
     if stream.deadline_ns > 0 && now_ns >= stream.deadline_ns {
-        let is_dial = stream.stage == dataplane::H2StreamStage.ConnectUpstream ||
-            stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake;
-        let sc = if is_dial { rfc::STATUS_BAD_GATEWAY } else { rfc::STATUS_GATEWAY_TIMEOUT };
-        fail_h2_stream_upstream(
-            w, snap, dec, stream_idx, sc, rfc::status_phrase(sc),
-            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        guard handle_h2_stream_deadline_expired(w, snap, dec, stream_idx, stream, now_ns) else {
+            return;
+        }
+    } else if stream.stage == dataplane::H2StreamStage.RelayBody && !stream.req_done && !stream.req_end_seen {
+        let brc = eval_req_body_budget(
+            snap, stream.req_body_start_ns, stream.req_body_window_start_ns,
+            stream.req_body_window_bytes, now_ns,
         );
-        return;
+        if brc < 0 {
+            fail_h2_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_REQUEST_TIMEOUT, "Request Timeout",
+                dataplane::TelemetryOutcomeFlag.Normal, now_ns,
+            );
+            return;
+        }
+        if brc == 0 {
+            stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
+        }
     }
     match stream.stage {
         ConnectUpstream => { step_h2_stream_connect(w, snap, dec, stream_idx, now_ns); },

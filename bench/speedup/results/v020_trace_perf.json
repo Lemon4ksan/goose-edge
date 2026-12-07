@@ -1,0 +1,32 @@
+{
+  "meta": {
+    "vcpus": 2,
+    "ncpu": 12,
+    "duration_s": 6,
+    "suites": [
+      "strace30k",
+      "perf"
+    ]
+  },
+  "results": {
+    "perf": {
+      "perf_rc": 2,
+      "perf_err": "WARNING: perf not found for kernel 6.18.58.1-microsoft\n\n  You may need to install the following packages for this specific kernel:\n    linux-tools-6.18.58.1-microsoft-standard-WSL2\n    linux-cloud-tools-6.18.58.1-microsoft-standard-WSL2\n\n  You may also want to install one of the following packages to keep up to date:\n    linux-tools-standard-WSL2\n    linux-cloud-tools-standard-WSL2",
+      "report": ""
+    },
+    "strace30k": {
+      "G-ossl": {
+        "reqs_ok": 500,
+        "strace_c": "strace: Process 63 attached with 5 threads\nstrace: Process 64 detached\nstrace: Process 65 detached\nstrace: Process 67 detached\nstrace: Process 66 detached\nstrace: Process 63 detached\n% time     seconds  usecs/call     calls    errors syscall\n------ ----------- ----------- --------- --------- ----------------\n 43.91    1.024878        3023       339           clock_nanosleep\n 43.42    1.013394       23567        43           poll\n  6.05    0.141136          56      2502           sendto\n  3.34    0.077989          28      2730           epoll_wait\n  2.81    0.065662          26      2502           recvfrom\n  0.45    0.010571        2642         4           restart_syscall\n  0.01    0.000159          19         8           mprotect\n  0.00    0.000060          12         5           lseek\n  0.00    0.000044           8         5           setsockopt\n  0.00    0.000042          42         1           accept\n  0.00    0.000035           2        13           getpid\n  0.00    0.000026           8         3           read\n  0.00    0.000025          12         2           close\n  0.00    0.000024           4         6           epoll_ctl\n  0.00    0.000023          11         2           fstat\n  0.00    0.000000           0         1           socket\n  0.00    0.000000           0         1         1 connect\n  0.00    0.000000           0         1           getpeername\n  0.00    0.000000           0         1           getsockopt\n  0.00    0.000000           0         8           fcntl\n  0.00    0.000000           0         2           openat\n  0.00    0.000000           0         2           newfstatat\n  0.00    0.000000           0         2           getrandom\n------ ----------- ----------- --------- --------- ----------------\n100.00    2.334068         285      8183         1 total"
+      },
+      "G-sni": {
+        "reqs_ok": 500,
+        "strace_c": "strace: Process 71 attached with 5 threads\nstrace: Process 72 detached\nstrace: Process 74 detached\nstrace: Process 73 detached\nstrace: Process 75 detached\nstrace: Process 71 detached\n% time     seconds  usecs/call     calls    errors syscall\n------ ----------- ----------- --------- --------- ----------------\n 44.26    1.075862        3145       342           clock_nanosleep\n 43.05    1.046417       24335        43           poll\n  6.21    0.150945          60      2501           sendto\n  3.33    0.080901          29      2765           epoll_wait\n  2.73    0.066274          26      2503         1 recvfrom\n  0.40    0.009662        2415         4           restart_syscall\n  0.00    0.000113          14         8           fcntl\n  0.00    0.000109          18         6           epoll_ctl\n  0.00    0.000100          20         5           setsockopt\n  0.00    0.000097          97         1         1 connect\n  0.00    0.000091          22         4           getrandom\n  0.00    0.000043          43         1           socket\n  0.00    0.000038          38         1           accept\n  0.00    0.000025          25         1           getpeername\n  0.00    0.000022          22         1           getsockopt\n------ ----------- ----------- --------- --------- ----------------\n100.00    2.430699         296      8186         2 total"
+      },
+      "nginx": {
+        "reqs_ok": 500,
+        "strace_c": "strace: Process 79 attached\nstrace: Process 80 attached\nstrace: Process 80 detached\nstrace: Process 79 detached\n% time     seconds  usecs/call     calls    errors syscall\n------ ----------- ----------- --------- --------- ----------------\n 32.78    0.086269          24      3500           readv\n 22.76    0.059894          59      1003           write\n 11.53    0.030334          60       500           writev\n  9.71    0.025541          25      1004           epoll_wait\n  9.58    0.025201          25      1003       501 read\n  4.55    0.011974          23       501           recvfrom\n  4.37    0.011498          22       501           ioctl\n  4.37    0.011494          22       500           getsockopt\n  0.14    0.000369          28        13           getpid\n  0.05    0.000121         121         1         1 connect\n  0.04    0.000118          39         3           brk\n  0.04    0.000095          47         2         1 setsockopt\n  0.03    0.000089          44         2         1 accept4\n  0.03    0.000086          28         3           epoll_ctl\n  0.02    0.000052          52         1           socket\n  0.01    0.000032          32         1           getrandom\n------ ----------- ----------- --------- --------- ----------------\n100.00    0.263167          30      8538       504 total"
+      }
+    }
+  }
+}

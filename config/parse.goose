@@ -5,7 +5,7 @@ namespace config;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import .types;
 import .parse_json_internal;
 import .parse_pools_internal;
@@ -23,10 +23,12 @@ inline fn parse_root_member(
 ) {
     if key == "listeners" {
         config_internal::parse_listeners_arr(r, out, had_err);
+    } else if key == "sni_passthrough" {
+        config_internal::parse_sni_passthrough_arr(r, "", out, had_err);
     } else if key == "control" {
         config_internal::parse_control_obj(r, out.control, had_err);
     } else if key == "acme" {
-        config_internal::parse_acme_obj(r, out.acme, had_err);
+        config_internal::parse_acme_obj(r, out, had_err);
     } else if key == "pools" {
         config_internal::parse_pools_arr(r, out, had_err);
     } else if key == "routes" {

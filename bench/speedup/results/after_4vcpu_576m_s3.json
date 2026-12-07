@@ -1,0 +1,98 @@
+{
+  "meta": {
+    "vcpus": 4,
+    "ncpu": 12,
+    "duration_s": 8,
+    "suites": [
+      "s3"
+    ]
+  },
+  "results": {
+    "s3": {
+      "G-ossl": {
+        "hs_c64": {
+          "ok": 18319,
+          "err": 0,
+          "elapsed_s": 8.0052,
+          "hs_per_sec": 2288.4,
+          "cpu_us_per_hs": 1062.42,
+          "peak_rss_mb": 64.88
+        },
+        "hs_c256": {
+          "ok": 17845,
+          "err": 0,
+          "elapsed_s": 8.0352,
+          "hs_per_sec": 2220.84,
+          "cpu_us_per_hs": 1082.33,
+          "peak_rss_mb": 98.04
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-sni": {
+        "hs_c64": {
+          "ok": 18963,
+          "err": 0,
+          "elapsed_s": 8.0079,
+          "hs_per_sec": 2368.03,
+          "cpu_us_per_hs": 1025.07,
+          "peak_rss_mb": 77.73
+        },
+        "hs_c256": {
+          "ok": 18918,
+          "err": 0,
+          "elapsed_s": 8.024,
+          "hs_per_sec": 2357.67,
+          "cpu_us_per_hs": 1014.67,
+          "peak_rss_mb": 117.25
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-pure": {
+        "hs_c64": {
+          "ok": 18656,
+          "err": 0,
+          "elapsed_s": 8.0093,
+          "hs_per_sec": 2329.29,
+          "cpu_us_per_hs": 716.85,
+          "peak_rss_mb": 106.32
+        },
+        "hs_c256": {
+          "ok": 1239,
+          "err": 75424,
+          "elapsed_s": 8.0079,
+          "hs_per_sec": 154.72,
+          "cpu_us_per_hs": 8699.03,
+          "peak_rss_mb": 435.92
+        },
+        "resumption": {
+          "resumed": false,
+          "has_session_ticket": false,
+          "stderr": "depth=0 CN = dev.example.com\nverify error:num=18:self-signed certificate\nverify return:1\ndepth=0 CN = dev.example.com\nverify return:1\n4047E1526E7F0000:error:0A000126:SSL routines:ssl3_read_n:unexpected eof while reading:../ssl/record/rec_layer_s3.c:316:\n"
+        },
+        "alive_after": true
+      },
+      "nginx": {
+        "hs_c64": {
+          "ok": 19702,
+          "err": 0,
+          "elapsed_s": 8.0116,
+          "hs_per_sec": 2459.17,
+          "cpu_us_per_hs": 997.79,
+          "peak_rss_mb": 50.04
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        }
+      }
+    }
+  }
+}

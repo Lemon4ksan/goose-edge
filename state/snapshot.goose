@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import .types;
 import .spsc;
 import .snapshot_wire_internal;
@@ -31,6 +31,9 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
     for &l in st.listeners {
         out.listeners.push(l);
     }
+    for &pt in st.sni_passthrough {
+        out.sni_passthrough.push(pt);
+    }
     for &p in st.pools {
         out.pools.push(SnapshotPool {
             name:                 p.name,
@@ -49,6 +52,9 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
 
     for &sc in st.sni_certs {
         out.sni_certs.push(sc);
+    }
+    for &am in st.acme_alpn_certs {
+        out.acme_alpn_certs.push(am);
     }
     out.sni_cert_arena.append(st.sni_cert_arena[..]);
     out.sni_key_arena.append(st.sni_key_arena[..]);
@@ -86,6 +92,8 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
 
     guard state_internal::encode_snapshot_routes_and_acme(out, snap) else { return false; }
     guard state_internal::encode_snapshot_sni_certs(out, snap) else { return false; }
+    guard state_internal::encode_snapshot_sni_passthrough(out, snap) else { return false; }
+    guard state_internal::encode_snapshot_acme_alpn_certs(out, snap) else { return false; }
     committed = true;
     return true;
 }
@@ -100,7 +108,9 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     core::secure_zeroize_slice(out.sni_key_arena[..]);
     out.acme_challenges.clear();
     out.route_pool_indices.clear();
+    out.sni_passthrough.clear();
     out.sni_certs.clear();
+    out.acme_alpn_certs.clear();
     out.sni_cert_arena.clear();
     out.sni_key_arena.clear();
     var committed = false;
@@ -113,6 +123,8 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     guard state_internal::decode_snapshot_routes(c, out) else { return false; }
     guard state_internal::decode_snapshot_acme_challenges(c, out) else { return false; }
     guard state_internal::decode_snapshot_sni_certs(c, out) else { return false; }
+    guard state_internal::decode_snapshot_sni_passthrough(c, out) else { return false; }
+    guard state_internal::decode_snapshot_acme_alpn_certs(c, out) else { return false; }
     guard core::cursor_len(c) == 0 else { return false; }
     committed = true;
     return true;

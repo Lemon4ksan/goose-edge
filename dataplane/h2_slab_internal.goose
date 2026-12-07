@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import router.router;
 import state.state;
@@ -18,9 +18,9 @@ namespace proxy = wing_proxy;
 namespace tls = wing_tls;
 
 const H2_STREAM_MAX_PER_WORKER:      i64 = 1024;
-const H2_SLAB_BYTES:                 i64 = 4096;
-const H2_MAX_REQ_STAGING_PRESSURE:   i64 = 32768;
-const H2_MAX_CONN_TX_SLAB_BYTES:     i64 = 262144;
+const H2_SLAB_BYTES:                 i64 = 16384;
+const H2_MAX_REQ_STAGING_PRESSURE:   i64 = 131072;
+const H2_MAX_CONN_TX_SLAB_BYTES:     i64 = 524288;
 const H2_MAX_WORKER_TX_SLABS:        i64 = 4096;
 const H2_TX_SLAB_PUMP_ITERS:         i64 = 64;
 const H2_DEFAULT_CLIENT_READ_MS:     u64 = 15000;
@@ -29,8 +29,8 @@ const H2_MAX_UPSTREAM_HEADER_BYTES:  i64 = 16384;
 const H2_MAX_EVENTS_PER_TICK:        i64 = 128;
 const H2_CHUNK_PREFIX_RESERVE:       i64 = 16;
 const H2_CHUNK_EOF_LEN:              i64 = 5;
-const H2_TLS_APP_TX_SOFT_CAP:        i64 = 16384;
-const H2_TLS_WIRE_CHUNK:             i64 = 8192;
+const H2_TLS_APP_TX_SOFT_CAP:        i64 = 65536;
+const H2_TLS_WIRE_CHUNK:             i64 = 65536;
 const H2_TLS_HANDSHAKE_STEP_ITERS:   i64 = 6;
 const H2_MAX_HEADER_FRAMES_PER_HEAD: i64 = 6;
 const H2_CRLF_TERM_LEN:              i64 = 4;
@@ -254,10 +254,11 @@ fn apply_h2_authority_pseudo(
 }
 
 fn apply_h2_pseudo_field(
-    name:     const u8[:],
-    val:      const u8[:],
-    acc:      H2PseudoAccum&,
-    out_head: dataplane::ProxyRequestHead&,
+    name:          const u8[:],
+    val:           const u8[:],
+    max_uri_bytes: i64,
+    acc:           H2PseudoAccum&,
+    out_head:      dataplane::ProxyRequestHead&,
 ) -> bool {
     if name == ":method" {
         guard !acc.seen_method && val.len > 0 && out_head.method.try_set(val) else { return false; }
@@ -273,7 +274,9 @@ fn apply_h2_pseudo_field(
         return apply_h2_authority_pseudo(val, acc, out_head);
     }
     if name == ":path" {
-        guard !acc.seen_path && router::is_valid_match_uri(val) && out_head.uri.try_set(val) else {
+        let eff_uri = if max_uri_bytes > 0 { min(max_uri_bytes, out_head.uri.cap) } else { out_head.uri.cap };
+        guard !acc.seen_path && val.len <= eff_uri && router::is_valid_match_uri(val) &&
+            out_head.uri.try_set(val) else {
             return false;
         }
         acc.seen_path = true;
@@ -283,12 +286,16 @@ fn apply_h2_pseudo_field(
 }
 
 fn apply_h2_regular_field(
-    name:      const u8[:],
-    val:       const u8[:],
-    acc:       H2PseudoAccum&,
-    out_head:  dataplane::ProxyRequestHead&,
-    out_arena: http::OverflowArena&,
+    name:          const u8[:],
+    val:           const u8[:],
+    max_val_bytes: i64,
+    acc:           H2PseudoAccum&,
+    out_head:      dataplane::ProxyRequestHead&,
+    out_arena:     http::OverflowArena&,
 ) -> bool {
+    if max_val_bytes > 0 && val.len > max_val_bytes {
+        return false;
+    }
     if is_h2_hop_by_hop_header(name) {
         return true;
     }
@@ -310,18 +317,20 @@ fn apply_h2_regular_field(
 }
 
 fn apply_h2_header_view_entry(
-    ev_hdrs:   const http::HeaderView&,
-    entry:     http::HeaderEntry,
-    acc:       H2PseudoAccum&,
-    out_head:  dataplane::ProxyRequestHead&,
-    out_arena: http::OverflowArena&,
+    ev_hdrs:       const http::HeaderView&,
+    entry:         http::HeaderEntry,
+    max_uri_bytes: i64,
+    max_val_bytes: i64,
+    acc:           H2PseudoAccum&,
+    out_head:      dataplane::ProxyRequestHead&,
+    out_arena:     http::OverflowArena&,
 ) -> bool {
     let hn = http::header_view_name(ev_hdrs, entry);
     let hv = http::header_view_value(ev_hdrs, entry);
     if hn.len > 0 && hn[0] == ':' {
-        return apply_h2_pseudo_field(hn, hv, acc, out_head);
+        return apply_h2_pseudo_field(hn, hv, max_uri_bytes, acc, out_head);
     }
-    return apply_h2_regular_field(hn, hv, acc, out_head, out_arena);
+    return apply_h2_regular_field(hn, hv, max_val_bytes, acc, out_head, out_arena);
 }
 
 // Translates a decoded HTTP/2 `HeaderView` into a protocol-neutral `ProxyRequestHead`
@@ -331,11 +340,13 @@ fn apply_h2_header_view_entry(
 //   ev_hdrs = [":method": "GET", ":scheme": "https", ":authority": "a.test", ":path": "/x"]
 //   returns: true, out_head = { method: "GET", host: "a.test", uri: "/x", body_mode: FixedLength }
 fn extract_h2_request_meta(
-    ev_hdrs:    const http::HeaderView&,
-    client_ip:  const u8[:],
-    end_stream: bool,
-    out_head:   dataplane::ProxyRequestHead&,
-    out_arena:  http::OverflowArena&,
+    ev_hdrs:       const http::HeaderView&,
+    client_ip:     const u8[:],
+    end_stream:    bool,
+    out_head:      dataplane::ProxyRequestHead&,
+    out_arena:     http::OverflowArena&,
+    max_uri_bytes: i64 = 8192,
+    max_val_bytes: i64 = 32768,
 ) -> bool {
     dataplane::reset_proxy_request_head(out_head);
     http::reset_overflow_arena(out_arena);
@@ -348,7 +359,9 @@ fn extract_h2_request_meta(
     guard out_head.client_ip.try_set(client_ip) else { return false; }
     var acc = H2PseudoAccum { .. };
     for &entry in ev_hdrs.entries {
-        guard apply_h2_header_view_entry(ev_hdrs, entry, acc, out_head, out_arena) else {
+        guard apply_h2_header_view_entry(
+            ev_hdrs, entry, max_uri_bytes, max_val_bytes, acc, out_head, out_arena,
+        ) else {
             return false;
         }
     }
@@ -388,6 +401,7 @@ fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::Co
 }
 
 fn flush_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard dataplane_internal::ensure_conn_client_tls_buf(w, slot) else { return false; }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     let ttx .= w.tls_bufs[ti].tx;
@@ -399,16 +413,43 @@ fn flush_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     return dataplane_internal::flush_raw_wire_buf(slot.client_fd, ttx);
 }
 
+fn handle_h2_tls_tx_want_write(
+    w:             dataplane::WorkerRuntime&,
+    slot:          dataplane::ConnSlot&,
+    wn:            i64,
+    batch_written: i64&,
+) -> i32 {
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return -1; }
+    let ttx .= w.tls_bufs[ti].tx;
+    if slot.client_tls_wire_pending && (ttx.cap - ttx.len) >= 17000 {
+        guard dataplane_internal::drain_tls_to_wire_buf(
+            slot.client_tls, ttx, w.io_scratch[..], slot.client_tls_wire_pending,
+        ) else { return -1; }
+        if wn > 0 { return 1; }
+    }
+    guard flush_h2_client_tls_tx(w, slot) else { return -1; }
+    batch_written = 0;
+    return if ttx.len > 0 || wn == 0 { 0 } else { 1 };
+}
+
 fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard drain_h2_session_into_slabs(w, slot) else { return false; }
+    if slot.h2_tx_bytes == 0 && !slot.client_tls_wire_pending &&
+        dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0 {
+        return true;
+    }
+    guard dataplane_internal::ensure_conn_client_tls_buf(w, slot) else { return false; }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     let ttx .= w.tls_bufs[ti].tx;
-    guard flush_h2_client_tls_tx(w, slot) else { return false; }
+    if ttx.len > 0 {
+        guard flush_h2_client_tls_tx(w, slot) else { return false; }
+    }
     var pumped_all = true;
     var batch_written: i64 = 0;
     for _ in H2_TX_SLAB_PUMP_ITERS {
-        if ttx.len > 0 || slot.h2_tx_bytes == 0 {
+        if slot.h2_tx_bytes == 0 {
             pumped_all = false;
             break;
         }
@@ -424,9 +465,9 @@ fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
             batch_written += wn;
         }
         if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
-            guard flush_h2_client_tls_tx(w, slot) else { return false; }
-            batch_written = 0;
-            if ttx.len > 0 || wn == 0 {
+            let ww = handle_h2_tls_tx_want_write(w, slot, wn, batch_written);
+            guard ww >= 0 else { return false; }
+            if ww == 0 {
                 pumped_all = false;
                 break;
             }
@@ -436,6 +477,10 @@ fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
         if batch_written >= H2_TLS_APP_TX_SOFT_CAP {
             guard flush_h2_client_tls_tx(w, slot) else { return false; }
             batch_written = 0;
+            if ttx.len > 0 {
+                pumped_all = false;
+                break;
+            }
         }
     }
     guard flush_h2_client_tls_tx(w, slot) else { return false; }

@@ -4,14 +4,14 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 
 namespace core = wing_core;
 
 const ACCEPTOR_RING_CAP:        u32 = 4096;
-const COORD_TO_WORKER_RING_CAP: u32 = 32768;
+const COORD_TO_WORKER_RING_CAP: u32 = 262144;
 const STOP_RING_CAP:            u32 = 4;
 const WORKER_POLL_TIMEOUT_MS:   u32 = 1;
 const WORKER_TELEM_FLUSH_NS:    u64 = 5000000;
@@ -59,11 +59,16 @@ struct ControlThreadArgs {
     exit_ring:   core::SpscRing        = core::SpscRing { .. },
 }
 
+struct AcmeExtraDomainMsg {
+    domain: u8[..255] = [],
+}
+
 struct AcmeThreadArgs {
-    acme_cfg:  config::AcmeConfig = config::AcmeConfig { .. },
-    node_id:   u8[..64]           = [],
-    stop_ring: core::SpscRing     = core::SpscRing { .. },
-    ack_ring:  core::SpscRing     = core::SpscRing { .. },
+    acme_cfg:           config::AcmeConfig = config::AcmeConfig { .. },
+    extra_domain_count: i32                = 0,
+    node_id:            u8[..64]           = [],
+    stop_ring:          core::SpscRing     = core::SpscRing { .. },
+    ack_ring:           core::SpscRing     = core::SpscRing { .. },
 }
 
 struct DnsPoolSpec {

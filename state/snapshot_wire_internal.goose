@@ -4,7 +4,7 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import .types;
 
@@ -12,6 +12,7 @@ namespace auth = wing_auth;
 namespace core = wing_core;
 namespace proxy = wing_proxy;
 namespace server = wing_server;
+namespace tls = wing_tls;
 
 fn sync_snapshot_sni(snap: state::RuntimeSnapshot&) -> bool {
     server::clear_sni_registry(snap.sni);
@@ -158,7 +159,14 @@ inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -
     h[3] = if l.redirect_to_https { 1 } else { 0 };
     out.append(h[..]);
     guard put_str_u8(out, l.tcp_pool[..]) else { return false; }
-    put_wire_bool(out, l.proxy_protocol_v2);
+    let lflags: u8[5] = [
+        if l.proxy_protocol_v2 { 1 } else { 0 },
+        if l.accept_proxy_protocol_v2 { 1 } else { 0 },
+        if l.strict_sni_host { 1 } else { 0 },
+        enum_to_wire(l.tls_min_version),
+        if l.tls_enable_mlkem { 1 } else { 0 },
+    ];
+    out.append(lflags[..]);
     guard put_str_u16(out, l.tls.cert_file[..]) && put_str_u16(out, l.tls.key_file[..]) else {
         return false;
     }
@@ -279,7 +287,7 @@ inline fn encode_snapshot_header_and_runtime(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
-    var h: u8[36] = [0; 36];
+    var h: u8[111] = [0; 111];
     core::write_be_u32_at(h[..], 0, state::SNAPSHOT_MAGIC);
     core::write_be_u16_at(h[..], 4, state::SNAPSHOT_FORMAT_VERSION);
     core::write_be_u64_at(h[..], 6, snap.config_version);
@@ -289,6 +297,19 @@ inline fn encode_snapshot_header_and_runtime(
     core::write_be_u32_at(h[..], 23, snap.runtime.drain_timeout_sec as! u32);
     core::write_be_u64_at(h[..], 27, snap.runtime.max_header_bytes as! u64);
     h[35] = if snap.runtime.trust_xff { 1 } else { 0 };
+    core::write_be_u32_at(h[..], 36, snap.runtime.max_conns_per_ip as! u32);
+    core::write_be_u64_at(h[..], 40, snap.runtime.max_uri_bytes as! u64);
+    core::write_be_u64_at(h[..], 48, snap.runtime.max_header_value_bytes as! u64);
+    core::write_be_u64_at(h[..], 56, snap.runtime.tls_handshake_timeout_ms);
+    core::write_be_u64_at(h[..], 64, snap.runtime.min_body_rate_bps);
+    core::write_be_u64_at(h[..], 72, snap.runtime.body_rate_window_ms);
+    core::write_be_u64_at(h[..], 80, snap.runtime.max_body_timeout_ms);
+    core::write_be_u64_at(h[..], 88, snap.runtime.early_response_drain_bytes as! u64);
+    h[96] = if snap.runtime.compression.enabled { 1 } else { 0 };
+    h[97] = if snap.runtime.compression.gzip { 1 } else { 0 };
+    h[98] = if snap.runtime.compression.zstd { 1 } else { 0 };
+    core::write_be_u64_at(h[..], 99, snap.runtime.compression.min_bytes as! u64);
+    core::write_be_u32_at(h[..], 107, snap.runtime.compression.level as! u32);
     out.append(h[..]);
     return put_str_u8(out, snap.runtime.node_id[..]) &&
         put_str_u8(out, snap.runtime.via_pseudonym[..]) &&
@@ -297,6 +318,41 @@ inline fn encode_snapshot_header_and_runtime(
         put_str_u16(out, snap.runtime.maintenance_html_file[..]) &&
         put_str_u16(out, snap.acme_storage_dir[..]) &&
         put_str_u16(out, snap.maintenance_html[..]);
+}
+
+inline fn encode_snapshot_sni_passthrough(
+    out:  u8[>..]&,
+    snap: const state::RuntimeSnapshot&,
+) -> bool {
+    out.append_u16_be(snap.sni_passthrough.len as! u16);
+    for &pt in snap.sni_passthrough {
+        guard put_str_u8(out, pt.listener_name[..]) &&
+            put_str_u16(out, pt.domain[..]) &&
+            put_str_u8(out, pt.pool[..]) else {
+            return false;
+        }
+        put_wire_bool(out, pt.proxy_protocol_v2);
+    }
+    return true;
+}
+
+inline fn encode_snapshot_acme_alpn_certs(
+    out:  u8[>..]&,
+    snap: const state::RuntimeSnapshot&,
+) -> bool {
+    out.append_u16_be(snap.acme_alpn_certs.len as! u16);
+    for &am in snap.acme_alpn_certs {
+        let creds, ok_a = state::extract_alpn_arena_creds(
+            snap.sni_cert_arena[..], snap.sni_key_arena[..], am,
+        );
+        guard ok_a && am.domain.len > 0 else { return false; }
+        guard put_str_u16(out, am.domain[..]) &&
+            put_str_u24(out, creds.cert_pem) &&
+            put_str_u24(out, creds.key_pem) else {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline fn encode_snapshot_routes_and_acme(out: u8[>..]&, snap: const state::RuntimeSnapshot&) -> bool {
@@ -322,7 +378,7 @@ inline fn encode_snapshot_routes_and_acme(out: u8[>..]&, snap: const state::Runt
 inline fn decode_listener_sni_certs(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool {
     l.sni_certs.clear();
     let sni_cnt, ok_sc = core::read_u16(c);
-    guard ok_sc && sni_cnt <= config::MAX_SNI_CERTS else { return false; }
+    guard ok_sc && sni_cnt <= config::MAX_INLINE_SNI_CERTS else { return false; }
     for _ in (sni_cnt as i64) {
         var sc = config::SniCertConfig { .. };
         guard read_str_u16_into(c, sc.domain) &&
@@ -373,9 +429,15 @@ fn decode_listener_cfg(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool
     l.protocol = proto;
     l.redirect_to_https = h[3] != 0;
     guard read_str_u8_into(c, l.tcp_pool) else { return false; }
-    let pp2_b, ok_pp2 = core::read_u8(c);
-    guard ok_pp2 else { return false; }
-    l.proxy_protocol_v2 = pp2_b != 0;
+    let lf, ok_lf = core::read_bytes(c, 5);
+    guard ok_lf && lf.len == 5 else { return false; }
+    let min_ver, ok_mv = wire_to_enum<tls::TlsMinVersion>(lf[3]);
+    guard ok_mv else { return false; }
+    l.proxy_protocol_v2 = lf[0] != 0;
+    l.accept_proxy_protocol_v2 = lf[1] != 0;
+    l.strict_sni_host = lf[2] != 0;
+    l.tls_min_version = min_ver;
+    l.tls_enable_mlkem = lf[4] != 0;
 
     guard read_str_u16_into(c, l.tls.cert_file) &&
         read_str_u16_into(c, l.tls.key_file) else {
@@ -573,8 +635,8 @@ inline fn decode_snapshot_header_and_runtime(
     c:   core::ByteCursor&,
     out: state::RuntimeSnapshot&,
 ) -> bool {
-    let h, ok_h = core::read_bytes(c, 36);
-    guard ok_h && h.len == 36 &&
+    let h, ok_h = core::read_bytes(c, 111);
+    guard ok_h && h.len == 111 &&
         core::read_be_u32(h, 0) == state::SNAPSHOT_MAGIC &&
         core::read_be_u16(h, 4) == state::SNAPSHOT_FORMAT_VERSION else {
         return false;
@@ -586,6 +648,21 @@ inline fn decode_snapshot_header_and_runtime(
     out.runtime.drain_timeout_sec = core::read_be_u32(h, 23) as! i32;
     out.runtime.max_header_bytes = core::read_be_u64(h, 27) as! i64;
     out.runtime.trust_xff = h[35] != 0;
+    out.runtime.max_conns_per_ip = core::read_be_u32(h, 36) as! i32;
+    out.runtime.max_uri_bytes = core::read_be_u64(h, 40) as! i64;
+    out.runtime.max_header_value_bytes = core::read_be_u64(h, 48) as! i64;
+    out.runtime.tls_handshake_timeout_ms = core::read_be_u64(h, 56);
+    out.runtime.min_body_rate_bps = core::read_be_u64(h, 64);
+    out.runtime.body_rate_window_ms = core::read_be_u64(h, 72);
+    out.runtime.max_body_timeout_ms = core::read_be_u64(h, 80);
+    out.runtime.early_response_drain_bytes = core::read_be_u64(h, 88) as! i64;
+    out.runtime.compression = config::CompressionConfig {
+        enabled:   h[96] != 0,
+        gzip:      h[97] != 0,
+        zstd:      h[98] != 0,
+        min_bytes: core::read_be_u64(h, 99) as! i64,
+        level:     core::read_be_u32(h, 107) as! i32,
+    };
     return read_str_u8_into(c, out.runtime.node_id) &&
         read_str_u8_into(c, out.runtime.via_pseudonym) &&
         read_str_u8_into(c, out.runtime.log_level) &&
@@ -672,5 +749,63 @@ fn decode_snapshot_routes(c: core::ByteCursor&, out: state::RuntimeSnapshot&) ->
         guard ok_rt && out.route_pool_indices.try_push(pid) else { return false; }
     }
     out.routes.resize(r_cnt as i64);
+    return true;
+}
+
+// Decodes L4 SNI passthrough routes from `c` into `out.sni_passthrough`.
+// Advances `c` past the passthrough list or returns `false` on overflow/truncation.
+//
+// Example:
+//   c.buf = [0x00, 0x00] -> returns true, out.sni_passthrough = [], c.buf = []
+fn decode_snapshot_sni_passthrough(
+    c:   core::ByteCursor&,
+    out: state::RuntimeSnapshot&,
+) -> bool {
+    let pt_cnt, ok_cnt = core::read_u16(c);
+    guard ok_cnt && pt_cnt <= config::MAX_SNI_PASSTHROUGH_ROUTES else { return false; }
+    for _ in (pt_cnt as i64) {
+        var pt = config::SniPassthroughRoute { .. };
+        guard read_str_u8_into(c, pt.listener_name) &&
+            read_str_u16_into(c, pt.domain) &&
+            read_str_u8_into(c, pt.pool) else {
+            return false;
+        }
+        let pp2_b, ok_pp2 = core::read_u8(c);
+        guard ok_pp2 else { return false; }
+        pt.proxy_protocol_v2 = pp2_b != 0;
+        out.sni_passthrough.push(pt);
+    }
+    return true;
+}
+
+// Decodes active ACME `tls-alpn-01` challenge cert/key pairs from `c` into `out.acme_alpn_certs`.
+// Advances `c` past the challenge list or returns `false` on error.
+//
+// Example:
+//   c.buf = [0x00, 0x00] -> returns true, out.acme_alpn_certs = [], c.buf = []
+fn decode_snapshot_acme_alpn_certs(
+    c:   core::ByteCursor&,
+    out: state::RuntimeSnapshot&,
+) -> bool {
+    let alpn_cnt, ok_cnt = core::read_u16(c);
+    guard ok_cnt && alpn_cnt <= state::MAX_ACME_ALPN_CHALLENGES else { return false; }
+    for _ in (alpn_cnt as i64) {
+        var meta = state::AcmeAlpnCertMeta { .. };
+        guard read_str_u16_into(c, meta.domain) && meta.domain.len > 0 else { return false; }
+        let cert_pem, ok_cp = core::read_u24_prefixed(c);
+        let key_pem, ok_kp = core::read_u24_prefixed(c);
+        guard ok_cp && ok_kp &&
+            cert_pem.len > 0 && cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&
+            key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
+            return false;
+        }
+        meta.cert_off = out.sni_cert_arena.len;
+        meta.cert_len = cert_pem.len;
+        out.sni_cert_arena.append(cert_pem);
+        meta.key_off = out.sni_key_arena.len;
+        meta.key_len = key_pem.len;
+        out.sni_key_arena.append(key_pem);
+        out.acme_alpn_certs.push(meta);
+    }
     return true;
 }
