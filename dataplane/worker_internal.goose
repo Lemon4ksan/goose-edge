@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import state.state;
 import .types;
 import .runtime_types;
@@ -16,6 +16,7 @@ import .h3_loop_internal;
 
 namespace core = wing_core;
 namespace net = wing_net;
+namespace tls = wing_tls;
 
 fn abort_connecting_tcp_slot_for_reselect(
     w:          dataplane::WorkerRuntime&,
@@ -121,6 +122,15 @@ fn dispatch_pooled_upstream_event(w: dataplane::WorkerRuntime&, ev: const core::
     let oidx = w.up_conns[up_idx].owner_idx;
     if kind == dataplane::UpstreamOwnerKind.Idle {
         let up .= w.up_conns[up_idx];
+        let has_err = ev.is_eof || (ev.events & (core::POLL_ERROR | core::POLL_HANGUP)) != 0;
+        if up.has_tls && !has_err && probe_idle_tls_upstream(up, w.io_scratch[..]) {
+            return;
+        }
+        if up.has_tls {
+            tls::tls_endpoint_close(up.tls_ep);
+            up.has_tls = false;
+            up.tls_ep = tls::TlsEndpoint { .. };
+        }
         if up.fd >= 0 {
             if up.registered && w.epoll_fd >= 0 {
                 let _ = net::epoll_del(w.epoll_fd, up.fd);

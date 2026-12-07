@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import .types;
 import .parse_json_internal;
 
@@ -391,6 +391,95 @@ fn parse_routes_arr(r: json::Reader&, out: config::EdgeConfig&, had_err: bool&) 
     };
 }
 
+// Parses `runtime.compression` JSON object fields into `comp`.
+//
+// Example:
+//   r = `{"enabled":true,"gzip":true,"zstd":true,"min_bytes":1024,"level":3}`
+//   returns: had_err = false, comp.enabled = true
+inline fn parse_compression_obj(
+    r:       json::Reader&,
+    comp:    config::CompressionConfig&,
+    had_err: bool&,
+) {
+    guard json::peek(r) == '{' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    json::each_member(r) { key =>
+        if key == "enabled" {
+            comp.enabled = read_json_bool_val(r, had_err);
+        } else if key == "gzip" {
+            comp.gzip = read_json_bool_val(r, had_err);
+        } else if key == "zstd" {
+            comp.zstd = read_json_bool_val(r, had_err);
+        } else if key == "min_bytes" {
+            comp.min_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
+        } else if key == "level" {
+            comp.level = read_json_i64_bounded(r, 0, 22, had_err) as! i32;
+        } else {
+            json::skip(r);
+        }
+    };
+}
+
+// Parses runtime connection/header/body-timeout/compression limit keys into `rt`.
+//
+// Example:
+//   key = "max_header_bytes", r = `32768` -> returns true, rt.max_header_bytes = 32768
+inline fn parse_runtime_limit_member(
+    key:     const u8[:],
+    r:       json::Reader&,
+    rt:      config::RuntimeConfig&,
+    had_err: bool&,
+) -> bool {
+    if key == "max_conns_per_worker" {
+        rt.max_conns_per_worker = read_json_i64_bounded(r, 0, 1000000, had_err) as! i32;
+        return true;
+    }
+    if key == "max_conns_per_ip" {
+        rt.max_conns_per_ip = read_json_i64_bounded(r, 0, 1000000, had_err) as! i32;
+        return true;
+    }
+    if key == "max_header_bytes" {
+        rt.max_header_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
+        return true;
+    }
+    if key == "max_uri_bytes" {
+        rt.max_uri_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
+        return true;
+    }
+    if key == "max_header_value_bytes" {
+        rt.max_header_value_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
+        return true;
+    }
+    if key == "tls_handshake_timeout_ms" {
+        rt.tls_handshake_timeout_ms = read_json_i64_bounded(r, 0, 3600000, had_err) as! u64;
+        return true;
+    }
+    if key == "min_body_rate_bps" {
+        rt.min_body_rate_bps = read_json_i64_bounded(r, 0, 1048576000, had_err) as! u64;
+        return true;
+    }
+    if key == "body_rate_window_ms" {
+        rt.body_rate_window_ms = read_json_i64_bounded(r, 0, 3600000, had_err) as! u64;
+        return true;
+    }
+    if key == "max_body_timeout_ms" {
+        rt.max_body_timeout_ms = read_json_i64_bounded(r, 0, 86400000, had_err) as! u64;
+        return true;
+    }
+    if key == "early_response_drain_bytes" {
+        rt.early_response_drain_bytes = read_json_i64_bounded(r, 0, 1073741824, had_err);
+        return true;
+    }
+    if key == "compression" {
+        parse_compression_obj(r, rt.compression, had_err);
+        return true;
+    }
+    return false;
+}
+
 // Parses the `runtime` JSON configuration object into `rt`.
 //
 // Example:
@@ -403,16 +492,13 @@ fn parse_runtime_obj(r: json::Reader&, rt: config::RuntimeConfig&, had_err: bool
         return;
     }
     json::each_member(r) { key =>
-        if key == "node_id" {
+        if parse_runtime_limit_member(key, r, rt, had_err) {
+        } else if key == "node_id" {
             read_json_str(r, rt.node_id, had_err);
         } else if key == "workers" {
             rt.workers = read_json_i64_bounded(r, 0, 1024, had_err) as! i32;
-        } else if key == "max_conns_per_worker" {
-            rt.max_conns_per_worker = read_json_i64_bounded(r, 0, 1000000, had_err) as! i32;
         } else if key == "drain_timeout_sec" {
             rt.drain_timeout_sec = read_json_i64_bounded(r, 0, 86400, had_err) as! i32;
-        } else if key == "max_header_bytes" {
-            rt.max_header_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
         } else if key == "trust_xff" {
             rt.trust_xff = read_json_bool_val(r, had_err);
         } else if key == "via_pseudonym" {

@@ -6,7 +6,7 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -877,9 +877,10 @@ fn fill_remaining_sni_slots_to_cap(
     st:       state::CoordinatorState&,
     cert_pem: const u8[:],
     key_pem:  const u8[:],
+    count:    i64,
 ) {
     var dom: u8[>..] = [];
-    for idx in 62 {
+    for idx in count {
         var ev_i = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
         dom.clear();
         dom.append("host");
@@ -917,8 +918,9 @@ fn verify_sni_trailing_dot_and_overflow(st: state::CoordinatorState&, def_key: c
     let resolved_dup, ok_dup = server::resolve_sni_registry(st.sni, "dup.example.test");
     assert(ok_dup && resolved_dup.cert_pem == ev_nodot.cert_pem[..]);
 
-    fill_remaining_sni_slots_to_cap(st, ev_nodot.cert_pem[..], ev_nodot.key_pem[..]);
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    let max_sni = min(state::MAX_SNI_CERT_ENTRIES - 1, server::MAX_SNI_DOMAINS);
+    fill_remaining_sni_slots_to_cap(st, ev_nodot.cert_pem[..], ev_nodot.key_pem[..], max_sni - 1);
+    assert(st.sni_certs.len == (max_sni + 1) && server::sni_registry_count(st.sni) == max_sni);
 
     let ver_before = st.config_version;
     var ev_over = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.InstallSniCert, .. };
@@ -927,12 +929,12 @@ fn verify_sni_trailing_dot_and_overflow(st: state::CoordinatorState&, def_key: c
     assert(ev_over.key_pem.try_set(ev_nodot.key_pem[..]));
     assert(!state::apply_acme_event(st, ev_over));
     assert(st.config_version == ver_before);
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    assert(st.sni_certs.len == (max_sni + 1) && server::sni_registry_count(st.sni) == max_sni);
     let _, ok_over = server::resolve_sni_registry(st.sni, "overflow.example.test");
     assert(!ok_over);
 
     assert(state::apply_acme_event(st, ev_dot));
-    assert(st.sni_certs.len == 64 && server::sni_registry_count(st.sni) == 63);
+    assert(st.sni_certs.len == (max_sni + 1) && server::sni_registry_count(st.sni) == max_sni);
     state::zeroize_acme_event(bad_ev);
     state::zeroize_acme_event(ev_dot);
     state::zeroize_acme_event(ev_nodot);

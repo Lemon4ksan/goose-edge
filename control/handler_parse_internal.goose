@@ -5,7 +5,7 @@ namespace control_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 

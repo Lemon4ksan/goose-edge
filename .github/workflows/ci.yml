@@ -271,7 +271,7 @@ jobs:
           cat > "$TMP_DIR/use_edge.goose" <<EOF
           import std;
           import crypto from "SorinS/goose-crypto@v0.9.8";
-          import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+          import wing from "github.com/Lemon4ksan/goose-wing@main";
           import edge from "${REPO_DIR}";
           fn main() {
               var cfg = config::EdgeConfig { .. };
@@ -311,7 +311,7 @@ jobs:
           goose check --offline cmd/goose-edge/main.goose
           goose check --offline bench/edge_hotpath_bench.goose
 
-      - name: Build and run all 13 LIT suites
+      - name: Build and run all 14 LIT suites
         run: |
           mkdir -p build
           for t in \
@@ -327,7 +327,8 @@ jobs:
             verify_acme_mgr \
             verify_cluster_acme_and_node_id \
             verify_goose_edge_e2e \
-            verify_tcp_stream_live; do
+            verify_tcp_stream_live \
+            verify_speedup_features; do
             echo "=== Building and running tests/lit/${t}.goose ==="
             goose build --offline -O0 --cc gcc "tests/lit/${t}.goose" -o "build/${t}"
             "./build/${t}"

@@ -4,10 +4,11 @@
 namespace acme_mgr_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import .storage_internal;
 import .storage;
+import .tls_alpn01_internal;
 
 namespace client = wing_client;
 namespace core = wing_core;
@@ -18,7 +19,7 @@ const ACME_LEADER_LOCK_TTL_SEC:  i64 = 300;
 const ACME_LOOP_POLL_MS:         i64 = 250;
 const SECONDS_PER_DAY:           i64 = 86400;
 const MAX_ACME_CONTACT_LEN:      i64 = 128;
-const MAX_ACME_CACHE_DOMAINS:    i64 = 32;
+const MAX_ACME_CACHE_DOMAINS:    i64 = 2048;
 
 root struct AcmeScratchBuffers {
     cert_pem:     u8[>..] = [],
@@ -92,6 +93,48 @@ fn obtain_and_save_domain_cert<Bridge>(
         dom_priv,
         acme_cfg,
         dom_list[..],
+        bridge,
+        scratch.new_cert_pem,
+    ) else {
+        return false;
+    }
+    return acme_mgr::save_domain_cert_atomic(
+        cfg.storage_dir[..], dom, scratch.new_cert_pem[..], scratch.new_key_pem[..],
+    );
+}
+
+fn obtain_and_save_domain_cert_alpn<Bridge>(
+    cfg:       const config::AcmeConfig&,
+    sess:      client::Session&,
+    acme:      client::AcmeSession&,
+    acct_priv: const u8[32]&,
+    acme_cfg:  const client::AcmeClientConfig&,
+    dom:       const u8[:],
+    now_unix:  i64,
+    scratch:   AcmeScratchBuffers&,
+    bridge:    Bridge&,
+) -> bool {
+    if cfg.challenge_type != config::AcmeChallengeType.TlsAlpn01 {
+        return obtain_and_save_domain_cert(
+            cfg, sess, acme, acct_priv, acme_cfg, dom, scratch, bridge,
+        );
+    }
+    var dom_priv: u8[32] = [0; 32];
+    defer core::secure_zeroize_32(dom_priv);
+    guard generate_p256_private_key(dom_priv) else { return false; }
+    var key_pem_buf, ok_pem = encode_p256_pkcs8_pem(dom_priv);
+    defer core::secure_zeroize_slice(key_pem_buf[..]);
+    guard ok_pem else { return false; }
+    scratch.new_key_pem.append(key_pem_buf[..]);
+
+    guard acme_obtain_cert_tls_alpn01(
+        sess,
+        acme,
+        acct_priv,
+        dom_priv,
+        acme_cfg,
+        dom,
+        now_unix,
         bridge,
         scratch.new_cert_pem,
     ) else {

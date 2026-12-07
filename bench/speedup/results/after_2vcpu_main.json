@@ -1,0 +1,386 @@
+{
+  "meta": {
+    "vcpus": 2,
+    "ncpu": 12,
+    "duration_s": 8,
+    "suites": [
+      "s3",
+      "s1_ka1k",
+      "s1_30k",
+      "s1_https",
+      "s7_post",
+      "slow_body",
+      "early_resp",
+      "probes"
+    ]
+  },
+  "results": {
+    "s3": {
+      "G-ossl": {
+        "hs_c64": {
+          "ok": 13736,
+          "err": 0,
+          "elapsed_s": 8.023,
+          "hs_per_sec": 1712.08,
+          "cpu_us_per_hs": 1111.54,
+          "peak_rss_mb": 76.23
+        },
+        "hs_c256": {
+          "ok": 13421,
+          "err": 0,
+          "elapsed_s": 8.0354,
+          "hs_per_sec": 1670.24,
+          "cpu_us_per_hs": 1102.66,
+          "peak_rss_mb": 181.7
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-sni": {
+        "hs_c64": {
+          "ok": 19582,
+          "err": 0,
+          "elapsed_s": 8.0089,
+          "hs_per_sec": 2445.04,
+          "cpu_us_per_hs": 799.87,
+          "peak_rss_mb": 71.32
+        },
+        "hs_c256": {
+          "ok": 18789,
+          "err": 0,
+          "elapsed_s": 8.0406,
+          "hs_per_sec": 2336.78,
+          "cpu_us_per_hs": 844.47,
+          "peak_rss_mb": 120.92
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-pure": {
+        "hs_c64": {
+          "ok": 21172,
+          "err": 0,
+          "elapsed_s": 8.0082,
+          "hs_per_sec": 2643.8,
+          "cpu_us_per_hs": 545.54,
+          "peak_rss_mb": 109.59
+        },
+        "hs_c256": {
+          "ok": 14312,
+          "err": 0,
+          "elapsed_s": 8.0297,
+          "hs_per_sec": 1782.39,
+          "cpu_us_per_hs": 775.06,
+          "peak_rss_mb": 378.37
+        },
+        "resumption": {
+          "resumed": false,
+          "has_session_ticket": false,
+          "stderr": "depth=0 CN = dev.example.com\nverify error:num=18:self-signed certificate\nverify return:1\ndepth=0 CN = dev.example.com\nverify return:1\n4047E101C8730000:error:0A000126:SSL routines:ssl3_read_n:unexpected eof while reading:../ssl/record/rec_layer_s3.c:316:\n"
+        },
+        "alive_after": true
+      },
+      "nginx": {
+        "hs_c64": {
+          "ok": 19054,
+          "err": 0,
+          "elapsed_s": 8.0056,
+          "hs_per_sec": 2380.09,
+          "cpu_us_per_hs": 833.03,
+          "peak_rss_mb": 32.41
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        }
+      }
+    },
+    "throughput": {
+      "G-ossl": {
+        "ka1k_h1": {
+          "rps": 14395.7,
+          "reqs": 115673,
+          "p99_ms": 9.43,
+          "err_total": 0,
+          "cpu_us_per_req": 137.24,
+          "rss_mb": 67.0
+        },
+        "ka1k_h2": {
+          "rps": 21824.5,
+          "reqs": 174596,
+          "ok": 174596,
+          "cpu_us_per_req": 91.57,
+          "rss_mb": 98.13
+        },
+        "get30k_h1": {
+          "rps": 9108.4,
+          "reqs": 73096,
+          "p99_ms": 10.95,
+          "err_total": 0,
+          "cpu_us_per_req": 220.01,
+          "rss_mb": 120.03
+        },
+        "post1m_h1": {
+          "rps": 448.4,
+          "reqs": 3632,
+          "p99_ms": 28.3,
+          "err_total": 0,
+          "cpu_us_per_req": 4585.81,
+          "rss_mb": 120.18
+        },
+        "post1m_h2": {
+          "rps": 263.0,
+          "reqs": 300,
+          "ok": 300,
+          "cpu_us_per_req": 7721.35,
+          "rss_mb": 120.31
+        }
+      },
+      "G-sni": {
+        "ka1k_h1": {
+          "rps": 14313.7,
+          "reqs": 114925,
+          "p99_ms": 8.96,
+          "err_total": 0,
+          "cpu_us_per_req": 139.5,
+          "rss_mb": 73.87
+        },
+        "ka1k_h2": {
+          "rps": 21243.6,
+          "reqs": 169949,
+          "ok": 169949,
+          "cpu_us_per_req": 94.27,
+          "rss_mb": 107.12
+        },
+        "get30k_h1": {
+          "rps": 9225.5,
+          "reqs": 74121,
+          "p99_ms": 12.75,
+          "err_total": 0,
+          "cpu_us_per_req": 217.17,
+          "rss_mb": 128.21
+        },
+        "post1m_h1": {
+          "rps": 514.4,
+          "reqs": 4160,
+          "p99_ms": 18.91,
+          "err_total": 0,
+          "cpu_us_per_req": 3906.0,
+          "rss_mb": 128.49
+        },
+        "post1m_h2": {
+          "rps": 281.5,
+          "reqs": 300,
+          "ok": 300,
+          "cpu_us_per_req": 7220.76,
+          "rss_mb": 128.62
+        }
+      },
+      "G-pure": {
+        "ka1k_h1": {
+          "rps": 18404.3,
+          "reqs": 147864,
+          "p99_ms": 6.08,
+          "err_total": 0,
+          "cpu_us_per_req": 108.28,
+          "rss_mb": 88.81
+        },
+        "ka1k_h2": {
+          "rps": 23290.6,
+          "reqs": 186325,
+          "ok": 186325,
+          "cpu_us_per_req": 85.58,
+          "rss_mb": 121.49
+        },
+        "get30k_h1": {
+          "rps": 10995.0,
+          "reqs": 88443,
+          "p99_ms": 9.04,
+          "err_total": 0,
+          "cpu_us_per_req": 182.14,
+          "rss_mb": 140.05
+        },
+        "post1m_h1": {
+          "rps": 437.5,
+          "reqs": 3533,
+          "p99_ms": 24.63,
+          "err_total": 0,
+          "cpu_us_per_req": 4627.95,
+          "rss_mb": 140.32
+        },
+        "post1m_h2": {
+          "rps": 295.8,
+          "reqs": 300,
+          "ok": 300,
+          "cpu_us_per_req": 6847.83,
+          "rss_mb": 140.45
+        }
+      },
+      "nginx": {
+        "ka1k_h1": {
+          "rps": 13620.3,
+          "reqs": 109584,
+          "p99_ms": 10.59,
+          "err_total": 0,
+          "cpu_us_per_req": 146.27,
+          "rss_mb": 30.88
+        },
+        "get30k_h1": {
+          "rps": 8480.5,
+          "reqs": 68154,
+          "p99_ms": 14.58,
+          "err_total": 0,
+          "cpu_us_per_req": 235.34,
+          "rss_mb": 30.88
+        }
+      }
+    },
+    "s1_https": {
+      "G-ossl": {
+        "h1": {
+          "rps": 11731.4,
+          "reqs": 94153,
+          "p99_ms": 48.75,
+          "err_total": 0,
+          "cpu_us_per_req": 169.7,
+          "rss_mb": 75.66,
+          "new_origin_conn_pct": 0.068
+        },
+        "h2": {
+          "rps": 14898.2,
+          "reqs": 119186,
+          "ok": 119186,
+          "cpu_us_per_req": 134.24,
+          "rss_mb": 188.78,
+          "new_origin_conn_pct": 0.463
+        }
+      },
+      "G-sni": {
+        "h1": {
+          "rps": 10161.2,
+          "reqs": 81849,
+          "p99_ms": 162.76,
+          "err_total": 0,
+          "cpu_us_per_req": 196.45,
+          "rss_mb": 83.52,
+          "new_origin_conn_pct": 0.078
+        },
+        "h2": {
+          "rps": 13683.6,
+          "reqs": 109469,
+          "ok": 109469,
+          "cpu_us_per_req": 146.25,
+          "rss_mb": 198.99,
+          "new_origin_conn_pct": 0.514
+        }
+      },
+      "G-pure": {
+        "h1": {
+          "rps": 17252.4,
+          "reqs": 139730,
+          "p99_ms": 97.24,
+          "err_total": 0,
+          "cpu_us_per_req": 116.01,
+          "rss_mb": 104.09,
+          "new_origin_conn_pct": 0.046
+        },
+        "h2": {
+          "rps": 16807.5,
+          "reqs": 134460,
+          "ok": 134460,
+          "cpu_us_per_req": 118.92,
+          "rss_mb": 316.96,
+          "new_origin_conn_pct": 0.412
+        }
+      }
+    },
+    "slow_body": {
+      "rate_1bps": {
+        "rate_bps": 1,
+        "http_code": 408,
+        "curl_rc": 0,
+        "elapsed_s": 11.16,
+        "aborted_before_limit": true
+      },
+      "rate_2000bps": {
+        "rate_bps": 2000,
+        "http_code": 408,
+        "curl_rc": 0,
+        "elapsed_s": 20.02,
+        "aborted_before_limit": true
+      }
+    },
+    "early_resp": {
+      "ok": true,
+      "curl_rc": 0,
+      "results": [
+        "200:1",
+        "200:0"
+      ],
+      "stderr": ""
+    },
+    "probes": {
+      "proxy_v2": {
+        "ok": true,
+        "xff": "203.0.113.42",
+        "status": "HTTP/1.1 200 OK"
+      },
+      "sni_passthrough": {
+        "ok": true,
+        "matched_origin_cert": true
+      },
+      "sni_host_421": {
+        "ok": true,
+        "status_line": "HTTP/1.1 421 Misdirected Request"
+      },
+      "large_limits": {
+        "cookie_12k": {
+          "ok": true,
+          "status": "HTTP/1.1 200 OK",
+          "body": "{\"host\":\"dev.example.com\",\"xff\":\"127.0.0.1\",\"uri_len\":5,\"cookie_len\":12288,\"x_big_len\":0,\"accept_encoding\":\"\"}"
+        },
+        "cookie_16k": {
+          "ok": true,
+          "status": "HTTP/1.1 200 OK",
+          "body": "{\"host\":\"dev.example.com\",\"xff\":\"127.0.0.1\",\"uri_len\":5,\"cookie_len\":16384,\"x_big_len\":0,\"accept_encoding\":\"\"}"
+        },
+        "uri_3000b": {
+          "ok": true,
+          "status": "HTTP/1.1 200 OK",
+          "body": "{\"host\":\"dev.example.com\",\"xff\":\"127.0.0.1\",\"uri_len\":3000,\"cookie_len\":0,\"x_big_len\":0,\"accept_encoding\":\"\"}"
+        },
+        "hdr_5000b": {
+          "ok": true,
+          "status": "HTTP/1.1 200 OK",
+          "body": "{\"host\":\"dev.example.com\",\"xff\":\"127.0.0.1\",\"uri_len\":5,\"cookie_len\":0,\"x_big_len\":5000,\"accept_encoding\":\"\"}"
+        }
+      },
+      "tls12": {
+        "ok": true
+      },
+      "compression": {
+        "gzip": {
+          "ok": true,
+          "content_encoding": "gzip",
+          "vary": "accept-encoding",
+          "wire_bytes": 464,
+          "decompressed_bytes": 30720
+        },
+        "zstd": {
+          "ok": true,
+          "content_encoding": "zstd",
+          "vary": "accept-encoding",
+          "wire_bytes": 119,
+          "decompressed_bytes": 30720
+        }
+      },
+      "sni_41_domains_loaded": true
+    }
+  }
+}

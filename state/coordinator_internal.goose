@@ -4,7 +4,7 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import .types;
 
@@ -200,12 +200,17 @@ fn commit_staged_coordinator_state(
     st.config_path = staged.config_path;
     st.control = staged.control;
     st.acme = staged.acme;
+    st.extra_acme_domains.clear();
+    for &ed in staged.extra_acme_domains { st.extra_acme_domains.push(ed); }
     st.runtime = staged.runtime;
     st.maintenance_html = staged.maintenance_html;
     st.acme_challenges = staged.acme_challenges;
 
     st.listeners.clear();
     for &l in staged.listeners { st.listeners.push(l); }
+
+    st.sni_passthrough.clear();
+    for &pt in staged.sni_passthrough { st.sni_passthrough.push(pt); }
 
     st.pools.clear();
     for &p in staged.pools { st.pools.push(p); }
@@ -215,6 +220,9 @@ fn commit_staged_coordinator_state(
 
     st.sni_certs.clear();
     for &sc in staged.sni_certs { st.sni_certs.push(sc); }
+
+    st.acme_alpn_certs.clear();
+    for &am in staged.acme_alpn_certs { st.acme_alpn_certs.push(am); }
 
     st.sni_cert_arena.clear();
     st.sni_cert_arena.append(staged.sni_cert_arena[..]);

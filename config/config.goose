@@ -6,7 +6,7 @@ namespace config;
 import std;
 import os;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 import .types;
 import .parse_json_internal;
@@ -80,8 +80,10 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
             return false;
         }
 
-    let acme_env, ok_acme = config_internal::read_checked_acme_env(cfg.acme.contact_email.cap, scratch);
-    guard ok_acme else { return false; }
+    var acme_env = config_internal::CheckedAcmeEnv { .. };
+    guard config_internal::read_checked_acme_env(
+        cfg.acme.contact_email.cap, scratch, acme_env,
+    ) else { return false; }
 
     if has_token {
         core::secure_zeroize_slice(cfg.control.bearer_token[..]);

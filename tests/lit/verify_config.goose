@@ -6,7 +6,7 @@
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import edge from "../..";
 
 namespace proxy = wing_proxy;
@@ -39,7 +39,7 @@ fn test_valid_configs(cfg: config::EdgeConfig&) {
     assert(cfg.control.bind_host[..] == "127.0.0.1");
     assert(cfg.control.bind_port == 9090);
     assert(cfg.runtime.workers == 4);
-    assert(cfg.runtime.max_header_bytes == 8192);
+    assert(cfg.runtime.max_header_bytes == 32768);
     assert(cfg.routes[0].retry_idempotent_on_connect_fail == 1);
 
     assert(config::parse_config_json(make_full_valid_json(), cfg));
@@ -95,9 +95,11 @@ fn test_rejections(cfg: config::EdgeConfig&) {
     let _ = cfg.control.tls.key_file.try_set("/etc/edge/ctrl.key");
     assert(config::validate_config(cfg));
 
-    // 3. runtime.max_header_bytes > 8192
+    // 3. runtime.max_header_bytes > MAX_HEADER_BYTES_LIMIT (65536)
     assert(config::parse_config_json(min_json[..], cfg));
-    cfg.runtime.max_header_bytes = 8193;
+    cfg.runtime.max_header_bytes = 65536;
+    assert(config::validate_config(cfg));
+    cfg.runtime.max_header_bytes = 65537;
     assert(!config::validate_config(cfg));
 
     // 4. runtime.workers outside 1..32

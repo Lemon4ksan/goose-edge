@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 
 namespace auth = wing_auth;
@@ -15,13 +15,14 @@ namespace server = wing_server;
 const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;
 
-const SNAPSHOT_MAGIC:          u32 = 0x47455331; // "GES1"
-const SNAPSHOT_FORMAT_VERSION: u16 = 1;
-const MAX_ACME_CHALLENGES:     i64 = 32;
-const MAX_SNI_CERT_ENTRIES:    i64 = 64;
-const MAX_SPSC_FRAME_BYTES:    i64 = 16777216;
-const MIN_TARGET_WEIGHT:       i32 = 1;
-const MAX_TARGET_WEIGHT:       i32 = 1000;
+const SNAPSHOT_MAGIC:           u32 = 0x47455331; // "GES1"
+const SNAPSHOT_FORMAT_VERSION:  u16 = 2;
+const MAX_ACME_CHALLENGES:      i64 = 32;
+const MAX_ACME_ALPN_CHALLENGES: i64 = 64;
+const MAX_SNI_CERT_ENTRIES:     i64 = 2048;
+const MAX_SPSC_FRAME_BYTES:     i64 = 16777216;
+const MIN_TARGET_WEIGHT:        i32 = 1;
+const MAX_TARGET_WEIGHT:        i32 = 1000;
 
 struct TargetStats {
     requests_total:      u64     = 0,
@@ -54,6 +55,14 @@ struct SniCertMeta {
     listener_idx:   i32       = -1,
     is_default:     bool      = false,
     from_acme:      bool      = false,
+}
+
+struct AcmeAlpnCertMeta {
+    domain:   u8[..255] = [],
+    cert_off: i64       = 0,
+    cert_len: i64       = 0,
+    key_off:  i64       = 0,
+    key_len:  i64       = 0,
 }
 
 enum SniCertKind {
@@ -150,6 +159,8 @@ struct DrainCheckAck {
 enum AcmeEventKind {
     PublishHttp01,
     ClearHttp01,
+    PublishTlsAlpn01,
+    ClearTlsAlpn01,
     InstallSniCert,
 }
 
@@ -173,40 +184,45 @@ struct DnsDiscoveryUpdate {
 }
 
 root struct RuntimeSnapshot {
-    config_version:     u64                         = 0,
-    is_draining:        bool                        = false,
-    runtime:            config::RuntimeConfig       = config::RuntimeConfig { .. },
-    acme_storage_dir:   u8[..256]                   = [],
-    maintenance_html:   u8[..12288]                 = [],
-    sni:                server::SniRegistry         = server::SniRegistry { .. },
-    acme_challenges:    auth::AcmeChallenge[..32]   = [],
-    route_pool_indices: i32[..64]                   = [],
-    listeners:          config::ListenerConfig[>..] = [],
-    pools:              SnapshotPool[>..]           = [],
-    routes:             config::RouteConfig[>..]    = [],
-    sni_certs:          SniCertMeta[>..]            = [],
-    sni_cert_arena:     u8[>..]                     = [],
-    sni_key_arena:      u8[>..]                     = [],
+    config_version:     u64                              = 0,
+    is_draining:        bool                             = false,
+    runtime:            config::RuntimeConfig            = config::RuntimeConfig { .. },
+    acme_storage_dir:   u8[..256]                        = [],
+    maintenance_html:   u8[..12288]                      = [],
+    sni:                server::SniRegistry              = server::SniRegistry { .. },
+    acme_challenges:    auth::AcmeChallenge[..32]        = [],
+    route_pool_indices: i32[..64]                        = [],
+    listeners:          config::ListenerConfig[>..]      = [],
+    sni_passthrough:    config::SniPassthroughRoute[>..] = [],
+    pools:              SnapshotPool[>..]                = [],
+    routes:             config::RouteConfig[>..]         = [],
+    sni_certs:          SniCertMeta[>..]                 = [],
+    acme_alpn_certs:    AcmeAlpnCertMeta[>..]            = [],
+    sni_cert_arena:     u8[>..]                          = [],
+    sni_key_arena:      u8[>..]                          = [],
 }
 
 root struct CoordinatorState {
-    config_version:   u64                         = 0,
-    started_at_sec:   i64                         = 0,
-    is_draining:      bool                        = false,
-    node_id:          u8[..64]                    = [],
-    config_path:      u8[..256]                   = [],
-    control:          config::ControlConfig       = config::ControlConfig { .. },
-    acme:             config::AcmeConfig          = config::AcmeConfig { .. },
-    runtime:          config::RuntimeConfig       = config::RuntimeConfig { .. },
-    maintenance_html: u8[..12288]                 = [],
-    sni:              server::SniRegistry         = server::SniRegistry { .. },
-    acme_challenges:  auth::AcmeChallenge[..32]   = [],
-    listeners:        config::ListenerConfig[>..] = [],
-    pools:            CoordinatorPool[>..]        = [],
-    routes:           config::RouteConfig[>..]    = [],
-    sni_certs:        SniCertMeta[>..]            = [],
-    sni_cert_arena:   u8[>..]                     = [],
-    sni_key_arena:    u8[>..]                     = [],
+    config_version:     u64                              = 0,
+    started_at_sec:     i64                              = 0,
+    is_draining:        bool                             = false,
+    node_id:            u8[..64]                         = [],
+    config_path:        u8[..256]                        = [],
+    control:            config::ControlConfig            = config::ControlConfig { .. },
+    acme:               config::AcmeConfig               = config::AcmeConfig { .. },
+    extra_acme_domains: u8[..255][>..]                   = [],
+    runtime:            config::RuntimeConfig            = config::RuntimeConfig { .. },
+    maintenance_html:   u8[..12288]                      = [],
+    sni:                server::SniRegistry              = server::SniRegistry { .. },
+    acme_challenges:    auth::AcmeChallenge[..32]        = [],
+    listeners:          config::ListenerConfig[>..]      = [],
+    sni_passthrough:    config::SniPassthroughRoute[>..] = [],
+    pools:              CoordinatorPool[>..]             = [],
+    routes:             config::RouteConfig[>..]         = [],
+    sni_certs:          SniCertMeta[>..]                 = [],
+    acme_alpn_certs:    AcmeAlpnCertMeta[>..]            = [],
+    sni_cert_arena:     u8[>..]                          = [],
+    sni_key_arena:      u8[>..]                          = [],
 }
 
 // Scrubs sensitive JSON configuration bytes from `cmd`.
@@ -234,9 +250,11 @@ fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
     snap.acme_challenges.clear();
     snap.route_pool_indices.clear();
     snap.listeners.clear();
+    snap.sni_passthrough.clear();
     snap.pools.clear();
     snap.routes.clear();
     snap.sni_certs.clear();
+    snap.acme_alpn_certs.clear();
     snap.sni_cert_arena.clear();
     snap.sni_key_arena.clear();
 }
@@ -253,13 +271,16 @@ fn zeroize_coordinator_state(st: CoordinatorState&) {
     st.config_path.clear();
     st.control = config::ControlConfig { .. };
     st.acme = config::AcmeConfig { .. };
+    st.extra_acme_domains.clear();
     st.runtime = config::RuntimeConfig { .. };
     st.maintenance_html.clear();
     st.acme_challenges.clear();
     st.listeners.clear();
+    st.sni_passthrough.clear();
     st.pools.clear();
     st.routes.clear();
     st.sni_certs.clear();
+    st.acme_alpn_certs.clear();
     st.sni_cert_arena.clear();
     st.sni_key_arena.clear();
 }
@@ -333,6 +354,48 @@ fn resolve_default_listener_cert(
     for &meta in snap.sni_certs {
         if meta.is_default && meta.listener_idx == listener_idx {
             return extract_sni_arena_creds(
+                snap.sni_cert_arena[..], snap.sni_key_arena[..], meta,
+            );
+        }
+    }
+    return server::SniCredentials { .. }, false;
+}
+
+// Extracts validated `(cert_pem, key_pem)` slices for an active ACME `tls-alpn-01` challenge cert.
+//
+// Example:
+//   extract_alpn_arena_creds(cert_arena, key_arena, meta) -> SniCredentials { .. }, true
+fn extract_alpn_arena_creds(
+    cert_arena: const u8[:],
+    key_arena:  const u8[:],
+    meta:       const AcmeAlpnCertMeta&,
+) -> server::SniCredentials, bool {
+    let c_off = meta.cert_off;
+    let c_len = meta.cert_len;
+    let c_end = c_off + c_len;
+    let k_off = meta.key_off;
+    let k_len = meta.key_len;
+    let k_end = k_off + k_len;
+    guard c_off >= 0 && c_len > 0 && c_end >= c_off && c_end <= cert_arena.len &&
+        k_off >= 0 && k_len > 0 && k_end >= k_off && k_end <= key_arena.len else {
+        return server::SniCredentials { .. }, false;
+    }
+    return server::SniCredentials {
+        cert_pem: cert_arena[c_off..c_end],
+        key_pem:  key_arena[k_off..k_end],
+    }, true;
+}
+
+// Resolves an active ACME `tls-alpn-01` challenge certificate and key PEM for `domain`.
+fn resolve_acme_alpn_cert(
+    snap:   const RuntimeSnapshot&,
+    domain: const u8[:],
+) -> server::SniCredentials, bool {
+    let clean = domain.trim_end_byte('.');
+    guard clean.len > 0 else { return server::SniCredentials { .. }, false; }
+    for &meta in snap.acme_alpn_certs {
+        if meta.domain[..].eq_ascii_fold(clean) {
+            return extract_alpn_arena_creds(
                 snap.sni_cert_arena[..], snap.sni_key_arena[..], meta,
             );
         }

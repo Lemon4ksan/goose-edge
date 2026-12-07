@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import state.state;
 import .types;
 
@@ -18,35 +18,43 @@ namespace quic = wing_quic;
 namespace security = wing_security;
 namespace tls = wing_tls;
 
-const MAX_WORKER_CONN_SLOTS:        i32 = 2048;
-const WORKER_EPOLL_BATCH_CAP:       i64 = 256;
-const WORKER_IDLE_UPSTREAM_CAP:     i64 = 512;
-const WORKER_IDLE_UPSTREAM_PEEK_NS: u64 = 50000000;
-const WORKER_UPSTREAM_IDLE_NS:      i64 = 60000000000;
-const CONN_WIRE_IO_CHUNK:           i64 = 8192;
-const CONN_DEFAULT_READ_MS:         u64 = 15000;
-const CONN_DEFAULT_WRITE_MS:        u64 = 15000;
-const CONN_DEFAULT_CONNECT_MS:      u64 = 3000;
-const CONN_DEFAULT_IDLE_MS:         u64 = 60000;
-const CONN_DEFAULT_CLOSE_MS:        u64 = 5000;
-const CONN_MAX_INTERIM_1XX:         u8  = 5;
-const TARGET_INDEX_CAP:             i32 = 16;
-const NS_TO_MS_MULHI_RECIP:         u64 = 0x10C6F7A0B5EE;
-const POLL_TAG_CLIENT:              u64 = 0;
-const POLL_TAG_H1_UPSTREAM:         u64 = 1;
-const POLL_TAG_H2_STREAM_UPSTREAM:  u64 = 2;
-const POLL_TAG_H3:                  u64 = 3;
-const POLL_TAG_POOLED_UPSTREAM:     u64 = 4;
-const POLL_TAG_H3_UPSTREAM_SUB:     u64 = 4;
-const H2_EDGE_MAX_STREAMS_CAP:      u32 = 128;
-const H2_EDGE_INIT_WINDOW_BYTES:    u32 = 65535;
-const MAX_WORKER_ACCESS_LOG_QUEUE:  i64 = 1024;
+const MAX_WORKER_CONN_SLOTS:         i32 = 65536;
+const WORKER_EPOLL_BATCH_CAP:        i64 = 256;
+const WORKER_IDLE_UPSTREAM_CAP:      i64 = 1024;
+const WORKER_IDLE_UPSTREAM_PEEK_NS:  u64 = 50000000;
+const WORKER_UPSTREAM_IDLE_NS:       i64 = 60000000000;
+const CONN_WIRE_IO_CHUNK:            i64 = 65536;
+const CONN_DEFAULT_TLS_HANDSHAKE_MS: u64 = 5000;
+const CONN_DEFAULT_READ_MS:          u64 = 15000;
+const CONN_DEFAULT_WRITE_MS:         u64 = 15000;
+const CONN_DEFAULT_CONNECT_MS:       u64 = 3000;
+const CONN_DEFAULT_IDLE_MS:          u64 = 60000;
+const CONN_DEFAULT_CLOSE_MS:         u64 = 5000;
+const CONN_DEFAULT_MAX_PER_IP:       i32 = 512;
+const WORKER_MEM_SOFT_PCT:           i64 = 80;
+const WORKER_MEM_HARD_PCT:           i64 = 88;
+const WORKER_MEM_CHECK_INTERVAL_NS:  u64 = 10000000;
+const WORKER_MEM_CHECK_ACCEPTS:      i32 = 16;
+const CONN_MAX_INTERIM_1XX:          u8  = 5;
+const TARGET_INDEX_CAP:              i32 = 16;
+const NS_TO_MS_MULHI_RECIP:          u64 = 0x10C6F7A0B5EE;
+const POLL_TAG_CLIENT:               u64 = 0;
+const POLL_TAG_H1_UPSTREAM:          u64 = 1;
+const POLL_TAG_H2_STREAM_UPSTREAM:   u64 = 2;
+const POLL_TAG_H3:                   u64 = 3;
+const POLL_TAG_POOLED_UPSTREAM:      u64 = 4;
+const POLL_TAG_H3_UPSTREAM_SUB:      u64 = 4;
+const H2_EDGE_MAX_STREAMS_CAP:       u32 = 128;
+const H2_EDGE_INIT_WINDOW_BYTES:     u32 = 262144;
+const MAX_WORKER_ACCESS_LOG_QUEUE:   i64 = 1024;
 const PROXY_V2_SIG: const u8[12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
 // High-level lifecycle stage for one multiplexed edge client/upstream pair.
 enum ConnStage {
+    ReadProxyV2,
+    SniPeek,
     TlsHandshake,
     H2Multiplex,
     ReadClientHead,
@@ -106,13 +114,17 @@ enum UpstreamOwnerKind {
     H3Stream,
 }
 
-// Persistent epoll-registered upstream keep-alive TCP socket owned by a worker.
+// Persistent epoll-registered upstream keep-alive TCP/TLS socket owned by a worker.
 struct PooledUpstreamSlot {
     in_use:        bool               = false,
     dead:          bool               = false,
     fd:            i64                = -1,
     host:          u8[..128]          = [],
     port:          u16                = 0,
+    use_tls:       bool               = false,
+    sni_host:      u8[..128]          = [],
+    has_tls:       bool               = false,
+    tls_ep:        tls::TlsEndpoint   = tls::TlsEndpoint { .. },
     idle_since_ns: u64                = 0,
     owner_kind:    UpstreamOwnerKind  = UpstreamOwnerKind.Idle,
     owner_idx:     i32                = -1,
@@ -120,19 +132,37 @@ struct PooledUpstreamSlot {
     interest:      core::PollInterest = core::PollInterest.None,
 }
 
-// Lazily allocated TLS wire staging buffers (only allocated when TLS is active on a side).
+// Lazily allocated TLS wire staging buffers (released on idle and reacquired on first byte).
 struct TlsSideBufs {
-    rx: u8[..16384] = [],
-    tx: u8[..20480] = [],
+    rx: u8[..32768] = [],
+    tx: u8[..69632] = [],
 }
 
-// Lazily allocated HTTP/1.x connection I/O and request-head buffers (released on KeepAliveIdle).
+// Lazily allocated 4 KiB initial request-head / PROXY v2 / SNI peek buffer (slowloris defense).
+struct Head4kBuf {
+    data: u8[..4096] = [],
+}
+
+// Lazily allocated 64 KiB promoted request-head buffer (only allocated when head exceeds 4 KiB).
+struct Head64kBuf {
+    data: u8[..65536] = [],
+}
+
+// Lazily allocated HTTP/1.x connection I/O and request-head buffers (allocated after head complete).
 struct H1ConnBufs {
-    client_rx:   u8[..16384]      = [],
-    client_tx:   u8[..16384]      = [],
-    upstream_rx: u8[..16384]      = [],
-    upstream_tx: u8[..16384]      = [],
+    client_rx:   u8[..65536]      = [],
+    client_tx:   u8[..65536]      = [],
+    upstream_rx: u8[..65536]      = [],
+    upstream_tx: u8[..65536]      = [],
     req_head:    ProxyRequestHead = ProxyRequestHead { .. },
+}
+
+// Open-addressed per-IP active connection counter entry stored in `WorkerRuntime.ip_counts`.
+struct IpConnCountEntry {
+    ip_hash: u64      = 0,
+    ip:      u8[..64] = [],
+    count:   i32      = 0,
+    state:   u8       = 0, // 0 = empty, 1 = occupied, 2 = tombstone
 }
 
 // Lazily allocated 16 KiB stream staging buffer for slow/partial HTTP/2 upstream I/O.
@@ -153,11 +183,14 @@ struct ConnSlot {
     client_fd:                 i64                   = -1,
     upstream_fd:               i64                   = -1,
     upstream_pool_conn_id:     i32                   = -1,
+    head_4k_buf_idx:           i32                   = -1,
+    head_64k_buf_idx:          i32                   = -1,
     h1_buf_idx:                i32                   = -1,
     relay_buf_idx:             i32                   = -1,
     client_tls_buf_idx:        i32                   = -1,
     upstream_tls_buf_idx:      i32                   = -1,
     has_client_tls:            bool                  = false,
+    is_acme_alpn_tls:          bool                  = false,
     client_tls:                tls::TlsEndpoint      = tls::TlsEndpoint { .. },
     client_tls_more_in:        bool                  = false,
     client_tls_wire_pending:   bool                  = false,
@@ -181,6 +214,11 @@ struct ConnSlot {
     client_eof:                bool                  = false,
     upstream_eof:              bool                  = false,
     client_ip:                 u8[..64]              = [],
+    client_ip_hash:            u64                   = 0,
+    ip_counted:                bool                  = false,
+    accepted_ns:               u64                   = 0,
+    last_active_ns:            u64                   = 0,
+    completed_reqs:            u32                   = 0,
     req_mode:                  proxy::StreamBodyMode = proxy::StreamBodyMode.FixedLength,
     resp_mode:                 proxy::StreamBodyMode = proxy::StreamBodyMode.UntilEof,
     req_remaining:             i64                   = 0,
@@ -216,6 +254,13 @@ struct ConnSlot {
     disable_buffering:         bool                  = false,
     max_body_bytes:            i64                   = 0,
     req_body_bytes_relayed:    i64                   = 0,
+    req_body_start_ns:         u64                   = 0,
+    req_body_window_start_ns:  u64                   = 0,
+    req_body_window_bytes:     i64                   = 0,
+    req_body_draining:         bool                  = false,
+    req_body_drained:          i64                   = 0,
+    upstream_write_closed:     bool                  = false,
+    client_linger_closing:     bool                  = false,
     req_start_ns:              u64                   = 0,
     deadline_ns:               u64                   = 0,
     last_resp_status:          i32                   = 0,
@@ -239,7 +284,7 @@ enum H2StreamStage {
 }
 
 struct H2TxSlabData {
-    bytes: u8[4096] = [0; 4096],
+    bytes: u8[16384] = [0; 16384],
 }
 
 struct H2TxSlabMeta {
@@ -317,12 +362,16 @@ struct H2StreamSlot {
     req_content_length:        i64                            = 0,
     max_body_bytes:            i64                            = 0,
     req_body_bytes_relayed:    i64                            = 0,
+    req_body_start_ns:         u64                            = 0,
+    req_body_window_start_ns:  u64                            = 0,
+    req_body_window_bytes:     i64                            = 0,
     req_path:                  u8[..256]                      = [],
     req_start_ns:              u64                            = 0,
     deadline_ns:               u64                            = 0,
     last_resp_status:          i32                            = 0,
     bytes_sent:                u64                            = 0,
     access_logged:             bool                           = false,
+    preferred_encoding:        ResponseEncoding               = ResponseEncoding.Identity,
 }
 
 // Per-listener dual-stack UDP QUIC server state owned by a worker thread.
@@ -444,6 +493,7 @@ struct H3StreamSlot {
     last_resp_status:          i32                            = 0,
     bytes_sent:                u64                            = 0,
     access_logged:             bool                           = false,
+    preferred_encoding:        ResponseEncoding               = ResponseEncoding.Identity,
 }
 
 // Per-worker non-blocking event-loop runtime owning OS epoll fd, connection slots,
@@ -456,6 +506,10 @@ root struct WorkerRuntime {
     epoll_fd:                      i64                            = -1,
     conns:                         ConnSlot[>..]                  = [],
     free_slots:                    i32[>..]                       = [],
+    head_4k_bufs:                  Head4kBuf[>..]                 = [],
+    free_head_4k_bufs:             i32[>..]                       = [],
+    head_64k_bufs:                 Head64kBuf[>..]                = [],
+    free_head_64k_bufs:            i32[>..]                       = [],
     h1_bufs:                       H1ConnBufs[>..]                = [],
     free_h1_bufs:                  i32[>..]                       = [],
     tls_bufs:                      TlsSideBufs[>..]               = [],
@@ -468,7 +522,8 @@ root struct WorkerRuntime {
     next_ready_conns:              i32[>..]                       = [],
     earliest_deadline_ns:          u64                            = 0,
     telem_urgent:                  bool                           = false,
-    io_scratch:                    u8[8192]                       = [0; 8192],
+    io_scratch:                    u8[65536]                      = [0; 65536],
+    tx_wire_scratch:               u8[69632]                      = [0; 69632],
     up_head_scratch:               proxy::UpstreamHeadResult      = proxy::UpstreamHeadResult { .. },
     tmp_hdrs_scratch:              http::HeaderMap                = http::HeaderMap { .. },
     h2_req_head_scratch:           ProxyRequestHead               = ProxyRequestHead { .. },
@@ -492,12 +547,25 @@ root struct WorkerRuntime {
     limiters:                      security::EdgeRateLimiter[>..] = [],
     upstream_trust_store:          tls::TrustAnchorStore          = tls::TrustAnchorStore { .. },
     tls_cfg_scratch:               tls::TlsBackendConfig          = tls::TlsBackendConfig { .. },
+    server_tls_ctxs:               tls::TlsServerCtx[>..]         = [],
+    client_tls_ctx:                tls::TlsClientCtx              = tls::TlsClientCtx { .. },
+    client_tls_ctx_insecure:       bool                           = false,
+    has_client_tls_ctx:            bool                           = false,
+    force_pure_tls:                bool                           = false,
     upstream_insecure_skip_verify: bool                           = false,
     target_active_conns:           i32[16][16]                    = [[0; 16]; 16],
     telem_queue:                   state::TelemetryBatch[>..]     = [],
     access_log_queue:              state::AccessLogEntry[>..]     = [],
     active_conn_count:             i32                            = 0,
     h3_active_conn_count:          i32                            = 0,
+    ip_counts:                     IpConnCountEntry[>..]          = [],
+    ip_counts_used:                i64                            = 0,
+    ip_counts_tombstones:          i64                            = 0,
+    cgroup_mem_max:                i64                            = 0,
+    cached_mem_current:            i64                            = 0,
+    last_mem_check_ns:             u64                            = 0,
+    accepts_since_mem_check:       i32                            = 0,
+    evict_cursor:                  i64                            = 0,
 }
 
 // Returns current worker-local live connection count for `(pool_idx, target_idx)`.

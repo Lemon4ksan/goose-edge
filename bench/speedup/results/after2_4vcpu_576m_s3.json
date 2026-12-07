@@ -1,0 +1,97 @@
+{
+  "meta": {
+    "vcpus": 4,
+    "ncpu": 12,
+    "duration_s": 8,
+    "suites": [
+      "s3"
+    ]
+  },
+  "results": {
+    "s3": {
+      "G-ossl": {
+        "hs_c64": {
+          "ok": 18745,
+          "err": 0,
+          "elapsed_s": 8.006,
+          "hs_per_sec": 2341.38,
+          "cpu_us_per_hs": 1046.9,
+          "peak_rss_mb": 72.63
+        },
+        "hs_c256": {
+          "ok": 18677,
+          "err": 0,
+          "elapsed_s": 8.0101,
+          "hs_per_sec": 2331.68,
+          "cpu_us_per_hs": 1015.79,
+          "peak_rss_mb": 120.48
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-sni": {
+        "hs_c64": {
+          "ok": 19903,
+          "err": 0,
+          "elapsed_s": 8.0095,
+          "hs_per_sec": 2484.92,
+          "cpu_us_per_hs": 965.51,
+          "peak_rss_mb": 76.71
+        },
+        "hs_c256": {
+          "ok": 18326,
+          "err": 0,
+          "elapsed_s": 8.0366,
+          "hs_per_sec": 2280.32,
+          "cpu_us_per_hs": 1049.4,
+          "peak_rss_mb": 117.14
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "G-pure": {
+        "hs_c64": {
+          "ok": 19204,
+          "err": 0,
+          "elapsed_s": 8.0099,
+          "hs_per_sec": 2397.54,
+          "cpu_us_per_hs": 676.13,
+          "peak_rss_mb": 72.8
+        },
+        "hs_c256": {
+          "ok": 16734,
+          "err": 0,
+          "elapsed_s": 8.051,
+          "hs_per_sec": 2078.51,
+          "cpu_us_per_hs": 793.95,
+          "peak_rss_mb": 108.22
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        },
+        "alive_after": true
+      },
+      "nginx": {
+        "hs_c64": {
+          "ok": 19627,
+          "err": 0,
+          "elapsed_s": 8.0096,
+          "hs_per_sec": 2450.45,
+          "cpu_us_per_hs": 1020.57,
+          "peak_rss_mb": 50.17
+        },
+        "resumption": {
+          "resumed": true,
+          "has_session_ticket": true
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,182 @@
+{
+  "meta": {
+    "vcpus": 2,
+    "ncpu": 12,
+    "duration_s": 6,
+    "suites": [
+      "s1_ka1k",
+      "s1_30k",
+      "s1_https",
+      "s7_post",
+      "slow_body",
+      "early_resp"
+    ]
+  },
+  "results": {
+    "throughput": {
+      "G-ossl": {
+        "ka1k_h1": {
+          "rps": 17913.9,
+          "reqs": 107990,
+          "p99_ms": 20.91,
+          "err_total": 0,
+          "cpu_us_per_req": 110.6,
+          "rss_mb": 50.13
+        },
+        "ka1k_h2": {
+          "rps": 30636.5,
+          "reqs": 183819,
+          "ok": 183819,
+          "cpu_us_per_req": 65.17,
+          "rss_mb": 79.24
+        },
+        "get30k_h1": {
+          "rps": 5418.4,
+          "reqs": 32666,
+          "p99_ms": 16.64,
+          "err_total": 0,
+          "cpu_us_per_req": 369.08,
+          "rss_mb": 88.56
+        },
+        "post1m_h1": {
+          "rps": 296.2,
+          "reqs": 1807,
+          "p99_ms": 39.02,
+          "err_total": 0,
+          "cpu_us_per_req": 6782.01,
+          "rss_mb": 90.73
+        },
+        "post1m_h2": {
+          "rps": 184.1,
+          "reqs": 300,
+          "ok": 300,
+          "cpu_us_per_req": 10911.26,
+          "rss_mb": 90.63
+        }
+      },
+      "G-sni": {
+        "ka1k_h1": {
+          "rps": 15808.1,
+          "reqs": 95401,
+          "p99_ms": 36.66,
+          "err_total": 0,
+          "cpu_us_per_req": 123.33,
+          "rss_mb": 71.64
+        },
+        "ka1k_h2": {
+          "rps": 27154.0,
+          "reqs": 162924,
+          "ok": 162924,
+          "cpu_us_per_req": 73.62,
+          "rss_mb": 98.08
+        },
+        "get30k_h1": {
+          "rps": 5675.2,
+          "reqs": 34615,
+          "p99_ms": 15.23,
+          "err_total": 0,
+          "cpu_us_per_req": 352.96,
+          "rss_mb": 111.25
+        },
+        "post1m_h1": {
+          "rps": 238.5,
+          "reqs": 1455,
+          "p99_ms": 49.99,
+          "err_total": 0,
+          "cpu_us_per_req": 8429.14,
+          "rss_mb": 111.52
+        },
+        "post1m_h2": {
+          "rps": 101.9,
+          "reqs": 300,
+          "ok": 300,
+          "cpu_us_per_req": 19690.2,
+          "rss_mb": 111.65
+        }
+      },
+      "nginx": {
+        "ka1k_h1": {
+          "rps": 14921.5,
+          "reqs": 91002,
+          "p99_ms": 8.0,
+          "err_total": 0,
+          "cpu_us_per_req": 133.81,
+          "rss_mb": 30.07
+        },
+        "get30k_h1": {
+          "rps": 9377.1,
+          "reqs": 56457,
+          "p99_ms": 18.02,
+          "err_total": 0,
+          "cpu_us_per_req": 212.82,
+          "rss_mb": 30.31
+        }
+      }
+    },
+    "s1_https": {
+      "G-ossl": {
+        "h1": {
+          "rps": 605.7,
+          "reqs": 3661,
+          "p99_ms": 269.68,
+          "err_total": 3661,
+          "cpu_us_per_req": 3174.18,
+          "rss_mb": 92.45,
+          "new_origin_conn_pct": 6400.0
+        },
+        "h2": {
+          "rps": 145468.3,
+          "reqs": 872810,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 117.42,
+          "new_origin_conn_pct": 0.0
+        }
+      },
+      "G-sni": {
+        "h1": {
+          "rps": 1315.3,
+          "reqs": 7949,
+          "p99_ms": 104.39,
+          "err_total": 7949,
+          "cpu_us_per_req": 1490.65,
+          "rss_mb": 103.62,
+          "new_origin_conn_pct": 4100.0
+        },
+        "h2": {
+          "rps": 133455.0,
+          "reqs": 800730,
+          "ok": 0,
+          "cpu_us_per_req": 0.0,
+          "rss_mb": 129.54,
+          "new_origin_conn_pct": 0.0
+        }
+      }
+    },
+    "slow_body": {
+      "rate_1bps": {
+        "rate_bps": 1,
+        "http_code": 0,
+        "curl_rc": 28,
+        "elapsed_s": 25.09,
+        "aborted_before_limit": false
+      },
+      "rate_2000bps": {
+        "rate_bps": 2000,
+        "http_code": 0,
+        "curl_rc": 28,
+        "elapsed_s": 25.02,
+        "aborted_before_limit": false
+      }
+    },
+    "early_resp": {
+      "ok": false,
+      "curl_rc": 0,
+      "results": [
+        "200:1",
+        "200:1"
+      ],
+      "stderr": ""
+    }
+  }
+}

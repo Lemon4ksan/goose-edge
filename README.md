@@ -15,7 +15,7 @@ x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-squ
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 edge reverse proxy and
 load balancer written in the [Goose programming
 language](https://github.com/aardappel/goose) on top of
-[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.3.0`, requires Goose `v2026.5`).
+[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`main`, requires Goose `v2026.5`).
 
 ## Architecture
 
@@ -102,7 +102,7 @@ python3 bench/vs-vendors/run.py --duration 15 --warmup 3
 
 `goose-edge` can be run as a standalone gateway binary or imported as a Goose
 library package (`edge.goose` + `edge.build`). Tested with Goose `v2026.5` and
-`goose-wing@v0.3.0` on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
+`goose-wing@main` on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
 
 ### 1. Run as a standalone binary
 
@@ -130,7 +130,7 @@ using the same atomic path as `POST /_lb/reload`. On shutdown signals,
 ```goose
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import edge from "github.com/Lemon4ksan/goose-edge@v0.2.0";
 
 fn main() {

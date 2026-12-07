@@ -5,7 +5,7 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -179,10 +179,19 @@ fn test_route_matching_negative(routes: const config::RouteConfig[:]) {
     assert(!router::match_route(strict_routes[..], "other.example.com", "/api", m));
     assert(m.route_idx == -1 && m.pool_idx == -1 && m.rewritten_uri.len == 0);
 
-    // Over-capacity rewritten_uri (> 2048 bytes) fails and resets out_match
-    var huge_uri: u8[..2100] = [];
+    // 3000-byte URI succeeds under raised 8192-byte rewritten_uri limit (Section 5)
+    var mid_uri: u8[..3008] = [];
+    assert(mid_uri.try_push('/'));
+    for _ in 2999 {
+        assert(mid_uri.try_push('a'));
+    }
+    assert(router::match_route(routes, "api.example.com", mid_uri[..], m));
+    assert(m.rewritten_uri.len == 3000);
+
+    // Over-capacity rewritten_uri (> 8192 bytes) fails and resets out_match
+    var huge_uri: u8[..8200] = [];
     assert(huge_uri.try_push('/'));
-    for _ in 2050 {
+    for _ in 8192 {
         assert(huge_uri.try_push('a'));
     }
     assert(router::match_route(routes, "api.example.com", "/api", m));

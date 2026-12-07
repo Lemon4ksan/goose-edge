@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 import .types;
@@ -92,10 +92,10 @@ fn encode_listener_alpn_wire(lcfg: const config::ListenerConfig&, out: u8[..64]&
     return true;
 }
 
-fn append_until_eof_header_line(
+fn append_until_eof_header_line<B>(
     hn:  const u8[:],
     hv:  const u8[:],
-    out: u8[..16384]&,
+    out: B&,
 ) -> bool {
     if hn.eq_ascii_fold("connection") ||
         hn.eq_ascii_fold("transfer-encoding") ||
@@ -106,10 +106,10 @@ fn append_until_eof_header_line(
         out.try_append(hv) && out.try_append("\r\n");
 }
 
-inline fn append_until_eof_preamble(
+inline fn append_until_eof_preamble<B>(
     up_res:  const proxy::UpstreamHeadResult&,
     eff_via: const u8[:],
-    out:     u8[..16384]&,
+    out:     B&,
 ) -> bool {
     guard out.try_append("HTTP/1.1 ") else { return false; };
     guard core::sub_sat_i64(out.cap, out.len) >= 24 else { return false; };
@@ -127,11 +127,11 @@ inline fn append_until_eof_preamble(
     return out.try_append("Via: 1.1 ") && out.try_append(eff_via) && out.try_append("\r\n");
 }
 
-fn serialize_until_eof_head(
+fn serialize_until_eof_head<B>(
     up_res:     const proxy::UpstreamHeadResult&,
     via_name:   const u8[:],
     altsvc_val: const u8[:],
-    out:        u8[..16384]&,
+    out:        B&,
 ) -> bool {
     let eff_via: const u8[:] = if via_name.len > 0 { via_name } else { "goose-edge" };
     guard append_until_eof_preamble(up_res, eff_via, out) else { return false; };
@@ -150,7 +150,7 @@ fn serialize_until_eof_head(
     return out.try_append("\r\n");
 }
 
-inline fn append_h1_status_line_fast(status_code: i32, out: u8[..16384]&) -> bool {
+inline fn append_h1_status_line_fast<B>(status_code: i32, out: B&) -> bool {
     let sl = rfc::status_line_h1(status_code);
     if sl.len > 0 {
         return out.try_append(sl);
@@ -188,14 +188,14 @@ inline fn scan_framed_head_presence(hdrs: const http::HeaderMap&) -> FramedHeadP
     return p;
 }
 
-fn serialize_framed_proxy_head(
+fn serialize_framed_proxy_head<B>(
     up_res:      const proxy::UpstreamHeadResult&,
     req_head:    const dataplane::ProxyRequestHead&,
     eff_via:     const u8[:],
     conn_policy: dataplane::ClientConnPolicy,
     is_empty:    bool,
     altsvc_val:  const u8[:],
-    out:         u8[..16384]&,
+    out:         B&,
 ) -> bool {
     let is_head = req_head.method[..].eq_ascii_fold("HEAD");
     let emit_chunked = up_res.is_chunked && !is_head && !is_empty;
@@ -254,12 +254,12 @@ fn serialize_framed_proxy_head(
 //
 // Example:
 //   up_res (200 OK, is_chunked = true) -> writes HTTP/1.1 head ending with \r\n\r\n
-fn serialize_proxy_response_head(
+fn serialize_proxy_response_head<B>(
     up_res:     const proxy::UpstreamHeadResult&,
     req_head:   const dataplane::ProxyRequestHead&,
     via_name:   const u8[:],
     client_ka:  bool,
-    out:        u8[..16384]&,
+    out:        B&,
     altsvc_val: const u8[:] = "",
 ) -> bool {
     let saved_len = out.len;
@@ -321,9 +321,9 @@ fn flush_raw_wire_buf<B>(fd: i64, wire_buf: B&) -> bool {
     return true;
 }
 
-fn drain_tls_to_wire_buf(
+fn drain_tls_to_wire_buf<W>(
     ep:           tls::TlsEndpoint&,
-    wire_buf:     u8[..20480]&,
+    wire_buf:     W&,
     scratch:      u8[:],
     wire_pending: bool&,
 ) -> bool {
@@ -360,7 +360,7 @@ fn is_tls_rx_recoverable(st: tls::TlsBackendStatus) -> bool {
         st == tls::TlsBackendStatus.WantWrite;
 }
 
-fn flush_plain_side_tx(fd: i64, buf: u8[..16384]&) -> bool {
+fn flush_plain_side_tx<B>(fd: i64, buf: B&) -> bool {
     for _ in 4 {
         if buf.len == 0 {
             return true;
@@ -372,11 +372,35 @@ fn flush_plain_side_tx(fd: i64, buf: u8[..16384]&) -> bool {
     return true;
 }
 
-fn flush_tls_side_tx(
+fn coalesce_tls_app_tx<B, W>(
+    ep:           tls::TlsEndpoint&,
+    app_tx:       B&,
+    tls_tx:       W&,
+    wire_pending: bool&,
+    scratch:      u8[:],
+) -> bool {
+    guard app_tx.len > 0 && tls::tls_endpoint_is_established(ep) else { return true; }
+    for _ in 4 {
+        guard app_tx.len > 0 && (tls_tx.cap - tls_tx.len) >= 17000 else { break; }
+        let wn, wst = tls::tls_endpoint_write_app(ep, app_tx[..]);
+        if wn > 0 {
+            app_tx.compact_wire_buffer(wn);
+            wire_pending = true;
+        }
+        guard is_tls_rx_recoverable(wst) else { return false; }
+        if wire_pending {
+            guard drain_tls_to_wire_buf(ep, tls_tx, scratch, wire_pending) else { return false; }
+        }
+        if wn == 0 { break; }
+    }
+    return true;
+}
+
+fn flush_tls_side_tx<B, W>(
     fd:           i64,
     ep:           tls::TlsEndpoint&,
-    app_tx:       u8[..16384]&,
-    tls_tx:       u8[..20480]&,
+    app_tx:       B&,
+    tls_tx:       W&,
     wire_pending: bool&,
     scratch:      u8[:],
 ) -> bool {
@@ -384,13 +408,8 @@ fn flush_tls_side_tx(
         return true;
     }
     for _ in 4 {
-        if app_tx.len > 0 && tls::tls_endpoint_is_established(ep) {
-            let wn, wst = tls::tls_endpoint_write_app(ep, app_tx[..]);
-            if wn > 0 {
-                app_tx.compact_wire_buffer(wn);
-                wire_pending = true;
-            }
-            guard is_tls_rx_recoverable(wst) else { return false; };
+        guard coalesce_tls_app_tx(ep, app_tx, tls_tx, wire_pending, scratch) else {
+            return false;
         }
         if wire_pending {
             guard drain_tls_to_wire_buf(ep, tls_tx, scratch, wire_pending) else { return false; };
@@ -408,7 +427,7 @@ fn flush_tls_side_tx(
 
 fn flush_upstream_tls_handshake_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 && slot.has_upstream_tls else { return true; };
-    let ti = slot.upstream_tls_buf_idx as i64;
+    let ti = ensure_and_get_upstream_tls_idx(w, slot);
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; };
     let tbuf .= w.tls_bufs[ti];
     if slot.upstream_tls_wire_pending {
@@ -421,12 +440,16 @@ fn flush_upstream_tls_handshake_tx(w: dataplane::WorkerRuntime&, slot: dataplane
     return flush_raw_wire_buf(slot.upstream_fd, tbuf.tx);
 }
 
-fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
-    let bi = slot.h1_buf_idx as i64;
-    if !slot.has_client_tls {
-        guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
-        return flush_plain_side_tx(slot.client_fd, w.h1_bufs[bi].client_tx);
+fn flush_client_tls_tx(
+    w:    dataplane::WorkerRuntime&,
+    slot: dataplane::ConnSlot&,
+    bi:   i64,
+) -> bool {
+    let has_app = bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_tx.len > 0;
+    if !has_app && slot.client_tls_buf_idx < 0 && !slot.client_tls_wire_pending {
+        return true;
     }
+    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     let ttx .= w.tls_bufs[ti].tx;
@@ -444,30 +467,49 @@ fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> 
     return flush_raw_wire_buf(slot.client_fd, ttx);
 }
 
+fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if slot.has_client_tls {
+        return flush_client_tls_tx(w, slot, bi);
+    }
+    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
+    return flush_plain_side_tx(slot.client_fd, w.h1_bufs[bi].client_tx);
+}
+
+fn flush_upstream_tls_tx<B>(
+    w:      dataplane::WorkerRuntime&,
+    slot:   dataplane::ConnSlot&,
+    app_tx: B&,
+) -> bool {
+    if app_tx.len == 0 && slot.upstream_tls_buf_idx < 0 && !slot.upstream_tls_wire_pending {
+        return true;
+    }
+    let ti = ensure_and_get_upstream_tls_idx(w, slot);
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    return flush_tls_side_tx(
+        slot.upstream_fd, slot.upstream_tls, app_tx,
+        w.tls_bufs[ti].tx, slot.upstream_tls_wire_pending, w.io_scratch[..],
+    );
+}
+
 fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 else { return true; };
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
     let app_tx .= w.h1_bufs[bi].upstream_tx;
     let prev_len = app_tx.len;
-    if !slot.has_upstream_tls {
-        let ok = flush_plain_side_tx(slot.upstream_fd, app_tx);
-        if app_tx.len < prev_len { slot.upstream_wrote_any = true; }
-        return ok;
-    }
-    let ti = slot.upstream_tls_buf_idx as i64;
-    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    let ok = flush_tls_side_tx(
-        slot.upstream_fd, slot.upstream_tls, app_tx,
-        w.tls_bufs[ti].tx, slot.upstream_tls_wire_pending, w.io_scratch[..],
-    );
+    let ok = if slot.has_upstream_tls {
+        flush_upstream_tls_tx(w, slot, app_tx)
+    } else {
+        flush_plain_side_tx(slot.upstream_fd, app_tx)
+    };
     if app_tx.len < prev_len { slot.upstream_wrote_any = true; }
     return ok;
 }
 
-fn pump_plain_side_rx(
+fn pump_plain_side_rx<B>(
     fd:       i64,
-    app_rx:   u8[..16384]&,
+    app_rx:   B&,
     eof_flag: bool&,
     scratch:  u8[:],
 ) -> bool {
@@ -489,9 +531,9 @@ fn pump_plain_side_rx(
     return n == -2;
 }
 
-fn read_tls_app_into_rx(
+fn read_tls_app_into_rx<B>(
     ep:       tls::TlsEndpoint&,
-    app_rx:   u8[..16384]&,
+    app_rx:   B&,
     eof_flag: bool&,
     more_in:  bool&,
     scratch:  u8[:],
@@ -527,10 +569,10 @@ fn read_tls_app_into_rx(
     return true;
 }
 
-fn pump_tls_feed_loop(
+fn pump_tls_feed_loop<R>(
     fd:           i64,
     ep:           tls::TlsEndpoint&,
-    tls_rx:       u8[..16384]&,
+    tls_rx:       R&,
     eof_flag:     bool&,
     out_stalled:  bool&,
     wire_pending: bool&,
@@ -561,12 +603,12 @@ fn pump_tls_feed_loop(
     return true;
 }
 
-fn pump_tls_established_rx(
+fn pump_tls_established_rx<B, R, W>(
     fd:           i64,
     ep:           tls::TlsEndpoint&,
-    app_rx:       u8[..16384]&,
-    tls_rx:       u8[..16384]&,
-    tls_tx:       u8[..20480]&,
+    app_rx:       B&,
+    tls_rx:       R&,
+    tls_tx:       W&,
     eof_flag:     bool&,
     feed_stalled: bool&,
     more_in:      bool&,
@@ -602,12 +644,12 @@ fn pump_tls_established_rx(
     return true;
 }
 
-fn pump_tls_side_rx(
+fn pump_tls_side_rx<B, R, W>(
     fd:           i64,
     ep:           tls::TlsEndpoint&,
-    app_rx:       u8[..16384]&,
-    tls_rx:       u8[..16384]&,
-    tls_tx:       u8[..20480]&,
+    app_rx:       B&,
+    tls_rx:       R&,
+    tls_tx:       W&,
     eof_flag:     bool&,
     more_in:      bool&,
     wire_pending: bool&,
@@ -629,20 +671,68 @@ fn pump_tls_side_rx(
     );
 }
 
+fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard slot.has_client_tls else { return true; }
+    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let tbuf .= w.tls_bufs[ti];
+    var feed_stalled = false;
+    guard pump_tls_feed_loop(
+        slot.client_fd, slot.client_tls, tbuf.rx,
+        slot.client_eof, feed_stalled, slot.client_tls_wire_pending, w.io_scratch[..],
+    ) else {
+        return false;
+    }
+    if slot.client_tls_wire_pending {
+        guard drain_tls_to_wire_buf(
+            slot.client_tls, tbuf.tx, w.io_scratch[..], slot.client_tls_wire_pending,
+        ) else {
+            return false;
+        }
+    }
+    slot.client_tls_more_in = tbuf.rx.len > 0 && !feed_stalled;
+    return true;
+}
+
+fn pump_client_into_buf<B>(
+    w:      dataplane::WorkerRuntime&,
+    slot:   dataplane::ConnSlot&,
+    app_rx: B&,
+) -> bool {
+    if !slot.has_client_tls {
+        return pump_plain_side_rx(slot.client_fd, app_rx, slot.client_eof, w.io_scratch[..]);
+    }
+    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    return pump_tls_side_rx(
+        slot.client_fd, slot.client_tls, app_rx,
+        w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.client_eof,
+        slot.client_tls_more_in, slot.client_tls_wire_pending, w.io_scratch[..],
+    );
+}
+
+fn pump_client_head_or_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len {
+        return pump_client_into_buf(w, slot, w.h1_bufs[bi].client_rx);
+    }
+    let b64 = slot.head_64k_buf_idx as i64;
+    if b64 >= 0 && b64 < w.head_64k_bufs.len {
+        return pump_client_into_buf(w, slot, w.head_64k_bufs[b64].data);
+    }
+    guard ensure_conn_head_4k_buf(w, slot) else { return false; }
+    let b4 = slot.head_4k_buf_idx as i64;
+    guard b4 >= 0 && b4 < w.head_4k_bufs.len else { return false; }
+    return pump_client_into_buf(w, slot, w.head_4k_bufs[b4].data);
+}
+
 fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
-    if !slot.has_client_tls {
-        return pump_plain_side_rx(slot.client_fd, w.h1_bufs[bi].client_rx, slot.client_eof, w.io_scratch[..]);
-    }
-    let ti = slot.client_tls_buf_idx as i64;
-    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    return pump_tls_side_rx(
-        slot.client_fd, slot.client_tls, w.h1_bufs[bi].client_rx,
-        w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.client_eof,
-        slot.client_tls_more_in, slot.client_tls_wire_pending, w.io_scratch[..],
-    );
+    return pump_client_into_buf(w, slot, w.h1_bufs[bi].client_rx);
 }
 
 fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
@@ -653,8 +743,8 @@ fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) ->
     if !slot.has_upstream_tls {
         return pump_plain_side_rx(slot.upstream_fd, w.h1_bufs[bi].upstream_rx, slot.upstream_eof, w.io_scratch[..]);
     }
-    let ti = slot.upstream_tls_buf_idx as i64;
-    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let ti = ensure_and_get_upstream_tls_idx(w, slot);
+    guard ti >= 0 && ti < w.tls_bufs.len && bi < w.h1_bufs.len else { return false; }
     return pump_tls_side_rx(
         slot.upstream_fd, slot.upstream_tls, w.h1_bufs[bi].upstream_rx,
         w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.upstream_eof,
@@ -680,6 +770,161 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     }
 }
 
+fn release_worker_tls_ctxs(w: dataplane::WorkerRuntime&) {
+    for &ctx in w.server_tls_ctxs {
+        if !ctx.closed && ctx.native_id > 0 {
+            tls::tls_server_ctx_close(ctx);
+        }
+    }
+    w.server_tls_ctxs.clear();
+    if w.has_client_tls_ctx {
+        tls::tls_client_ctx_close(w.client_tls_ctx);
+        w.client_tls_ctx = tls::TlsClientCtx { .. };
+        w.has_client_tls_ctx = false;
+    }
+}
+
+fn load_listener_sni_and_acme_certs(
+    ctx:          const tls::TlsServerCtx&,
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+    has_default:  bool&,
+) -> bool {
+    var loaded_any = has_default;
+    for &meta in snap.sni_certs {
+        if meta.is_default || meta.domain.len == 0 { continue; }
+        if meta.listener_idx >= 0 && meta.listener_idx != listener_idx { continue; }
+        let creds, ok = state::extract_sni_arena_creds(
+            snap.sni_cert_arena[..], snap.sni_key_arena[..], meta,
+        );
+        if !ok { continue; }
+        let st = tls::tls_server_ctx_add_sni_cert_pem(ctx, meta.domain[..], creds.cert_pem, creds.key_pem);
+        if st == tls::TlsBackendStatus.Ok {
+            loaded_any = true;
+            if !has_default &&
+                tls::tls_server_ctx_set_default_cert_pem(ctx, creds.cert_pem, creds.key_pem) ==
+                tls::TlsBackendStatus.Ok {
+                has_default = true;
+            }
+        }
+    }
+    for &ameta in snap.acme_alpn_certs {
+        let acreds, ok_a = state::extract_alpn_arena_creds(
+            snap.sni_cert_arena[..], snap.sni_key_arena[..], ameta,
+        );
+        if !ok_a { continue; }
+        if tls::tls_server_ctx_set_acme_cert_pem(ctx, ameta.domain[..], acreds.cert_pem, acreds.key_pem) ==
+            tls::TlsBackendStatus.Ok {
+            loaded_any = true;
+        }
+    }
+    return loaded_any;
+}
+
+fn build_listener_openssl_server_ctx(
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+) -> tls::TlsServerCtx, bool {
+    let li = listener_idx as i64;
+    guard li >= 0 && li < snap.listeners.len else {
+        return tls::TlsServerCtx { closed: true, .. }, false;
+    }
+    let lcfg .= snap.listeners[li];
+    guard lcfg.protocol == config::ListenerProtocol.Https else {
+        return tls::TlsServerCtx { closed: true, .. }, false;
+    }
+    var cfg = tls::TlsServerCtxConfig {
+        min_version:            lcfg.tls_min_version,
+        require_alpn_match:     true,
+        enable_session_tickets: true,
+        enable_pq_hybrid:       lcfg.tls_enable_mlkem,
+        ..
+    };
+    guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
+        return tls::TlsServerCtx { closed: true, .. }, false;
+    }
+    let def_creds, has_def_arena = state::resolve_default_listener_cert(snap, listener_idx);
+    var has_default = false;
+    if !has_def_arena && lcfg.tls.cert_file.len > 0 && lcfg.tls.key_file.len > 0 &&
+        file_exists(lcfg.tls.cert_file[..]) && file_exists(lcfg.tls.key_file[..]) {
+        if cfg.cert_pem_file.try_set(lcfg.tls.cert_file[..]) &&
+            cfg.key_pem_file.try_set(lcfg.tls.key_file[..]) {
+            has_default = true;
+        }
+    }
+    var ctx, st = tls::tls_server_ctx_create(cfg);
+    guard st == tls::TlsBackendStatus.Ok else {
+        return tls::TlsServerCtx { closed: true, .. }, false;
+    }
+    if has_def_arena {
+        if tls::tls_server_ctx_set_default_cert_pem(ctx, def_creds.cert_pem, def_creds.key_pem) ==
+            tls::TlsBackendStatus.Ok {
+            has_default = true;
+        }
+    }
+    let loaded_any = load_listener_sni_and_acme_certs(ctx, snap, listener_idx, has_default);
+    guard loaded_any && has_default else {
+        tls::tls_server_ctx_close(ctx);
+        return tls::TlsServerCtx { closed: true, .. }, false;
+    }
+    return ctx, true;
+}
+
+fn reconcile_worker_server_tls_ctxs(
+    w:    dataplane::WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+) {
+    for &ctx in w.server_tls_ctxs {
+        if !ctx.closed && ctx.native_id > 0 {
+            tls::tls_server_ctx_close(ctx);
+        }
+    }
+    w.server_tls_ctxs.clear();
+    guard !w.force_pure_tls && tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) else {
+        return;
+    }
+    for li in snap.listeners.len {
+        let ctx, _ = build_listener_openssl_server_ctx(snap, li as i32);
+        w.server_tls_ctxs.push(ctx);
+    }
+}
+
+fn ensure_worker_client_tls_ctx(w: dataplane::WorkerRuntime&) -> bool {
+    if w.has_client_tls_ctx && !w.client_tls_ctx.closed &&
+        w.client_tls_ctx.native_id > 0 &&
+        w.client_tls_ctx_insecure == w.upstream_insecure_skip_verify {
+        return true;
+    }
+    if w.has_client_tls_ctx {
+        tls::tls_client_ctx_close(w.client_tls_ctx);
+        w.client_tls_ctx = tls::TlsClientCtx { .. };
+        w.has_client_tls_ctx = false;
+    }
+    var cfg = tls::TlsClientCtxConfig {
+        min_version:          tls::TlsMinVersion.Tls12,
+        insecure_skip_verify: w.upstream_insecure_skip_verify,
+        use_system_roots:     !w.upstream_insecure_skip_verify,
+        enable_session_cache: true,
+        ..
+    };
+    guard cfg.alpn_wire.try_set("\x08http/1.1") else { return false; }
+    let ctx, st = tls::tls_client_ctx_create(cfg);
+    guard st == tls::TlsBackendStatus.Ok else { return false; }
+    w.client_tls_ctx = ctx;
+    w.client_tls_ctx_insecure = w.upstream_insecure_skip_verify;
+    w.has_client_tls_ctx = true;
+    return true;
+}
+
+fn worker_has_openssl_server_ctx(
+    w:            const dataplane::WorkerRuntime&,
+    listener_idx: i32,
+) -> bool {
+    let li = listener_idx as i64;
+    return !w.force_pure_tls && li >= 0 && li < w.server_tls_ctxs.len &&
+        !w.server_tls_ctxs[li].closed && w.server_tls_ctxs[li].native_id > 0;
+}
+
 fn open_server_tls_for_slot(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
@@ -689,30 +934,26 @@ fn open_server_tls_for_slot(
     guard li >= 0 && li < snap.listeners.len else {
         return tls::TlsEndpoint { .. }, false;
     }
-    let lcfg .= snap.listeners[li];
-    let cfg .= w.tls_cfg_scratch;
-    if lcfg.sni_certs.len == 0 && !lcfg.acme_enabled && snap.sni.count == 0 &&
-        lcfg.tls.cert_file.len > 0 && lcfg.tls.key_file.len > 0 &&
-        file_exists(lcfg.tls.cert_file[..]) && file_exists(lcfg.tls.key_file[..]) &&
+    if !w.force_pure_tls && w.server_tls_ctxs.len != snap.listeners.len &&
         tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
-        reset_worker_tls_cfg_scratch(cfg);
-        cfg.kind = tls::TlsBackendKind.SystemOpenSsl;
-        cfg.is_server = true;
-        cfg.require_alpn_match = true;
-        cfg.enable_session_tickets = true;
-        if cfg.cert_pem_file.try_set(lcfg.tls.cert_file[..]) &&
-            cfg.key_pem_file.try_set(lcfg.tls.key_file[..]) &&
-            encode_listener_alpn_wire(lcfg, cfg.alpn_wire) {
-            let nep, nst = tls::tls_endpoint_open(cfg);
-            if nst == tls::TlsBackendStatus.Ok {
-                return nep, true;
-            }
+        reconcile_worker_server_tls_ctxs(w, snap);
+    }
+    if worker_has_openssl_server_ctx(w, listener_idx) && li < w.server_tls_ctxs.len {
+        let nep, nst = tls::tls_server_ctx_open_endpoint(w.server_tls_ctxs[li]);
+        if nst == tls::TlsBackendStatus.Ok {
+            return nep, true;
         }
     }
+    guard li < snap.listeners.len else { return tls::TlsEndpoint { .. }, false; }
+    let lcfg .= snap.listeners[li];
+    let cfg .= w.tls_cfg_scratch;
     reset_worker_tls_cfg_scratch(cfg);
+    cfg.min_version = lcfg.tls_min_version;
+    cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem;
     cfg.is_server = true;
     cfg.defer_sni_credentials = true;
     cfg.require_alpn_match = true;
+    cfg.enable_session_tickets = true;
     guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
         return tls::TlsEndpoint { .. }, false;
     }
@@ -720,12 +961,36 @@ fn open_server_tls_for_slot(
     return ep, st == tls::TlsBackendStatus.Ok;
 }
 
-fn open_client_tls_for_target(
-    w:      dataplane::WorkerRuntime&,
-    target: const proxy::UpstreamTarget&,
-) -> tls::TlsEndpoint, bool {
+fn open_acme_alpn_tls_for_slot(w: dataplane::WorkerRuntime&) -> tls::TlsEndpoint, bool {
     let cfg .= w.tls_cfg_scratch;
     reset_worker_tls_cfg_scratch(cfg);
+    cfg.is_server = true;
+    cfg.defer_sni_credentials = true;
+    cfg.require_alpn_match = true;
+    guard cfg.alpn_wire.try_set("\x0aacme-tls/1") else {
+        return tls::TlsEndpoint { .. }, false;
+    }
+    let ep, st = tls::tls_endpoint_open(cfg);
+    return ep, st == tls::TlsBackendStatus.Ok;
+}
+
+fn try_open_openssl_client_for_target(
+    w:   dataplane::WorkerRuntime&,
+    sni: const u8[:],
+) -> tls::TlsEndpoint, bool {
+    guard !w.force_pure_tls && w.upstream_trust_store.anchors.len == 0 &&
+        tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) &&
+        ensure_worker_client_tls_ctx(w) else {
+        return tls::TlsEndpoint { .. }, false;
+    }
+    let nep, nst = tls::tls_client_ctx_open_endpoint(w.client_tls_ctx, sni, "\x08http/1.1");
+    return nep, nst == tls::TlsBackendStatus.Ok;
+}
+
+fn configure_pure_client_tls_trust(
+    w:   const dataplane::WorkerRuntime&,
+    cfg: tls::TlsBackendConfig&,
+) {
     if w.upstream_trust_store.anchors.len > 0 {
         cfg.trust_store = w.upstream_trust_store;
     } else if w.upstream_insecure_skip_verify {
@@ -733,7 +998,18 @@ fn open_client_tls_for_target(
     } else {
         cfg.use_system_roots = true;
     }
+}
+
+fn open_client_tls_for_target(
+    w:      dataplane::WorkerRuntime&,
+    target: const proxy::UpstreamTarget&,
+) -> tls::TlsEndpoint, bool {
     let sni = if target.sni_host.len > 0 { target.sni_host[..] } else { target.host[..] };
+    let nep, nok = try_open_openssl_client_for_target(w, sni);
+    if nok { return nep, true; }
+    let cfg .= w.tls_cfg_scratch;
+    reset_worker_tls_cfg_scratch(cfg);
+    configure_pure_client_tls_trust(w, cfg);
     guard cfg.server_name.try_set(sni) else { return tls::TlsEndpoint { .. }, false; };
     guard cfg.alpn_wire.try_set("\x08http/1.1") else { return tls::TlsEndpoint { .. }, false; };
     let ep, st = tls::tls_endpoint_open(cfg);
@@ -775,7 +1051,9 @@ fn slot_has_upstream_tx_pending(
 }
 
 inline fn stage_pumps_client_rx(stage: dataplane::ConnStage) -> bool {
-    return stage == dataplane::ConnStage.TlsHandshake ||
+    return stage == dataplane::ConnStage.ReadProxyV2 ||
+        stage == dataplane::ConnStage.SniPeek ||
+        stage == dataplane::ConnStage.TlsHandshake ||
         stage == dataplane::ConnStage.ReadClientHead ||
         stage == dataplane::ConnStage.RelayBody ||
         stage == dataplane::ConnStage.WsTunnel ||
@@ -815,11 +1093,7 @@ fn slot_tls_has_pending_local_work(
         } else {
             dataplane::TlsRxPumpPolicy.PumpRxSkipped
         };
-        let c_room = if bi >= 0 && bi < w.h1_bufs.len {
-            w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap
-        } else {
-            true
-        };
+        let c_room = slot_client_rx_has_room(w, slot);
         if tls_side_has_pending_local_work(TlsLocalWorkProbe {
             app_rx_has_room: c_room,
             tls_tx_len:      tls_side_tx_len(w, slot.client_tls_buf_idx),
@@ -904,7 +1178,7 @@ fn relay_buffers_have_local_work(
     return r_done && u2c_empty && !c_pending;
 }
 
-inline fn try_push_be_u16(out: u8[..16384]&, val: u16) -> bool {
+inline fn try_push_be_u16<B>(out: B&, val: u16) -> bool {
     return out.try_push(((val >> 8) & 0xFF) as u8) && out.try_push((val & 0xFF) as u8);
 }
 

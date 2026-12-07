@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import state.state;
 import .types;
@@ -336,16 +336,11 @@ fn begin_fresh_stream_dial_common<S>(
         w, target, owner_kind, owner_idx, now_ns,
     );
     if pool_hit {
-        stream.upstream_fd = pooled_fd;
-        stream.upstream_pool_conn_id = pooled_cid;
-        let ui = pooled_cid as i64;
-        if ui >= 0 && ui < w.up_conns.len {
-            stream.upstream_registered = w.up_conns[ui].registered;
-            stream.upstream_interest = w.up_conns[ui].interest;
+        if dataplane_internal::attach_pooled_upstream_to_slot(w, stream, pooled_fd, pooled_cid) {
+            stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
+            stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
+            return StreamDialOutcome.PoolHit;
         }
-        stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
-        return StreamDialOutcome.PoolHit;
     }
     var cstate: i32 = 0;
     let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
@@ -504,7 +499,7 @@ fn apply_stream_resp_body_framing_common<S>(
     if meta.is_sse || meta.accel.disable_buffering {
         stream.disable_buffering = true;
     }
-    let ka_ok = meta.keep_alive && !stream.upstream_use_tls && !stream.indices_orphaned;
+    let ka_ok = meta.keep_alive && !stream.indices_orphaned;
     if is_empty {
         stream.resp_is_chunked = false;
         rel.resp_mode = proxy::StreamBodyMode.FixedLength;
@@ -551,8 +546,6 @@ fn stream_can_pool_upstream_flags<S>(
 ) -> bool {
     return stream.upstream_keep_alive
         && !stream.indices_orphaned
-        && !stream.has_upstream_tls
-        && !stream.upstream_use_tls
         && stream.req_end_seen
         && flags.req_body_empty
         && flags.req_done
@@ -565,4 +558,188 @@ fn stream_can_pool_upstream_flags<S>(
         && dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) == 0
         && dataplane_internal::tls_side_rx_len(w, stream.upstream_tls_buf_idx) == 0
         && flags.rings_empty;
+}
+
+// ---- Inbound HAProxy PROXY Protocol v2 & ClientHello Peek Helpers ---------
+
+const PROXY_V2_FIXED_HDR_LEN: i64 = 16;
+const PROXY_V2_VER_MASK:      u8  = 0xF0;
+const PROXY_V2_VER_2:         u8  = 0x20;
+const PROXY_V2_CMD_MASK:      u8  = 0x0F;
+const PROXY_V2_CMD_LOCAL:     u8  = 0x00;
+const PROXY_V2_CMD_PROXY:     u8  = 0x01;
+const PROXY_V2_FAM_MASK:      u8  = 0xF0;
+const PROXY_V2_FAM_UNSPEC:    u8  = 0x00;
+const PROXY_V2_FAM_INET:      u8  = 0x10;
+const PROXY_V2_FAM_INET6:     u8  = 0x20;
+const PROXY_V2_FAM_UNIX:      u8  = 0x30;
+const PROXY_V2_PROTO_MASK:    u8  = 0x0F;
+const PROXY_V2_PROTO_UNSPEC:  u8  = 0x00;
+const PROXY_V2_PROTO_STREAM:  u8  = 0x01;
+const PROXY_V2_PROTO_DGRAM:   u8  = 0x02;
+const PROXY_V2_IPV4_ADDR_LEN: i64 = 12;
+const PROXY_V2_IPV6_ADDR_LEN: i64 = 36;
+const PROXY_V2_UNIX_ADDR_LEN: i64 = 216;
+
+const TLS_RECORD_HDR_LEN:     i64 = 5;
+const TLS_CONTENT_HANDSHAKE:  u8  = 0x16;   // RFC 8446 Section 5.1: Record Layer
+const TLS_HANDSHAKE_CH:       u8  = 0x01;   // RFC 8446 Section 4.1.2: Client Hello
+const TLS_EXT_SERVER_NAME:    u16 = 0x0000; // RFC 6066 Section 3: Server Name Indication
+const TLS_EXT_ALPN:           u16 = 0x0010; // RFC 7301 Section 3.1: ALPN Extension
+const TLS_SNI_HOST_NAME_TYPE: u8  = 0x00;
+const TLS_MAX_PLAINTEXT_REC:  i64 = 16384;
+
+fn validate_proxy_v2_tlvs(tlvs: const u8[:]) -> bool {
+    var c = core::cursor_from(tlvs);
+    while c.buf.len > 0 {
+        let _, ok_t = c.read_u8();
+        let _, ok_v = c.read_u16_prefixed();
+        guard ok_t && ok_v else { return false; }
+    }
+    return true;
+}
+
+// Decodes a 12-byte IPv4 PROXY v2 address block (`src4 || dst4 || sport || dport`) into `out`.
+//
+// Example:
+//   payload = [203, 0, 113, 10, 127, 0, 0, 1, 0xD4, 0x31, 0x01, 0xBB]
+//   returns: (12, true), out.src_ip = "203.0.113.10", out.dst_port = 443
+fn parse_proxy_v2_ipv4_addrs(
+    payload: const u8[:],
+    out:     dataplane::ProxyV2Header&,
+) -> i64, bool {
+    guard payload.len >= PROXY_V2_IPV4_ADDR_LEN else { return 0, false; }
+    var src = core::IpAddr { family: core::IpFamily.V4, .. };
+    var dst = core::IpAddr { family: core::IpFamily.V4, .. };
+    for i in 4 {
+        src.bytes[i] = payload[i];
+        dst.bytes[i] = payload[4 + i];
+    }
+    guard core::format_ip_addr(src, out.src_ip) &&
+        core::format_ip_addr(dst, out.dst_ip) else {
+        return 0, false;
+    }
+    out.src_port = core::read_be_u16(payload, 8);
+    out.dst_port = core::read_be_u16(payload, 10);
+    out.has_addr = true;
+    return PROXY_V2_IPV4_ADDR_LEN, true;
+}
+
+// Decodes a 36-byte IPv6 PROXY v2 address block (`src16 || dst16 || sport || dport`) into `out`.
+//
+// Example:
+//   payload = <36-byte IPv6 src/dst + ports> -> returns (36, true), out.has_addr = true
+fn parse_proxy_v2_ipv6_addrs(
+    payload: const u8[:],
+    out:     dataplane::ProxyV2Header&,
+) -> i64, bool {
+    guard payload.len >= PROXY_V2_IPV6_ADDR_LEN else { return 0, false; }
+    var src = core::IpAddr { family: core::IpFamily.V6, .. };
+    var dst = core::IpAddr { family: core::IpFamily.V6, .. };
+    for i in 16 {
+        src.bytes[i] = payload[i];
+        dst.bytes[i] = payload[16 + i];
+    }
+    guard core::format_ip_addr(src, out.src_ip) &&
+        core::format_ip_addr(dst, out.dst_ip) else {
+        return 0, false;
+    }
+    out.src_port = core::read_be_u16(payload, 32);
+    out.dst_port = core::read_be_u16(payload, 34);
+    out.has_addr = true;
+    return PROXY_V2_IPV6_ADDR_LEN, true;
+}
+
+inline fn is_valid_proxy_v2_fam_proto(fam: u8, proto: u8) -> bool {
+    if fam == PROXY_V2_FAM_UNSPEC { return proto == PROXY_V2_PROTO_UNSPEC; }
+    let valid_fam = fam == PROXY_V2_FAM_INET ||
+        fam == PROXY_V2_FAM_INET6 ||
+        fam == PROXY_V2_FAM_UNIX;
+    let valid_proto = proto == PROXY_V2_PROTO_STREAM || proto == PROXY_V2_PROTO_DGRAM;
+    return valid_fam && valid_proto;
+}
+
+// Locates the TLS ClientHello extensions slice inside a raw TLS record without copying.
+// Returns `(exts_slice, ok, need_more)`.
+//
+// Example:
+//   raw = <TLS ClientHello record bytes>
+//   returns: (extensions_bytes, true, false)
+fn locate_client_hello_extensions(raw: const u8[:]) -> const u8[:], bool, bool {
+    guard raw.len >= TLS_RECORD_HDR_LEN else { return raw[..0], false, true; }
+    guard raw[0] == TLS_CONTENT_HANDSHAKE && raw[1] == 0x03 && raw[2] <= 0x04 else {
+        return raw[..0], false, false;
+    }
+    let rec_len = core::read_be_u16(raw, 3) as i64;
+    guard rec_len >= 4 && rec_len <= TLS_MAX_PLAINTEXT_REC else {
+        return raw[..0], false, false;
+    }
+    if raw.len < TLS_RECORD_HDR_LEN + rec_len {
+        if raw.len > TLS_RECORD_HDR_LEN && raw[TLS_RECORD_HDR_LEN] != TLS_HANDSHAKE_CH {
+            return raw[..0], false, false;
+        }
+        return raw[..0], false, true;
+    }
+
+    var rec_c = core::cursor_from(raw[TLS_RECORD_HDR_LEN..(TLS_RECORD_HDR_LEN + rec_len)]);
+    let hs_type, ok_t = rec_c.read_u8();
+    let hs_len_u, ok_l = rec_c.read_u24();
+    let hs_len = hs_len_u as i64;
+    guard ok_t && ok_l && hs_type == TLS_HANDSHAKE_CH && hs_len <= rec_c.buf.len else {
+        return raw[..0], false, false;
+    }
+
+    var ch = core::cursor_from(rec_c.buf[..hs_len]);
+    let _, ok_ver = ch.read_u16();
+    let _, ok_rnd = ch.read_bytes(32);
+    let sid, ok_sid = ch.read_u8_prefixed();
+    let cs, ok_cs = ch.read_u16_prefixed();
+    let comp, ok_comp = ch.read_u8_prefixed();
+    guard ok_ver && ok_rnd && ok_sid && sid.len <= 32 &&
+        ok_cs && cs.len >= 2 && (cs.len & 1) == 0 && ok_comp && comp.len >= 1 else {
+        return raw[..0], false, false;
+    }
+    if ch.buf.len == 0 {
+        return raw[..0], true, false;
+    }
+    let exts, ok_ext = ch.read_u16_prefixed();
+    guard ok_ext && ch.buf.len == 0 else { return raw[..0], false, false; }
+    return exts, true, false;
+}
+
+// Extracts and validates the first RFC 6066 `host_name` (type 0) entry from an SNI extension body.
+//
+// Example:
+//   ext_data = <SNI extension bytes for "example.com"> -> returns ("example.com", true)
+fn extract_sni_from_ext_payload(ext_data: const u8[:]) -> const u8[:], bool {
+    var c = core::cursor_from(ext_data);
+    let list_bytes, ok_l = c.read_u16_prefixed();
+    guard ok_l && c.buf.len == 0 && list_bytes.len > 0 else { return ext_data[..0], false; }
+    var lc = core::cursor_from(list_bytes);
+    while lc.buf.len > 0 {
+        let name_type, ok_nt = lc.read_u8();
+        let name, ok_n = lc.read_u16_prefixed();
+        guard ok_nt && ok_n && name.len > 0 else { return ext_data[..0], false; }
+        if name_type == TLS_SNI_HOST_NAME_TYPE {
+            guard name.len <= config::MAX_DOMAIN_NAME_LEN &&
+                tls::validate_san_dns_name(name) else {
+                return ext_data[..0], false;
+            }
+            return name, true;
+        }
+    }
+    return ext_data[..0], false;
+}
+
+fn alpn_ext_contains_protocol(ext_data: const u8[:], target: const u8[:]) -> bool {
+    var c = core::cursor_from(ext_data);
+    let list_bytes, ok_l = c.read_u16_prefixed();
+    guard ok_l && c.buf.len == 0 else { return false; }
+    var lc = core::cursor_from(list_bytes);
+    while lc.buf.len > 0 {
+        let proto, ok_p = lc.read_u8_prefixed();
+        guard ok_p && proto.len > 0 else { return false; }
+        if proto == target { return true; }
+    }
+    return false;
 }

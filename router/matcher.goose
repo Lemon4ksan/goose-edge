@@ -4,7 +4,7 @@
 namespace router;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import .matcher_internal;
 
@@ -13,7 +13,7 @@ namespace core = wing_core;
 struct RouteMatch {
     route_idx:     i32        = -1,
     pool_idx:      i32        = -1,
-    rewritten_uri: u8[..2048] = [],
+    rewritten_uri: u8[..8192] = [],
 }
 
 inline fn reset_route_match(out_match: RouteMatch&) {
@@ -71,7 +71,7 @@ fn rewrite_route_uri(
     query:        const u8[:],
     has_query:    bool,
     strip_prefix: const u8[:],
-    out_uri:      u8[..2048]&,
+    out_uri:      u8[..8192]&,
 ) -> bool {
     out_uri.clear();
     var rest = path;
@@ -144,4 +144,35 @@ fn match_route(
     var norm_host: u8[..255] = [];
     guard normalize_host_header(host_hdr, norm_host) else { return false; }
     return match_route_validated(routes, norm_host[..], path, query, has_query, out_match);
+}
+
+// Selects the highest-precedence L4 SNI passthrough route matching `sni_host` for `listener_name`
+// (exact domain match beats wildcard `*.domain`). Returns the route index, or `-1` on no match.
+//
+// Example:
+//   routes = [{ domain: "pass.example.com", pool: "raw" }], sni_host = "PASS.example.com."
+//   returns: 0
+fn match_sni_passthrough_route(
+    routes:        const config::SniPassthroughRoute[:],
+    listener_name: const u8[:],
+    sni_host:      const u8[:],
+) -> i64 {
+    let clean_sni = sni_host.trim_end_byte('.');
+    guard clean_sni.len > 0 && clean_sni.len <= config::MAX_DOMAIN_NAME_LEN else { return -1; }
+    var best_idx:  i64 = -1;
+    var best_tier: i32 = router_internal::HOST_TIER_NONE;
+    for &rt, i in routes {
+        if rt.listener_name.len > 0 && rt.listener_name[..] != listener_name {
+            continue;
+        }
+        let tier = router_internal::classify_host_match(rt.domain[..], clean_sni);
+        if tier > best_tier && tier >= router_internal::HOST_TIER_WILDCARD {
+            best_idx = i;
+            best_tier = tier;
+            if tier == router_internal::HOST_TIER_EXACT {
+                return best_idx;
+            }
+        }
+    }
+    return best_idx;
 }

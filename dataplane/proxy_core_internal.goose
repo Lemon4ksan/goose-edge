@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import router.router;
 import state.state;
@@ -41,7 +41,7 @@ struct UpstreamSpillHeadMeta {
 fn build_https_redirect_location(
     norm_host: const u8[:],
     uri:       const u8[:],
-    out_loc:   u8[..2400]&,
+    out_loc:   u8[..8448]&,
 ) -> bool {
     out_loc.clear();
     guard norm_host.len > 0 && router::is_valid_match_uri(uri) else { return false; }
@@ -705,12 +705,20 @@ fn try_handle_pre_route_policy(
     head:         const dataplane::ProxyRequestHead&,
     norm_host:    const u8[:],
     via_name:     const u8[:],
+    altsvc_val:   const u8[:],
     out_dec:      dataplane::CoreDecision&,
 ) -> bool {
+    if !is_sni_host_allowed(snap, listener_cfg, head.tls_sni[..], norm_host) {
+        emit_error_decision(
+            out_dec, rfc::STATUS_MISDIRECTED_REQUEST, "misdirected request",
+            head.keep_alive, via_name, 0, altsvc_val,
+        );
+        return true;
+    }
     guard listener_cfg.protocol == config::ListenerProtocol.Http else { return false; }
     if try_match_acme_http01(snap, head, via_name, out_dec) { return true; }
     guard listener_cfg.redirect_to_https else { return false; }
-    var loc_buf: u8[..2400] = [];
+    var loc_buf: u8[..8448] = [];
     guard build_https_redirect_location(norm_host, head.uri[..], loc_buf) else {
         emit_error_decision(
             out_dec, rfc::STATUS_BAD_REQUEST, "redirect URI too large", false, via_name, 0,
@@ -830,7 +838,68 @@ fn dispatch_matched_route(
     out_dec.is_ws_upgrade = rt.allow_websocket && head.is_ws_upgrade;
     out_dec.allow_retry_connect = (rt.retry_idempotent_on_connect_fail > 0) &&
         rfc::is_idempotent_method(head.method[..]);
+    out_dec.preferred_encoding = resolve_request_preferred_encoding(
+        snap.runtime.compression, head, spill,
+    );
     return true;
+}
+
+inline fn resolve_request_preferred_encoding(
+    cfg:   const config::CompressionConfig&,
+    head:  const dataplane::ProxyRequestHead&,
+    spill: const SpillSliceView&,
+) -> dataplane::ResponseEncoding {
+    guard cfg.enabled else { return dataplane::ResponseEncoding.Identity; }
+    let ae = http::get_header_slices(head.headers, spill.entries, spill.raw, "accept-encoding");
+    return negotiate_response_encoding(cfg, ae);
+}
+
+// Finds the best matching non-default SNI cert index in `certs` for normalized `norm_name`.
+fn find_matching_sni_cert_idx(
+    certs:     const state::SniCertMeta[:],
+    norm_name: const u8[:],
+) -> i64 {
+    var best_idx:  i64 = -1;
+    var best_tier: i32 = router_internal::HOST_TIER_NONE;
+    for &meta, i in certs {
+        if meta.is_default || meta.domain.len == 0 { continue; }
+        let tier = router_internal::classify_host_match(meta.domain[..], norm_name);
+        if tier > best_tier && tier >= router_internal::HOST_TIER_WILDCARD {
+            best_idx = i;
+            best_tier = tier;
+            if tier == router_internal::HOST_TIER_EXACT {
+                return best_idx;
+            }
+        }
+    }
+    return best_idx;
+}
+
+// Verifies strict TLS SNI vs HTTP `Host`/`:authority` alignment (RFC 9110 §15.5.22 / RFC 9113 §9.1.2).
+// Allows exact case-insensitive match or H2 coalescing when both names resolve to the same wildcard
+// certificate entry in `snap.sni_certs`.
+fn is_sni_host_allowed(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    tls_sni:      const u8[:],
+    norm_host:    const u8[:],
+) -> bool {
+    guard listener_cfg.protocol == config::ListenerProtocol.Https &&
+        listener_cfg.strict_sni_host &&
+        tls_sni.len > 0 else {
+        return true;
+    }
+    let clean_sni = tls_sni.trim_end_byte('.');
+    guard clean_sni.len > 0 else { return true; }
+    if clean_sni.eq_ascii_fold(norm_host) {
+        return true;
+    }
+    let sni_idx = find_matching_sni_cert_idx(snap.sni_certs[..], clean_sni);
+    let host_idx = find_matching_sni_cert_idx(snap.sni_certs[..], norm_host);
+    if sni_idx >= 0 && sni_idx < snap.sni_certs.len && sni_idx == host_idx {
+        return snap.sni_certs[sni_idx].domain[..].starts_with("*.");
+    }
+    return false;
 }
 
 // Evaluates policy, routing, rate limits, body limits, and upstream target selection on a
@@ -883,7 +952,9 @@ fn evaluate_request_core_slices(
     } else {
         norm_host_buf[..]
     };
-    if try_handle_pre_route_policy(snap, listener_cfg, head, eff_norm_host, via_name, out_dec) {
+    if try_handle_pre_route_policy(
+        snap, listener_cfg, head, eff_norm_host, via_name, altsvc, out_dec,
+    ) {
         return true;
     }
 
@@ -919,7 +990,7 @@ fn evaluate_request_core_slices(
             spill, via_name, altsvc, eff_now, out_dec,
         );
     }
-    var rewritten_uri: u8[..2048] = [];
+    var rewritten_uri: u8[..8192] = [];
     guard router::rewrite_route_uri(
         path, query, has_query, rcfg.strip_prefix[..], rewritten_uri,
     ) else {
@@ -1016,7 +1087,7 @@ inline fn append_rewritten_url_header_spill(
     out_hdrs:  http::HeaderMap&,
     out_arena: http::OverflowArena&,
 ) -> bool {
-    var url_buf: u8[..2048] = [];
+    var url_buf: u8[..8192] = [];
     let rewritten, ok_url = proxy::try_rewrite_upstream_url(clean_url, "", "", url_buf);
     guard ok_url else { return false; }
     return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
@@ -1135,5 +1206,257 @@ fn finalize_upstream_head_spill(
     out_meta.status_code = sc;
     out_meta.consumed = body_offset;
     committed = true;
+    return true;
+}
+
+// ---- HTTP Response Compression Helpers (RFC 9110 §12.5.3 / §8.4) -----------
+
+// Parses RFC 9110 Section 12.4.2 quality value parameter (`q=0..1`) in milli-units (0..1000).
+// Defaults to 1000 when no `q=` parameter is present; returns `(-1, false)` on malformed `q=`.
+//
+// Example:
+//   params = "q=0.8" -> returns (800, true)
+//   params = ""      -> returns (1000, true)
+fn parse_encoding_qvalue_milli(params: const u8[:]) -> i32, bool {
+    var rem = params;
+    while rem.len > 0 {
+        let head, _, tail = rem.partition_byte(';');
+        rem = tail;
+        let item = head.trim_lws();
+        let qraw, is_q = item.strip_prefix_fold("q=");
+        if !is_q { continue; }
+        let qv = qraw.trim_lws();
+        guard qv.len > 0 && qv.len <= 5 else { return -1, false; }
+        if qv[0] == '1' {
+            if qv.len == 1 { return 1000, true; }
+            guard qv[1] == '.' else { return -1, false; }
+            for i in 2..qv.len {
+                guard qv[i] == '0' else { return -1, false; }
+            }
+            return 1000, true;
+        }
+        guard qv[0] == '0' else { return -1, false; }
+        if qv.len == 1 { return 0, true; }
+        guard qv[1] == '.' else { return -1, false; }
+        var acc:  i32 = 0;
+        var mult: i32 = 100;
+        for i in 2..qv.len {
+            let b = qv[i];
+            guard core::is_ascii_digit(b) else { return -1, false; }
+            acc += (b - '0') * mult;
+            mult /= 10;
+        }
+        return acc, true;
+    }
+    return 1000, true;
+}
+
+// Negotiates preferred response Content-Encoding from `Accept-Encoding` (RFC 9110 §12.5.3).
+// Prefers `zstd` over `gzip` on equal highest non-zero quality values; honors `q=0` exclusions.
+//
+// Example:
+//   accept_encoding = "gzip, zstd;q=1.0" -> ResponseEncoding.Zstd
+//   accept_encoding = "gzip;q=0.8, zstd;q=0.5" -> ResponseEncoding.Gzip
+fn negotiate_response_encoding(
+    cfg:             const config::CompressionConfig&,
+    accept_encoding: const u8[:],
+) -> dataplane::ResponseEncoding {
+    guard cfg.enabled && (cfg.gzip || cfg.zstd) && accept_encoding.len > 0 else {
+        return dataplane::ResponseEncoding.Identity;
+    }
+    var zstd_q:    i32  = 0;
+    var gzip_q:    i32  = 0;
+    var star_q:    i32  = 0;
+    var zstd_seen: bool = false;
+    var gzip_seen: bool = false;
+    var star_seen: bool = false;
+
+    var tok = core::make_byte_tokenizer(accept_encoding, ',');
+    while true {
+        let item, more = core::token_next(tok);
+        if !more { break; }
+        let coding_raw, params, _ = item.split_once_byte(';');
+        let coding = coding_raw.trim_lws();
+        if coding.len == 0 { continue; }
+        let qm, ok_q = parse_encoding_qvalue_milli(params);
+        if !ok_q { continue; }
+        if coding.eq_ascii_fold("zstd") {
+            zstd_q = qm;
+            zstd_seen = true;
+        } else if coding.eq_ascii_fold("gzip") || coding.eq_ascii_fold("x-gzip") {
+            gzip_q = qm;
+            gzip_seen = true;
+        } else if coding == "*" {
+            star_q = qm;
+            star_seen = true;
+        }
+    }
+
+    let eff_zstd = if !cfg.zstd {
+        0
+    } else if zstd_seen {
+        zstd_q
+    } else if star_seen {
+        star_q
+    } else {
+        0
+    };
+    let eff_gzip = if !cfg.gzip {
+        0
+    } else if gzip_seen {
+        gzip_q
+    } else if star_seen {
+        star_q
+    } else {
+        0
+    };
+    if eff_zstd > 0 && eff_zstd >= eff_gzip { return dataplane::ResponseEncoding.Zstd; }
+    if eff_gzip > 0 { return dataplane::ResponseEncoding.Gzip; }
+    return dataplane::ResponseEncoding.Identity;
+}
+
+fn is_compressible_content_type(ct_raw: const u8[:]) -> bool {
+    let media_raw, _, _ = ct_raw.partition_byte(';');
+    let mt = media_raw.trim_lws();
+    guard mt.len > 0 else { return false; }
+    if mt.eq_ascii_fold("text/event-stream") { return false; }
+    if mt.starts_with_fold("text/") { return true; }
+    return mt.eq_ascii_fold("application/json") ||
+        mt.eq_ascii_fold("application/javascript") ||
+        mt.eq_ascii_fold("application/xml") ||
+        mt.eq_ascii_fold("application/xhtml+xml") ||
+        mt.eq_ascii_fold("application/wasm") ||
+        mt.eq_ascii_fold("image/svg+xml") ||
+        mt.ends_with_fold("+json") ||
+        mt.ends_with_fold("+xml");
+}
+
+fn cache_control_has_no_transform(cc: const u8[:]) -> bool {
+    guard cc.len > 0 else { return false; }
+    var tok = core::make_byte_tokenizer(cc, ',');
+    while true {
+        let dir, more = core::token_next(tok);
+        if !more { break; }
+        if dir.trim_lws().eq_ascii_fold("no-transform") { return true; }
+    }
+    return false;
+}
+
+// Returns true when an HTTP response is eligible for gzip/zstd compression according to `cfg`
+// (skips HEAD, 1xx/204/206/304, small bodies, Range/Content-Range, existing Content-Encoding,
+// `Cache-Control: no-transform`, SSE, and non-compressible MIME types).
+fn is_response_compressible_spill(
+    cfg:        const config::CompressionConfig&,
+    req_method: const u8[:],
+    status:     i32,
+    resp_hdrs:  const http::HeaderMap&,
+    resp_arena: const http::OverflowArena&,
+    body_len:   i64,
+) -> bool {
+    guard cfg.enabled && !req_method.eq_ascii_fold("HEAD") else { return false; }
+    guard status >= rfc::STATUS_OK &&
+        status != rfc::STATUS_NO_CONTENT &&
+        status != rfc::STATUS_PARTIAL_CONTENT &&
+        status != rfc::STATUS_NOT_MODIFIED else {
+        return false;
+    }
+    if body_len >= 0 && body_len < cfg.min_bytes { return false; }
+    guard !http::has_header_spill(resp_hdrs, resp_arena, "content-encoding") &&
+        !http::has_header_spill(resp_hdrs, resp_arena, "content-range") else {
+        return false;
+    }
+    let cc = http::get_header_spill(resp_hdrs, resp_arena, "cache-control");
+    guard !cache_control_has_no_transform(cc) else { return false; }
+    let ct = http::get_header_spill(resp_hdrs, resp_arena, "content-type");
+    return is_compressible_content_type(ct);
+}
+
+// Compresses `raw_body` with `enc` (gzip or zstd) into `out_compressed`.
+// Returns false and clears `out_compressed` if encoding fails or does not shrink the payload.
+//
+// Example:
+//   enc = ResponseEncoding.Gzip, level = 3, raw_body = <2 KiB JSON>
+//   returns: true, out_compressed.len < raw_body.len
+fn compress_response_body(
+    enc:            dataplane::ResponseEncoding,
+    level:          i32,
+    raw_body:       const u8[:],
+    out_compressed: u8[>..]&,
+) -> bool {
+    out_compressed.clear();
+    guard raw_body.len > 0 else { return false; }
+    var committed = false;
+    defer if !committed { out_compressed.clear(); };
+    let eff_lvl = min(max(level, config::MIN_COMPRESSION_LEVEL), config::MAX_COMPRESSION_LEVEL);
+    let ok = match enc {
+        Zstd => core::zstd_compress_level(raw_body, out_compressed, eff_lvl, true),
+        Gzip => core::gzip_compress(raw_body, out_compressed, eff_lvl),
+        Identity => false,
+    };
+    guard ok && out_compressed.len > 0 && out_compressed.len < raw_body.len else { return false; }
+    committed = true;
+    return true;
+}
+
+fn vary_header_has_token(vary_val: const u8[:], token: const u8[:]) -> bool {
+    var tok = core::make_byte_tokenizer(vary_val, ',');
+    while true {
+        let item, more = core::token_next(tok);
+        if !more { break; }
+        let t = item.trim_lws();
+        if t == "*" || t.eq_ascii_fold(token) { return true; }
+    }
+    return false;
+}
+
+// Updates `resp_hdrs`/`resp_arena` for a compressed response: sets `Content-Encoding`, merges
+// `Vary: Accept-Encoding`, weakens strong `ETag` (RFC 9110 §8.8.3.3), and updates or strips
+// `Content-Length`.
+fn apply_compressed_response_headers_spill(
+    enc:             dataplane::ResponseEncoding,
+    new_content_len: i64,
+    resp_hdrs:       http::HeaderMap&,
+    resp_arena:      http::OverflowArena&,
+) -> bool {
+    let enc_str: const u8[:] = match enc {
+        Zstd => "zstd",
+        Gzip => "gzip",
+        Identity => "",
+    };
+    guard enc_str.len > 0 else { return false; }
+    guard http::set_or_replace_spill(resp_hdrs, resp_arena, "Content-Encoding", enc_str) else {
+        return false;
+    }
+
+    let cur_vary = http::get_header_spill(resp_hdrs, resp_arena, "vary").trim_lws();
+    if cur_vary.len == 0 {
+        guard http::set_or_replace_spill(resp_hdrs, resp_arena, "Vary", "Accept-Encoding") else {
+            return false;
+        }
+    } else if !vary_header_has_token(cur_vary, "accept-encoding") {
+        var new_vary: u8[..256] = [];
+        if new_vary.try_append(cur_vary) && new_vary.try_append(", Accept-Encoding") {
+            guard http::set_or_replace_spill(resp_hdrs, resp_arena, "Vary", new_vary[..]) else {
+                return false;
+            }
+        }
+    }
+
+    let cur_etag = http::get_header_spill(resp_hdrs, resp_arena, "etag").trim_lws();
+    if cur_etag.len > 0 && cur_etag[0] == '"' {
+        var weak_etag: u8[..256] = "W/";
+        if weak_etag.try_append(cur_etag) {
+            guard http::set_or_replace_spill(resp_hdrs, resp_arena, "ETag", weak_etag[..]) else {
+                return false;
+            }
+        }
+    }
+
+    if new_content_len >= 0 {
+        var cl_buf: u8[..24] = [];
+        (new_content_len as u64).format_u64_dec(cl_buf);
+        return http::set_or_replace_spill(resp_hdrs, resp_arena, "Content-Length", cl_buf[..]);
+    }
+    let _ = http::remove_header_spill(resp_hdrs, resp_arena, "content-length");
     return true;
 }

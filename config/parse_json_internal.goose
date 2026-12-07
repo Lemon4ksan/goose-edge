@@ -5,10 +5,11 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import .types;
 
 namespace core = wing_core;
+namespace tls = wing_tls;
 
 fn read_json_str<B>(r: json::Reader&, dst: B&, had_err: bool&) {
     guard json::peek(r) == '"' else {
@@ -60,6 +61,28 @@ fn parse_listener_protocol(raw: const u8[:]) -> config::ListenerProtocol, bool {
     return config::ListenerProtocol.Http, false;
 }
 
+// Parses a TLS minimum version string (`"1.2"` or `"1.3"`).
+//
+// Example:
+//   raw = "1.2"
+//   returns: tls::TlsMinVersion.Tls12, true
+fn parse_tls_min_version(raw: const u8[:]) -> tls::TlsMinVersion, bool {
+    if raw == "1.3" || raw.eq_ascii_fold("tls1.3") { return tls::TlsMinVersion.Tls13, true; }
+    if raw == "1.2" || raw.eq_ascii_fold("tls1.2") { return tls::TlsMinVersion.Tls12, true; }
+    return tls::TlsMinVersion.Tls13, false;
+}
+
+// Parses an ACME challenge type (`"http-01"` or `"tls-alpn-01"`).
+//
+// Example:
+//   raw = "tls-alpn-01"
+//   returns: config::AcmeChallengeType.TlsAlpn01, true
+fn parse_acme_challenge_type(raw: const u8[:]) -> config::AcmeChallengeType, bool {
+    if raw.eq_ascii_fold("http-01") { return config::AcmeChallengeType.Http01, true; }
+    if raw.eq_ascii_fold("tls-alpn-01") { return config::AcmeChallengeType.TlsAlpn01, true; }
+    return config::AcmeChallengeType.Http01, false;
+}
+
 // Parses a TLS `{cert_file, key_file}` object into `tls`, setting `had_err` on error.
 //
 // Example:
@@ -82,12 +105,18 @@ inline fn parse_tls_obj(r: json::Reader&, tls: config::ListenerTlsConfig&, had_e
     };
 }
 
-// Parses one `{domain, cert_file, key_file}` entry and appends it to `l.sni_certs`.
+// Parses one `{domain, cert_file, key_file}` entry and appends it to `l.sni_certs`
+// (or overflows beyond 32 entries into `out.extra_sni_certs` up to `MAX_SNI_CERTS`).
 //
 // Example:
 //   r = `{"domain":"a.test","cert_file":"a.crt","key_file":"a.key"}`
 //   returns: had_err = false, l.sni_certs.len = 1
-inline fn parse_sni_cert_item(r: json::Reader&, l: config::ListenerConfig&, had_err: bool&) {
+inline fn parse_sni_cert_item(
+    r:       json::Reader&,
+    l_idx:   i32,
+    out:     config::EdgeConfig&,
+    had_err: bool&,
+) {
     guard json::peek(r) == '{' else {
         json::skip(r);
         had_err = true;
@@ -105,23 +134,113 @@ inline fn parse_sni_cert_item(r: json::Reader&, l: config::ListenerConfig&, had_
             json::skip(r);
         }
     };
-    if !l.sni_certs.try_push(item) { had_err = true; }
+    let li = l_idx as i64;
+    guard li >= 0 && li < out.listeners.len else {
+        had_err = true;
+        return;
+    }
+    let l .= out.listeners[li];
+    if l.sni_certs.len < config::MAX_INLINE_SNI_CERTS {
+        if !l.sni_certs.try_push(item) { had_err = true; }
+        return;
+    }
+    let total_certs = l.sni_certs.len + out.extra_sni_certs.len;
+    guard total_certs < config::MAX_SNI_CERTS else {
+        had_err = true;
+        return;
+    }
+    out.extra_sni_certs.push(config::ExtraSniCertConfig {
+        listener_idx: l_idx,
+        domain:       item.domain,
+        cert_file:    item.cert_file,
+        key_file:     item.key_file,
+    });
 }
 
-// Parses an `sni_certs` JSON array into `l.sni_certs`, setting `had_err` on error.
+// Parses an `sni_certs` JSON array into `out.listeners[l_idx].sni_certs` and `out.extra_sni_certs`.
 //
 // Example:
 //   r = `[{"domain":"a.test","cert_file":"a.crt","key_file":"a.key"}]`
 //   returns: had_err = false, l.sni_certs.len = 1
-inline fn parse_sni_certs_arr(r: json::Reader&, l: config::ListenerConfig&, had_err: bool&) {
+inline fn parse_sni_certs_arr(
+    r:       json::Reader&,
+    l_idx:   i32,
+    out:     config::EdgeConfig&,
+    had_err: bool&,
+) {
     guard json::peek(r) == '[' else {
         json::skip(r);
         had_err = true;
         return;
     }
-    l.sni_certs.clear();
+    let li = l_idx as i64;
+    if li >= 0 && li < out.listeners.len {
+        out.listeners[li].sni_certs.clear();
+    }
     json::each_element(r) {
-        parse_sni_cert_item(r, l, had_err);
+        parse_sni_cert_item(r, l_idx, out, had_err);
+    };
+}
+
+// Parses one `{listener_name?, domain, pool, proxy_protocol_v2?}` SNI passthrough route object.
+//
+// Example:
+//   r = `{"domain":"pass.example.com","pool":"raw-tls","proxy_protocol_v2":true}`
+//   returns: had_err = false, out.sni_passthrough.len = 1
+inline fn parse_sni_passthrough_item(
+    r:             json::Reader&,
+    default_lname: const u8[:],
+    out:           config::EdgeConfig&,
+    had_err:       bool&,
+) {
+    guard json::peek(r) == '{' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    guard out.sni_passthrough.len < config::MAX_SNI_PASSTHROUGH_ROUTES else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    var item = config::SniPassthroughRoute { .. };
+    if default_lname.len > 0 {
+        let _ = item.listener_name.try_set(default_lname);
+    }
+    json::each_member(r) { key =>
+        if key == "listener_name" {
+            read_json_str(r, item.listener_name, had_err);
+        } else if key == "domain" {
+            read_json_str(r, item.domain, had_err);
+        } else if key == "pool" {
+            read_json_str(r, item.pool, had_err);
+        } else if key == "proxy_protocol_v2" {
+            item.proxy_protocol_v2 = read_json_bool_val(r, had_err);
+        } else {
+            json::skip(r);
+        }
+    };
+    out.sni_passthrough.push(item);
+}
+
+// Parses an `sni_passthrough` JSON array into `out.sni_passthrough`.
+//
+// Example:
+//   r = `[{"domain":"pass.test","pool":"tls-backend"}]`
+//   returns: had_err = false, out.sni_passthrough.len = 1
+fn parse_sni_passthrough_arr(
+    r:             json::Reader&,
+    default_lname: const u8[:],
+    out:           config::EdgeConfig&,
+    had_err:       bool&,
+) {
+    guard json::peek(r) == '[' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    json::each_element(r) {
+        parse_sni_passthrough_item(r, default_lname, out, had_err);
     };
 }
 
@@ -144,7 +263,55 @@ inline fn parse_alpn_arr(r: json::Reader&, l: config::ListenerConfig&, had_err: 
     };
 }
 
-// Parses a single listener JSON object member `key` into `l`.
+// Parses TLS/security member keys of a listener JSON object into `out.listeners[l_idx]`.
+//
+// Example:
+//   key = "tls_min_version", r = `"1.2"` -> returns true, l.tls_min_version = Tls12
+inline fn parse_listener_tls_member(
+    key:     const u8[:],
+    r:       json::Reader&,
+    l_idx:   i32,
+    out:     config::EdgeConfig&,
+    had_err: bool&,
+) -> bool {
+    let li = l_idx as i64;
+    guard li >= 0 && li < out.listeners.len else { return false; }
+    let l .= out.listeners[li];
+    if key == "tls" {
+        parse_tls_obj(r, l.tls, had_err);
+        return true;
+    }
+    if key == "sni_certs" {
+        parse_sni_certs_arr(r, l_idx, out, had_err);
+        return true;
+    }
+    if key == "sni_passthrough" {
+        parse_sni_passthrough_arr(r, "", out, had_err);
+        return true;
+    }
+    if key == "acme_enabled" {
+        l.acme_enabled = read_json_bool_val(r, had_err);
+        return true;
+    }
+    if key == "strict_sni_host" {
+        l.strict_sni_host = read_json_bool_val(r, had_err);
+        return true;
+    }
+    if key == "tls_min_version" {
+        var v_buf: u8[..16] = [];
+        read_json_str(r, v_buf, had_err);
+        let ver, ok_v = parse_tls_min_version(v_buf[..]);
+        if ok_v { l.tls_min_version = ver; } else { had_err = true; }
+        return true;
+    }
+    if key == "tls_enable_mlkem" {
+        l.tls_enable_mlkem = read_json_bool_val(r, had_err);
+        return true;
+    }
+    return false;
+}
+
+// Parses a single listener JSON object member `key` into `out.listeners[l_idx]`.
 //
 // Example:
 //   key = "bind_port", r = `8080`
@@ -152,9 +319,18 @@ inline fn parse_alpn_arr(r: json::Reader&, l: config::ListenerConfig&, had_err: 
 inline fn parse_listener_member(
     key:     const u8[:],
     r:       json::Reader&,
-    l:       config::ListenerConfig&,
+    l_idx:   i32,
+    out:     config::EdgeConfig&,
     had_err: bool&,
 ) {
+    if parse_listener_tls_member(key, r, l_idx, out, had_err) { return; }
+    let li = l_idx as i64;
+    guard li >= 0 && li < out.listeners.len else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    let l .= out.listeners[li];
     if key == "name" {
         read_json_str(r, l.name, had_err);
     } else if key == "bind_host" {
@@ -168,12 +344,6 @@ inline fn parse_listener_member(
         if ok { l.protocol = proto; } else { had_err = true; }
     } else if key == "redirect_to_https" {
         l.redirect_to_https = read_json_bool_val(r, had_err);
-    } else if key == "tls" {
-        parse_tls_obj(r, l.tls, had_err);
-    } else if key == "sni_certs" {
-        parse_sni_certs_arr(r, l, had_err);
-    } else if key == "acme_enabled" {
-        l.acme_enabled = read_json_bool_val(r, had_err);
     } else if key == "enable_h2" {
         l.enable_h2 = read_json_bool_val(r, had_err);
     } else if key == "enable_h3" {
@@ -184,6 +354,8 @@ inline fn parse_listener_member(
         read_json_str(r, l.tcp_pool, had_err);
     } else if key == "proxy_protocol_v2" {
         l.proxy_protocol_v2 = read_json_bool_val(r, had_err);
+    } else if key == "accept_proxy_protocol_v2" {
+        l.accept_proxy_protocol_v2 = read_json_bool_val(r, had_err);
     } else {
         json::skip(r);
     }
@@ -205,14 +377,23 @@ inline fn parse_listener_item(r: json::Reader&, out: config::EdgeConfig&, had_er
         had_err = true;
         return;
     }
+    let l_idx = out.listeners.len as i32;
+    let pt_start = out.sni_passthrough.len;
     out.listeners.push(config::ListenerConfig { .. });
-    let l .= out.listeners[out.listeners.len - 1];
     json::each_member(r) { key =>
-        parse_listener_member(key, r, l, had_err);
+        parse_listener_member(key, r, l_idx, out, had_err);
     };
+    let li = l_idx as i64;
+    guard li >= 0 && li < out.listeners.len else { return; }
+    let l .= out.listeners[li];
     if l.alpn_protocols.len == 0 {
         let def_alpn: u8[..16] = "http/1.1";
         let _ = l.alpn_protocols.try_push(def_alpn);
+    }
+    for pi in pt_start..out.sni_passthrough.len {
+        if out.sni_passthrough[pi].listener_name.len == 0 {
+            let _ = out.sni_passthrough[pi].listener_name.try_set(l.name[..]);
+        }
     }
 }
 
@@ -228,6 +409,7 @@ fn parse_listeners_arr(r: json::Reader&, out: config::EdgeConfig&, had_err: bool
         return;
     }
     out.listeners.clear();
+    out.extra_sni_certs.clear();
     json::each_element(r) {
         parse_listener_item(r, out, had_err);
     };
@@ -265,39 +447,53 @@ fn parse_control_obj(r: json::Reader&, ctrl: config::ControlConfig&, had_err: bo
     };
 }
 
-// Parses `acme.domains` string array items into `acme.domains`.
+// Parses `acme.domains` string array items into `out.acme.domains` (and overflows beyond 32
+// into `out.extra_acme_domains` up to `MAX_ACME_DOMAINS`).
 //
 // Example:
 //   r = `["example.com","api.example.com"]`
-//   returns: had_err = false, acme.domains.len = 2
-inline fn parse_acme_domains_arr(r: json::Reader&, acme: config::AcmeConfig&, had_err: bool&) {
+//   returns: had_err = false, out.acme.domains.len = 2
+inline fn parse_acme_domains_arr(r: json::Reader&, out: config::EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '[' else {
         json::skip(r);
         had_err = true;
         return;
     }
-    acme.domains.clear();
+    out.acme.domains.clear();
+    out.extra_acme_domains.clear();
     json::each_element(r) {
         var dom: u8[..255] = [];
         read_json_str(r, dom, had_err);
-        if !acme.domains.try_push(dom) { had_err = true; }
+        if out.acme.domains.len < config::MAX_INLINE_ACME_DOMAINS {
+            if !out.acme.domains.try_push(dom) { had_err = true; }
+        } else if out.acme.domains.len + out.extra_acme_domains.len < config::MAX_ACME_DOMAINS {
+            out.extra_acme_domains.push(dom);
+        } else {
+            had_err = true;
+        }
     };
 }
 
-// Parses the `acme` JSON configuration object into `acme`.
+// Parses the `acme` JSON configuration object into `out.acme` and `out.extra_acme_domains`.
 //
 // Example:
 //   r = `{"enabled":true,"accept_tos":true,"domains":["example.com"]}`
-//   returns: had_err = false, acme.enabled = true
-fn parse_acme_obj(r: json::Reader&, acme: config::AcmeConfig&, had_err: bool&) {
+//   returns: had_err = false, out.acme.enabled = true
+fn parse_acme_obj(r: json::Reader&, out: config::EdgeConfig&, had_err: bool&) {
     guard json::peek(r) == '{' else {
         json::skip(r);
         had_err = true;
         return;
     }
+    let acme .= out.acme;
     json::each_member(r) { key =>
         if key == "enabled" {
             acme.enabled = read_json_bool_val(r, had_err);
+        } else if key == "challenge_type" {
+            var ct_buf: u8[..24] = [];
+            read_json_str(r, ct_buf, had_err);
+            let ct, ok_ct = parse_acme_challenge_type(ct_buf[..]);
+            if ok_ct { acme.challenge_type = ct; } else { had_err = true; }
         } else if key == "directory_url" {
             read_json_str(r, acme.directory_url, had_err);
         } else if key == "contact_email" {
@@ -305,7 +501,7 @@ fn parse_acme_obj(r: json::Reader&, acme: config::AcmeConfig&, had_err: bool&) {
         } else if key == "storage_dir" {
             read_json_str(r, acme.storage_dir, had_err);
         } else if key == "domains" {
-            parse_acme_domains_arr(r, acme, had_err);
+            parse_acme_domains_arr(r, out, had_err);
         } else if key == "renew_before_days" {
             acme.renew_before_days = read_json_i64_bounded(r, 0, 365, had_err) as! u32;
         } else if key == "accept_tos" {

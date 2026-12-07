@@ -4,7 +4,8 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import os;
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 import config.config;
 import router.router;
 import state.state;
@@ -36,17 +37,13 @@ extern fn edge_epoll_wait_events(
     timeout_ms: i32,
 ) -> i32 = "wing_epoll_wait_events";
 
-// Initializes a worker event-loop runtime, OS epoll multiplexer, and idle upstream pool.
-fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
-    w.worker_id = worker_id;
-    w.has_snapshot = false;
-    w.last_snapshot_gen = 0;
-    w.last_limiter_sig = 0;
-    w.active_conn_count = 0;
-    w.earliest_deadline_ns = 0;
-    w.telem_urgent = false;
+fn clear_worker_pool_storage(w: WorkerRuntime&) {
     w.conns.clear();
     w.free_slots.clear();
+    w.head_4k_bufs.clear();
+    w.free_head_4k_bufs.clear();
+    w.head_64k_bufs.clear();
+    w.free_head_64k_bufs.clear();
     w.h1_bufs.clear();
     w.free_h1_bufs.clear();
     w.tls_bufs.clear();
@@ -62,13 +59,38 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.h2_slab_data.clear();
     w.h2_slab_meta.clear();
     w.free_h2_slabs.clear();
+    core::secure_zeroize_slice(w.h2_drain_scratch[..]);
     w.h2_drain_scratch.clear();
+    w.telem_queue.clear();
+    w.access_log_queue.clear();
+    w.ip_counts.clear();
+    w.ip_counts_used = 0;
+    w.ip_counts_tombstones = 0;
+    w.cached_mem_current = 0;
+    w.last_mem_check_ns = 0;
+    w.accepts_since_mem_check = 0;
+    w.evict_cursor = 0;
+}
+
+// Initializes a worker event-loop runtime, OS epoll multiplexer, and idle upstream pool.
+fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
+    w.worker_id = worker_id;
+    w.has_snapshot = false;
+    w.last_snapshot_gen = 0;
+    w.last_limiter_sig = 0;
+    w.active_conn_count = 0;
+    w.earliest_deadline_ns = 0;
+    w.telem_urgent = false;
+    clear_worker_pool_storage(w);
     w.up_conns.clear();
     w.free_up_conns.clear();
     w.idle_upstreams.clear();
     w.limiters.clear();
-    w.telem_queue.clear();
-    w.access_log_queue.clear();
+    dataplane_internal::release_worker_tls_ctxs(w);
+    var tls_env: u8[>..] = [];
+    w.force_pure_tls = env("GOOSE_EDGE_TLS_BACKEND", tls_env) &&
+        tls_env[..].eq_ascii_fold("pure");
+    w.cgroup_mem_max = dataplane_internal::cgroup_memory_max();
     w.target_active_conns = [[0; 16]; 16];
 
     w.epoll_fd = net::epoll_create();
@@ -118,6 +140,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     dataplane_internal::h3_reconcile_listeners_on_snapshot(w, snap);
     dataplane_internal::h3_remap_streams_on_snapshot(w, snap);
     dataplane_internal::sync_snapshot_pool_active_conns(w, snap);
+    dataplane_internal::reconcile_worker_server_tls_ctxs(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
 }
@@ -146,31 +169,12 @@ fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&
     }
     w.limiters.clear();
     dataplane_internal::drain_idle_upstreams(w);
+    dataplane_internal::release_worker_tls_ctxs(w);
     if w.epoll_fd >= 0 {
         net::epoll_close(w.epoll_fd);
         w.epoll_fd = -1;
     }
-    w.conns.clear();
-    w.free_slots.clear();
-    w.h1_bufs.clear();
-    w.free_h1_bufs.clear();
-    w.tls_bufs.clear();
-    w.free_tls_bufs.clear();
-    w.relay_bufs.clear();
-    w.free_relay_bufs.clear();
-    w.io_16k_bufs.clear();
-    w.free_io_16k_bufs.clear();
-    w.ready_conns.clear();
-    w.next_ready_conns.clear();
-    w.h2_streams.clear();
-    w.free_h2_streams.clear();
-    w.h2_slab_data.clear();
-    w.h2_slab_meta.clear();
-    w.free_h2_slabs.clear();
-    core::secure_zeroize_slice(w.h2_drain_scratch[..]);
-    w.h2_drain_scratch.clear();
-    w.telem_queue.clear();
-    w.access_log_queue.clear();
+    clear_worker_pool_storage(w);
     w.upstream_trust_store = tls::TrustAnchorStore { .. };
     w.upstream_insecure_skip_verify = false;
     w.active_conn_count = 0;
@@ -186,6 +190,65 @@ fn worker_close(w: WorkerRuntime&) {
     worker_close_with_snap(w, empty_snap);
 }
 
+fn admit_worker_conn_capacity(
+    w:         WorkerRuntime&,
+    snap:      const state::RuntimeSnapshot&,
+    client_ip: const u8[:],
+    now_ns:    u64,
+) -> bool {
+    w.accepts_since_mem_check = core::add_sat_i64(w.accepts_since_mem_check, 1) as i32;
+    dataplane_internal::refresh_worker_mem_usage(w, now_ns, false);
+    let mem_lvl = dataplane_internal::worker_mem_pressure_level(w);
+    if mem_lvl >= 2 {
+        let evicted = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 8);
+        guard evicted > 0 else { return false; }
+    } else if mem_lvl == 1 {
+        let _ = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 2);
+    }
+    if snap.runtime.max_conns_per_ip > 0 && client_ip.len > 0 {
+        let workers = max(snap.runtime.workers as i64, 1);
+        let ip_cap = max(1, (snap.runtime.max_conns_per_ip + workers - 1) / workers) as i32;
+        let ip_hash = core::fnv1a_64(client_ip);
+        if dataplane_internal::ip_table_get_count(w, client_ip, ip_hash) >= ip_cap {
+            guard dataplane_internal::evict_best_idle_conn(w, now_ns, ip_hash) else {
+                return false;
+            }
+        }
+    }
+    let cap_limit = if snap.runtime.max_conns_per_worker > 0 {
+        min(snap.runtime.max_conns_per_worker, MAX_WORKER_CONN_SLOTS)
+    } else {
+        MAX_WORKER_CONN_SLOTS
+    };
+    if w.active_conn_count >= cap_limit {
+        guard dataplane_internal::evict_best_idle_conn(w, now_ns, 0) else { return false; }
+    }
+    return true;
+}
+
+fn init_accepted_conn_stage(
+    w:            WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    slot:         ConnSlot&,
+    listener_idx: i32,
+    now_ns:       u64,
+) -> bool {
+    let li: i64 = listener_idx;
+    guard li >= 0 && li < snap.listeners.len else { return false; }
+    let lcfg .= snap.listeners[li];
+    if lcfg.accept_proxy_protocol_v2 {
+        let hs_ms = if snap.runtime.tls_handshake_timeout_ms > 0 {
+            snap.runtime.tls_handshake_timeout_ms
+        } else {
+            CONN_DEFAULT_TLS_HANDSHAKE_MS
+        };
+        slot.stage = ConnStage.ReadProxyV2;
+        slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, hs_ms);
+        return true;
+    }
+    return dataplane_internal::begin_post_proxy_v2_stage(w, snap, slot, listener_idx, now_ns);
+}
+
 // Registers a newly accepted client TCP socket with the worker's non-blocking state machine.
 fn worker_accept_conn(
     w:            WorkerRuntime&,
@@ -198,49 +261,24 @@ fn worker_accept_conn(
     guard fd > 0 else { return false; };
     let li: i64 = listener_idx;
     guard li >= 0 && li < snap.listeners.len else { return false; };
-    let lcfg .= snap.listeners[li];
-    let cap_limit = min(snap.runtime.max_conns_per_worker, MAX_WORKER_CONN_SLOTS);
-    guard w.active_conn_count < cap_limit else { return false; };
+    guard admit_worker_conn_capacity(w, snap, client_ip, now_ns) else { return false; };
 
     let conn_idx, ok_alloc = dataplane_internal::alloc_conn_slot(w);
     let ci = conn_idx as i64;
-    guard ok_alloc && ci >= 0 && ci < w.conns.len else { return false; };
+    guard ok_alloc && ci >= 0 && ci < w.conns.len && li < snap.listeners.len else { return false; };
     let slot .= w.conns[ci];
     slot.listener_idx = listener_idx;
-    let _ = slot.listener_name.try_set(lcfg.name[..]);
+    let _ = slot.listener_name.try_set(snap.listeners[li].name[..]);
     slot.client_fd = fd;
+    slot.accepted_ns = now_ns;
+    slot.last_active_ns = now_ns;
     let _ = net::tcp_set_nonblocking(fd, true);
     let _ = net::tcp_set_nodelay(fd, true);
-    if !slot.client_ip.try_set(client_ip) {
-        slot.client_ip.clear();
-    }
+    dataplane_internal::slot_set_tracked_ip(w, slot, client_ip);
 
-    if lcfg.protocol == config::ListenerProtocol.Tcp {
-        if !dataplane_internal::init_tcp_stream_accept_slot(w, snap, slot, listener_idx, now_ns) {
-            dataplane_internal::release_aborted_accept_slot(w, conn_idx);
-            return false;
-        }
-    } else if lcfg.protocol == config::ListenerProtocol.Https {
-        let ep, ok_tls = dataplane_internal::open_server_tls_for_slot(w, snap, listener_idx);
-        if !ok_tls {
-            dataplane_internal::release_aborted_accept_slot(w, conn_idx);
-            return false;
-        }
-        let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
-        if !ok_tb {
-            tls::tls_endpoint_close(ep);
-            dataplane_internal::release_aborted_accept_slot(w, conn_idx);
-            return false;
-        }
-        slot.has_client_tls = true;
-        slot.client_tls = ep;
-        slot.client_tls_buf_idx = tbi;
-        slot.client_tls_wire_pending = false;
-        slot.stage = ConnStage.TlsHandshake;
-        slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
-    } else {
-        slot.stage = ConnStage.ReadClientHead;
-        slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, CONN_DEFAULT_READ_MS);
+    if !init_accepted_conn_stage(w, snap, slot, listener_idx, now_ns) {
+        dataplane_internal::release_aborted_accept_slot(w, conn_idx);
+        return false;
     }
     let ok_c, _ = dataplane_internal::sync_conn_poll_interests(w, conn_idx, slot);
     if !ok_c {
@@ -308,6 +346,16 @@ fn step_one_ready_conn(
     return 1;
 }
 
+fn sweep_worker_mem_pressure(w: WorkerRuntime&, now_ns: u64) {
+    dataplane_internal::refresh_worker_mem_usage(w, now_ns, false);
+    let lvl = dataplane_internal::worker_mem_pressure_level(w);
+    if lvl >= 2 {
+        let _ = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 16);
+    } else if lvl == 1 {
+        let _ = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 4);
+    }
+}
+
 // Advances all ready or timed-out connections once and updates epoll registrations.
 // Returns the number of connection slots processed during this tick.
 fn worker_step_once(
@@ -339,6 +387,7 @@ fn worker_step_once(
     if w.earliest_deadline_ns > 0 && now_ns >= w.earliest_deadline_ns {
         dataplane_internal::sweep_worker_deadlines(w, now_ns);
     }
+    sweep_worker_mem_pressure(w, now_ns);
 
     var stepped: i64 = 0;
     let ready_cnt = w.ready_conns.len;
