@@ -321,6 +321,56 @@ def probe_session_resumption(port: int, sni: str = "dev.example.com") -> dict:
     return {"resumed": reused, "has_session_ticket": True}
 
 
+def probe_pq_hybrid(
+    port: int,
+    sni: str = "dev.example.com",
+    openssl_bin: str = "/opt/openssl35/bin/openssl",
+    path: str = "/json",
+) -> dict:
+    if not os.path.exists(openssl_bin):
+        return {"ok": False, "skipped": True, "reason": f"missing {openssl_bin}"}
+    req = f"GET {path} HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n".encode()
+    ossl_dir = str(Path(openssl_bin).resolve().parent.parent)
+    ossl_env = dict(os.environ)
+    ossl_env["LD_LIBRARY_PATH"] = f"{ossl_dir}/lib:{ossl_dir}/lib64:" + ossl_env.get("LD_LIBRARY_PATH", "")
+    res: dict = {}
+    for label, groups in (
+        ("x25519mlkem768", "X25519MLKEM768"),
+        ("hrr_p256_mlkem", "P-256:X25519MLKEM768"),
+        ("x25519_fallback", "X25519"),
+    ):
+        cmd = [
+            openssl_bin, "s_client", "-connect", f"127.0.0.1:{port}",
+            "-servername", sni, "-tls1_3", "-groups", groups, "-ign_eof",
+        ]
+        p = subprocess.run(cmd, input=req, capture_output=True, env=ossl_env, timeout=10)
+        out = p.stdout.decode(errors="replace")
+        err = p.stderr.decode(errors="replace")
+        combined = out + "\n" + err
+        neg_line = ""
+        for ln in combined.splitlines():
+            if (
+                "Negotiated TLS1.3 group:" in ln
+                or "Negotiated TLS13 group:" in ln
+                or "Peer Temp Key:" in ln
+                or "Server Temp Key:" in ln
+            ):
+                neg_line = ln.strip()
+        res[label] = {
+            "rc": p.returncode,
+            "http_200": "200 OK" in out,
+            "negotiated_line": neg_line,
+            "has_mlkem": "X25519MLKEM768" in combined,
+        }
+    ok = (
+        res["x25519mlkem768"]["http_200"]
+        and res["x25519mlkem768"]["has_mlkem"]
+        and res["x25519_fallback"]["http_200"]
+    )
+    res["ok"] = ok
+    return res
+
+
 def probe_slow_body(port: int, rate_bps: int, max_time_s: int = 35, sni: str = "dev.example.com") -> dict:
     t0 = time.monotonic()
     cmd = [

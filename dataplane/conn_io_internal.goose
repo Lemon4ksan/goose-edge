@@ -764,6 +764,7 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     cfg.use_system_roots = false;
     cfg.cert_pem_file.clear();
     cfg.key_pem_file.clear();
+    cfg.enable_pq_hybrid = false;
     cfg.enable_session_tickets = false;
     if cfg.trust_store.anchors.len > 0 {
         cfg.trust_store.anchors.clear();
@@ -883,9 +884,15 @@ fn reconcile_worker_server_tls_ctxs(
     guard !w.force_pure_tls && tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) else {
         return;
     }
-    for li in snap.listeners.len {
-        let ctx, _ = build_listener_openssl_server_ctx(snap, li as i32);
-        w.server_tls_ctxs.push(ctx);
+    var li: i32 = 0;
+    for &lcfg in snap.listeners {
+        if listener_allows_openssl_server_ctx(w, lcfg) {
+            let ctx, _ = build_listener_openssl_server_ctx(snap, li);
+            w.server_tls_ctxs.push(ctx);
+        } else {
+            w.server_tls_ctxs.push(tls::TlsServerCtx { closed: true, .. });
+        }
+        li += 1;
     }
 }
 
@@ -905,6 +912,7 @@ fn ensure_worker_client_tls_ctx(w: dataplane::WorkerRuntime&) -> bool {
         insecure_skip_verify: w.upstream_insecure_skip_verify,
         use_system_roots:     !w.upstream_insecure_skip_verify,
         enable_session_cache: true,
+        enable_pq_hybrid:     true,
         ..
     };
     guard cfg.alpn_wire.try_set("\x08http/1.1") else { return false; }
@@ -925,6 +933,36 @@ fn worker_has_openssl_server_ctx(
         !w.server_tls_ctxs[li].closed && w.server_tls_ctxs[li].native_id > 0;
 }
 
+inline fn listener_allows_openssl_server_ctx(
+    w:    const dataplane::WorkerRuntime&,
+    lcfg: const config::ListenerConfig&,
+) -> bool {
+    if w.force_pure_tls || lcfg.tls_backend == config::TlsBackendPolicy.Pure { return false; }
+    if lcfg.tls_require_mlkem && !tls::tls_openssl_supports_mlkem() { return false; }
+    return true;
+}
+
+fn try_open_openssl_server_for_slot(
+    w:            dataplane::WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    lcfg:         const config::ListenerConfig&,
+    listener_idx: i32,
+) -> tls::TlsEndpoint, bool {
+    guard listener_allows_openssl_server_ctx(w, lcfg) else {
+        return tls::TlsEndpoint { .. }, false;
+    }
+    if w.server_tls_ctxs.len != snap.listeners.len &&
+        tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
+        reconcile_worker_server_tls_ctxs(w, snap);
+    }
+    let li = listener_idx as i64;
+    guard worker_has_openssl_server_ctx(w, listener_idx) && li < w.server_tls_ctxs.len else {
+        return tls::TlsEndpoint { .. }, false;
+    }
+    let nep, nst = tls::tls_server_ctx_open_endpoint(w.server_tls_ctxs[li]);
+    return nep, nst == tls::TlsBackendStatus.Ok;
+}
+
 fn open_server_tls_for_slot(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
@@ -934,22 +972,19 @@ fn open_server_tls_for_slot(
     guard li >= 0 && li < snap.listeners.len else {
         return tls::TlsEndpoint { .. }, false;
     }
-    if !w.force_pure_tls && w.server_tls_ctxs.len != snap.listeners.len &&
-        tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
-        reconcile_worker_server_tls_ctxs(w, snap);
-    }
-    if worker_has_openssl_server_ctx(w, listener_idx) && li < w.server_tls_ctxs.len {
-        let nep, nst = tls::tls_server_ctx_open_endpoint(w.server_tls_ctxs[li]);
-        if nst == tls::TlsBackendStatus.Ok {
-            return nep, true;
-        }
-    }
-    guard li < snap.listeners.len else { return tls::TlsEndpoint { .. }, false; }
     let lcfg .= snap.listeners[li];
+    guard !lcfg.tls_require_mlkem || lcfg.tls_enable_mlkem else {
+        return tls::TlsEndpoint { .. }, false;
+    }
+    let nep, nok = try_open_openssl_server_for_slot(w, snap, lcfg, listener_idx);
+    if nok { return nep, true; }
+    if !w.force_pure_tls && lcfg.tls_backend == config::TlsBackendPolicy.OpenSsl {
+        return tls::TlsEndpoint { .. }, false;
+    }
     let cfg .= w.tls_cfg_scratch;
     reset_worker_tls_cfg_scratch(cfg);
     cfg.min_version = lcfg.tls_min_version;
-    cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem;
+    cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem || lcfg.tls_require_mlkem;
     cfg.is_server = true;
     cfg.defer_sni_credentials = true;
     cfg.require_alpn_match = true;
@@ -1010,6 +1045,7 @@ fn open_client_tls_for_target(
     let cfg .= w.tls_cfg_scratch;
     reset_worker_tls_cfg_scratch(cfg);
     configure_pure_client_tls_trust(w, cfg);
+    cfg.enable_pq_hybrid = true;
     guard cfg.server_name.try_set(sni) else { return tls::TlsEndpoint { .. }, false; };
     guard cfg.alpn_wire.try_set("\x08http/1.1") else { return tls::TlsEndpoint { .. }, false; };
     let ep, st = tls::tls_endpoint_open(cfg);

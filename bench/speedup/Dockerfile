@@ -6,6 +6,23 @@ ARG BASE_IMAGE=ubuntu:24.04
 #   docker build -f bench/speedup/Dockerfile --build-context wing=/path/to/goose-wing -t goose-edge-speedup:latest .
 FROM scratch AS wing
 
+FROM ${BASE_IMAGE} AS openssl35-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gcc libc6-dev make perl && \
+    rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /tmp/ossl35-src /out && cd /tmp/ossl35-src && \
+    curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
+      https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz \
+      | tar -xz --strip-components=1 && \
+    ./Configure --prefix=/opt/openssl35 --openssldir=/opt/openssl35 --libdir=lib shared no-tests -Wl,-rpath,/opt/openssl35/lib && \
+    make -j"$(nproc)" build_sw && \
+    make install_sw && \
+    rm -rf /tmp/ossl35-src
+COPY bench/speedup/hs_flood.c /tmp/hs_flood.c
+RUN gcc -O3 -std=c11 -pthread -I/opt/openssl35/include /tmp/hs_flood.c \
+    -L/opt/openssl35/lib -Wl,-rpath,/opt/openssl35/lib -lssl -lcrypto -o /out/hs_flood_pq
+
 FROM ${BASE_IMAGE} AS goose-builder
 ENV DEBIAN_FRONTEND=noninteractive
 ENV GOOSE_HOME=/opt/goose_home
@@ -94,6 +111,8 @@ COPY --from=goose-builder /out/speedup_origin /bench/bin/speedup_origin
 COPY --from=goose-builder /out/hs_flood /bench/bin/hs_flood
 COPY --from=goose-builder /out/wrk_monotonic_gtod.so /bench/bin/wrk_monotonic_gtod.so
 COPY --from=goose-builder /out/goose-edge /bench/bin/goose-edge
+COPY --from=openssl35-builder /opt/openssl35 /opt/openssl35
+COPY --from=openssl35-builder /out/hs_flood_pq /bench/bin/hs_flood_pq
 
 # Generate self-signed ECDSA P-256 certs for dev.example.com, a.example.com, b.example.com,
 # passthrough.example.com, and origin.internal

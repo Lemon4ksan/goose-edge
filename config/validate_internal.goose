@@ -69,6 +69,7 @@ inline fn validate_listener_https_creds(
     cfg:    const config::EdgeConfig&,
     has_pt: bool,
 ) -> bool {
+    guard !(l.tls_require_mlkem && !l.tls_enable_mlkem) else { return false; }
     let has_cert = l.tls.cert_file.len > 0;
     guard l.protocol == config::ListenerProtocol.Https && !has_cert && !has_pt else {
         return true;
