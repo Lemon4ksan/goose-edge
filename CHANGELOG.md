@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.2.0...v0.3.0) (2026-12-07)
+
+
+### Features
+
+* **dataplane,tls,acme,router:** optimize TLS/memory/IO hot paths and add LB features ([#3](https://github.com/Lemon4ksan/goose-edge/issues/3)) ([825b8e7](https://github.com/Lemon4ksan/goose-edge/commit/825b8e71fe6364d61e2d1132b10cb34c9a263444))
+* **tls,config,dataplane,bench:** add X25519MLKEM768 hybrid KEX routing and OpenSSL 3.5 benchmark ([#4](https://github.com/Lemon4ksan/goose-edge/issues/4)) ([20c2773](https://github.com/Lemon4ksan/goose-edge/commit/20c2773678064681615892e1c93a205d65e9716e))
+
 ## [0.2.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.1.0...v0.2.0) (2026-12-05)
 
 
