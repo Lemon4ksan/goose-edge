@@ -2,7 +2,7 @@
 
 # Optional local goose-wing build context.
 # Pass `--build-context wing=/path/to/goose-wing` to test unpublished local
-# goose-wing changes; omit it to fetch the pinned v0.2.0 release automatically.
+# goose-wing changes; omit it to fetch the pinned v0.4.0 release automatically.
 FROM scratch AS wing
 
 FROM envoyproxy/envoy:v1.32.2 AS envoy-bin
@@ -23,9 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install Goose compiler (pinned release matching CI)
 RUN curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
-    https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-linux-x64.tar.gz \
+    https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz \
     | tar -xz -C /opt && \
-    ln -sf /opt/goose-v2026.4-linux-x64/goose /usr/local/bin/goose && \
+    ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose && \
     goose --version
 
 # Build multi-threaded Linux epoll + SO_REUSEPORT origin server and monotonic wrk clock shim (cached independently)
@@ -39,14 +39,14 @@ RUN gcc -O3 -march=native -std=c11 -pthread /tmp/upstream.c -o /out/upstream && 
 # Optional local goose-wing package layer (cached independently of goose-edge edits)
 COPY --from=wing / /tmp/local_wing
 RUN if [ -f /tmp/local_wing/wing.goose ]; then \
-        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.2.0" && \
-        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.2.0/"; \
+        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.4.0" && \
+        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.4.0/"; \
     fi
 
 WORKDIR /src/goose-edge
 COPY . /src/goose-edge
 
-RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.2.0/wing.goose" ]; then \
+RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.4.0/wing.goose" ]; then \
         goose build --offline -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
     else \
         goose build -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \

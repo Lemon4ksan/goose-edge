@@ -444,6 +444,9 @@ fn step_stage_tls_handshake(
         if rc == 1 {
             slot.last_active_ns = now_ns;
             capture_slot_verified_client_cert(w, snap, slot);
+            let sni = tls::tls_endpoint_client_sni(slot.client_tls);
+            let _ = slot.client_tls_sni.try_set(sni[..]);
+            slot.client_tls_sni_cached = true;
             if !maybe_enter_h2_multiplex(snap, slot, now_ns) {
                 slot.stage = dataplane::ConnStage.ReadClientHead;
                 slot.deadline_ns = calc_deadline_ns(now_ns, dataplane::CONN_DEFAULT_READ_MS);
@@ -849,8 +852,7 @@ fn step_stage_read_client_head(
         return;
     }
     if slot.has_client_tls {
-        let sni = tls::tls_endpoint_client_sni(slot.client_tls);
-        let _ = w.h1_bufs[bi].req_head.tls_sni.try_set(sni[..]);
+        let _ = w.h1_bufs[bi].req_head.tls_sni.try_set(resolve_client_tls_sni(slot));
     }
     guard consume_parsed_head_bytes_into_h1(w, slot, head_src, body_off) else {
         enter_closing_stage(slot, now_ns);

@@ -283,11 +283,14 @@ fn calc_effective_poll_timeout_ms(
     return max(min_ms, 0);
 }
 
+fn slot_client_rx_is_empty(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
+    return dataplane_internal::slot_client_rx_len(w, slot) == 0;
+}
+
 fn finish_h2_ready_conn_step(w: WorkerRuntime&, cidx: i32) {
     let slot_i = cidx as i64;
     guard slot_i >= 0 && slot_i < w.conns.len && w.conns[slot_i].in_use else { return; }
-    dataplane_internal::note_h2_conn_deadlines(w, cidx);
-    if dataplane_internal::h2_conn_has_pending_local_work(w, cidx, w.conns[slot_i]) {
+    if dataplane_internal::note_h2_deadlines_and_check_local_work(w, cidx, w.conns[slot_i]) {
         dataplane_internal::enqueue_next_ready_conn(w, cidx);
     }
 }
@@ -344,9 +347,9 @@ fn worker_step_once(
     worker_reconcile_snapshot(w, snap);
 
     let eff_timeout = calc_effective_poll_timeout_ms(w, timeout_ms, now_ns);
-    var raw_fds:    i64[256] = [0; 256];
-    var raw_udata:  u64[256] = [0; 256];
-    var raw_events: u32[256] = [0; 256];
+    var raw_fds:    i64[512] = [0; 512];
+    var raw_udata:  u64[512] = [0; 512];
+    var raw_events: u32[512] = [0; 512];
     let t_clamped = min(max(eff_timeout, 0), 2147483647) as i32;
     let ready_n = if w.epoll_fd >= 0 {
         edge_epoll_wait_events(

@@ -76,7 +76,7 @@ fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
     for &slot, i in w.conns {
         if !slot.in_use { continue; }
         let bi = slot.h1_buf_idx as i64;
-        let crx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len == 0;
+        let crx_empty = dataplane::slot_client_rx_is_empty(w, slot);
         let ctx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_tx.len == 0;
         let cti = slot.client_tls_buf_idx as i64;
         let ctrx_empty = cti < 0 || cti >= w.tls_bufs.len || w.tls_bufs[cti].rx.len == 0;

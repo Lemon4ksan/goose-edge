@@ -19,7 +19,7 @@ namespace security = wing_security;
 namespace tls = wing_tls;
 
 const MAX_WORKER_CONN_SLOTS:         i32 = 65536;
-const WORKER_EPOLL_BATCH_CAP:        i64 = 256;
+const WORKER_EPOLL_BATCH_CAP:        i64 = 512;
 const WORKER_IDLE_UPSTREAM_CAP:      i64 = 1024;
 const WORKER_IDLE_UPSTREAM_PEEK_NS:  u64 = 50000000;
 const WORKER_UPSTREAM_IDLE_NS:       i64 = 60000000000;
@@ -155,10 +155,10 @@ struct Head64kBuf {
 
 // Lazily allocated HTTP/1.x connection I/O and request-head buffers (allocated after head complete).
 struct H1ConnBufs {
-    client_rx:   u8[..65536]      = [],
-    client_tx:   u8[..65536]      = [],
-    upstream_rx: u8[..65536]      = [],
-    upstream_tx: u8[..65536]      = [],
+    client_rx:   u8[..16384]      = [],
+    client_tx:   u8[..16384]      = [],
+    upstream_rx: u8[..16384]      = [],
+    upstream_tx: u8[..16384]      = [],
     req_head:    ProxyRequestHead = ProxyRequestHead { .. },
 }
 
@@ -209,6 +209,7 @@ struct ConnSlot {
     in_use:                    bool                  = false,
     in_ready_queue:            bool                  = false,
     h2_stream_head:            i32                   = -1,
+    h2_stream_tail:            i32                   = -1,
     h2_req_body_streams:       i32                   = 0,
     h2_window_stalled_streams: i32                   = 0,
     stage:                     ConnStage             = ConnStage.Closing,
@@ -229,6 +230,8 @@ struct ConnSlot {
     client_tls:                tls::TlsEndpoint      = tls::TlsEndpoint { .. },
     client_tls_more_in:        bool                  = false,
     client_tls_wire_pending:   bool                  = false,
+    client_tls_sni_cached:     bool                  = false,
+    client_tls_sni:            u8[..255]             = [],
     has_upstream_tls:          bool                  = false,
     upstream_tls:              tls::TlsEndpoint      = tls::TlsEndpoint { .. },
     upstream_tls_more_in:      bool                  = false,
@@ -319,7 +322,7 @@ enum H2StreamStage {
 }
 
 struct H2TxSlabData {
-    bytes: u8[16384] = [0; 16384],
+    bytes: u8[4096] = [0; 4096],
 }
 
 struct H2TxSlabMeta {

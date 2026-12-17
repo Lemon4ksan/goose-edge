@@ -18,15 +18,15 @@ namespace proxy = wing_proxy;
 namespace tls = wing_tls;
 
 const H2_STREAM_MAX_PER_WORKER:      i64 = 1024;
-const H2_SLAB_BYTES:                 i64 = 16384;
+const H2_SLAB_BYTES:                 i64 = 4096;
 const H2_MAX_REQ_STAGING_PRESSURE:   i64 = 131072;
 const H2_MAX_CONN_TX_SLAB_BYTES:     i64 = 524288;
-const H2_MAX_WORKER_TX_SLABS:        i64 = 4096;
+const H2_MAX_WORKER_TX_SLABS:        i64 = 8192;
 const H2_TX_SLAB_PUMP_ITERS:         i64 = 64;
 const H2_DEFAULT_CLIENT_READ_MS:     u64 = 15000;
 const H2_DEFAULT_CLOSING_MS:         u64 = 5000;
 const H2_MAX_UPSTREAM_HEADER_BYTES:  i64 = 16384;
-const H2_MAX_EVENTS_PER_TICK:        i64 = 128;
+const H2_MAX_EVENTS_PER_TICK:        i64 = 256;
 const H2_CHUNK_PREFIX_RESERVE:       i64 = 16;
 const H2_CHUNK_EOF_LEN:              i64 = 5;
 const H2_TLS_APP_TX_SOFT_CAP:        i64 = 65536;
@@ -433,58 +433,122 @@ fn handle_h2_tls_tx_want_write(
     return if ttx.len > 0 || wn == 0 { 0 } else { 1 };
 }
 
+fn spill_h2_drain_tail(
+    w:         dataplane::WorkerRuntime&,
+    slot:      dataplane::ConnSlot&,
+    off:       i64,
+    n:         i64,
+    ttx_empty: bool,
+) -> bool {
+    guard off >= 0 && off < n && n <= w.h2_drain_scratch.len else { return true; }
+    guard h2_slab_append(
+        w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, w.h2_drain_scratch[off..n],
+    ) else { return false; }
+    if ttx_empty {
+        slot.h2_needs_step = true;
+    }
+    return true;
+}
+
+fn step_h2_tls_app_write(
+    w:             dataplane::WorkerRuntime&,
+    slot:          dataplane::ConnSlot&,
+    chunk:         const u8[:],
+    batch_written: i64&,
+    out_wn:        i64&,
+) -> i32 {
+    let wn, st = tls::tls_endpoint_write_app(slot.client_tls, chunk);
+    out_wn = wn;
+    if wn > 0 {
+        slot.client_tls_wire_pending = true;
+        batch_written += wn;
+    }
+    if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
+        let ww = handle_h2_tls_tx_want_write(w, slot, wn, batch_written);
+        if ww <= 0 { return if ww < 0 { -1 } else { 0 }; }
+        return 2;
+    }
+    guard st == tls::TlsBackendStatus.Ok else { return -1; }
+    if batch_written >= H2_TLS_APP_TX_SOFT_CAP {
+        guard flush_h2_client_tls_tx(w, slot) else { return -1; }
+        batch_written = 0;
+        if dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) > 0 { return 0; }
+    }
+    return 1;
+}
+
+fn prepare_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard dataplane_internal::ensure_conn_client_tls_buf(w, slot) else { return false; }
+    if dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) > 0 {
+        return flush_h2_client_tls_tx(w, slot);
+    }
+    return true;
+}
+
+fn pump_h2_direct_scratch_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    w.h2_drain_scratch.clear();
+    let n = if slot.h2_sess.slot_idx >= 0 {
+        http2::h2_edge_drain_wire(slot.h2_sess, w.h2_drain_scratch)
+    } else {
+        0
+    };
+    defer w.h2_drain_scratch.clear();
+    if n <= 0 || n > w.h2_drain_scratch.len {
+        if !slot.client_tls_wire_pending &&
+           dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0 {
+            return true;
+        }
+        return flush_h2_client_tls_tx(w, slot);
+    }
+    guard prepare_h2_client_tls_tx(w, slot) else { return false; }
+    var off:           i64 = 0;
+    var batch_written: i64 = 0;
+    for _ in H2_TX_SLAB_PUMP_ITERS {
+        let scratch_len = w.h2_drain_scratch.len;
+        guard off >= 0 && off < n && n <= scratch_len else { break; }
+        var wn: i64 = 0;
+        let rc = step_h2_tls_app_write(w, slot, w.h2_drain_scratch[off..n], batch_written, wn);
+        if wn > 0 { off += wn; }
+        guard rc >= 0 else { return false; }
+        if rc == 0 { break; }
+    }
+    let ttx_empty = dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0;
+    guard spill_h2_drain_tail(w, slot, off, n, ttx_empty) else { return false; }
+    return flush_h2_client_tls_tx(w, slot);
+}
+
 fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    if slot.h2_tx_bytes == 0 {
+        return pump_h2_direct_scratch_to_tls(w, slot);
+    }
     guard drain_h2_session_into_slabs(w, slot) else { return false; }
     if slot.h2_tx_bytes == 0 && !slot.client_tls_wire_pending &&
         dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0 {
         return true;
     }
-    guard dataplane_internal::ensure_conn_client_tls_buf(w, slot) else { return false; }
-    let ti = slot.client_tls_buf_idx as i64;
-    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    let ttx .= w.tls_bufs[ti].tx;
-    if ttx.len > 0 {
-        guard flush_h2_client_tls_tx(w, slot) else { return false; }
-    }
+    guard prepare_h2_client_tls_tx(w, slot) else { return false; }
     var pumped_all = true;
     var batch_written: i64 = 0;
     for _ in H2_TX_SLAB_PUMP_ITERS {
-        if slot.h2_tx_bytes == 0 {
-            pumped_all = false;
-            break;
-        }
-        let chunk = h2_slab_peek(w, slot.h2_tx_head_slab);
+        let chunk = if slot.h2_tx_bytes > 0 { h2_slab_peek(w, slot.h2_tx_head_slab) } else { "" };
         if chunk.len == 0 {
             pumped_all = false;
             break;
         }
-        let wn, st = tls::tls_endpoint_write_app(slot.client_tls, chunk);
+        var wn: i64 = 0;
+        let rc = step_h2_tls_app_write(w, slot, chunk, batch_written, wn);
         if wn > 0 {
             h2_slab_consume(w, slot.h2_tx_head_slab, slot.h2_tx_tail_slab, slot.h2_tx_bytes, wn);
-            slot.client_tls_wire_pending = true;
-            batch_written += wn;
         }
-        if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
-            let ww = handle_h2_tls_tx_want_write(w, slot, wn, batch_written);
-            guard ww >= 0 else { return false; }
-            if ww == 0 {
-                pumped_all = false;
-                break;
-            }
-            continue;
-        }
-        guard st == tls::TlsBackendStatus.Ok else { return false; }
-        if batch_written >= H2_TLS_APP_TX_SOFT_CAP {
-            guard flush_h2_client_tls_tx(w, slot) else { return false; }
-            batch_written = 0;
-            if ttx.len > 0 {
-                pumped_all = false;
-                break;
-            }
+        guard rc >= 0 else { return false; }
+        if rc == 0 {
+            pumped_all = false;
+            break;
         }
     }
     guard flush_h2_client_tls_tx(w, slot) else { return false; }
-    if pumped_all && slot.h2_tx_bytes > 0 && ttx.len == 0 {
+    if pumped_all && slot.h2_tx_bytes > 0 &&
+       dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) == 0 {
         slot.h2_needs_step = true;
     }
     return true;
