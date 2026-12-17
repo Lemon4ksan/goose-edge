@@ -15,7 +15,8 @@ x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-squ
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 edge reverse proxy and
 load balancer written in the [Goose programming
 language](https://github.com/aardappel/goose) on top of
-[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`main`, requires Goose `v2026.5`).
+[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.4.0` with
+`SorinS/goose-crypto@v0.9.9`, requires Goose `v2026.5`).
 
 ## Architecture
 
@@ -29,42 +30,44 @@ allocations on request paths.
 | Thread role | Responsibility |
 | :--- | :--- |
 | Acceptors | Bind listening sockets with `net::tcp_listen` and dispatch packed client FDs by `fnv1a_64(client_ip) % workers` over `core::SpscRing`. |
-| Dataplane workers | Drive non-blocking HTTP/1.1, HTTP/2 (`enable_h2`), HTTP/3/QUIC over UDP (`enable_h3`), WebSocket, and SSE proxy state machines across `WorkerRuntime` and `RuntimeSnapshot`. |
-| Coordinator | Process control commands, telemetry aggregation, active backend health checks, SPSC snapshot frames, `SIGHUP` hot reloads, and graceful drain timeouts. |
-| Control server | Serve `/healthz`, `/metrics`, `/_lb/status`, and authenticated runtime mutation endpoints on a dedicated management socket. |
+| Dataplane workers | Drive non-blocking HTTP/1.1, HTTP/2 (`enable_h2`), HTTP/3/QUIC over UDP (`enable_h3`), WebSocket, and SSE proxy state machines across `WorkerRuntime` and `RuntimeSnapshot`, enforcing `strict_sni_host`, `max_conns_per_ip`, and `min_body_rate_bps` / `max_body_timeout_ms` across H1, H2, and H3. |
+| Coordinator | Process control commands, telemetry aggregation, active backend health checks, SPSC snapshot frames (with monotonic ACME ACK correlation IDs), `SIGHUP` hot reloads, and graceful drain timeouts. |
+| Control server | Serve `/healthz`, `/metrics`, `/_lb/status`, and authenticated runtime mutation endpoints on a non-blocking `epoll`-multiplexed listener (`16` slots, `1s` pre-auth deadline, bounded accept backoff). |
 | ACME manager | Publish RFC 8555 HTTP-01 challenges and swap SNI certificates through the coordinator when enabled. |
 
 ## Benchmarks
 
 ### Benchmarks vs. nginx, HAProxy, Envoy, and Caddy
 
-Measured on an Intel Core i5-12400F (12 logical cores) in a reproducible Linux
-container with identical worker counts (`4` workers pinned to CPUs `2-5`), a
-shared multi-threaded C `epoll` + `SO_REUSEPORT` HTTP/1.1 keep-alive origin
-(CPUs `0-1`), load generator pinned to CPUs `6-9`, shared ECDSA P-256 TLS 1.3
-certificate (`ALPN: h2, http/1.1`), `3s` warmup + `15s` measured per scenario,
-and access logging set to `error` only across all five proxies (`0` errors on
-every run):
+Measured on an AMD Ryzen 5 5500U (12 logical cores, WSL2) in a reproducible
+Linux container with identical worker counts (`4` workers pinned to CPUs
+`2-5`), a shared multi-threaded C `epoll` + `SO_REUSEPORT` HTTP/1.1 keep-alive
+origin (CPUs `0-1`), load generator pinned to CPUs `6-9`, shared ECDSA P-256
+TLS 1.3 certificate (`ALPN: h2, http/1.1`), `3s` warmup + `15s` measured per
+scenario, and access logging set to `error` only across all five proxies (`0`
+errors on every run):
 
 ![Throughput comparison](bench/vs-vendors/results/chart_rps.svg)
 
 | Proxy | S1a H1 64B (c=128) | S1b H1 1KB (c=256) | S2 TLS 1.3 H1 (c=128) | S3 TLS 1.3 H2 (c=64, m=32) | S5 64-Route Strip (c=128) | Errors |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **goose-edge** | **234,360** | **226,342** | **148,046** | **231,219** | **236,230** | 0 |
-| nginx `1.24.0` | 204,382 | 190,016 | 141,994 | 192,004 | 192,375 | 0 |
-| HAProxy `2.8.30` | 213,084 | 187,885 | 136,814 | 187,318 | 124,642 | 0 |
-| Envoy `1.32.2` | 62,450 | 59,459 | 56,478 | 69,860 | 59,990 | 0 |
-| Caddy `2.9.1` | 42,913 | 39,889 | 40,572 | 24,015 | 32,746 | 0 |
+| **goose-edge** | **63,970** | **59,573** | **38,826** | **80,032** | **59,716** | 0 |
+| nginx `1.24.0` | 48,582 | 52,805 | 37,619 | 59,461 | 44,244 | 0 |
+| HAProxy `2.8.30` | 57,073 | 50,704 | 36,573 | 60,971 | 38,598 | 0 |
+| Envoy `1.32.2` | 20,505 | 19,819 | 15,912 | 24,685 | 16,166 | 0 |
+| Caddy `2.9.1` | 12,759 | 11,684 | 12,659 | 10,571 | 13,186 | 0 |
 
 Tail latency (`ms`, `p50 / p99`, H2 `mean / max`):
 
+![Tail latency comparison](bench/vs-vendors/results/chart_p99.svg)
+
 | Proxy | S1a p50 / p99 | S1b p50 / p99 | S2 TLS p50 / p99 | S3 H2 mean / max | S5 64-Route p50 / p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **goose-edge** | **0.51 / 1.47** | **1.08 / 2.38** | **0.82 / 1.68** | **8.77 / 28.68** | **0.52 / 0.98** |
-| nginx | 0.61 / 1.06 | 1.30 / 2.25 | 0.90 / 1.45 | 10.53 / 67.10 | 0.66 / 1.38 |
-| HAProxy | 0.58 / 1.00 | 1.32 / 2.38 | 0.91 / 1.76 | 11.13 / 28.55 | 1.00 / 1.72 |
-| Envoy | 1.99 / 3.95 | 4.20 / 7.14 | 2.19 / 3.88 | 29.29 / 54.81 | 2.08 / 3.53 |
-| Caddy | 2.76 / 9.95 | 6.08 / 17.93 | 2.90 / 10.86 | 85.30 / 285.00 | 3.62 / 12.99 |
+| **goose-edge** | **1.94 / 3.46** | **4.21 / 6.84** | 3.18 / 6.36 | **25.62** / 63.33 | **2.08 / 3.63** |
+| nginx | 2.55 / 4.41 | 4.79 / 6.90 | 3.31 / 5.41 | 34.33 / 91.30 | 2.75 / 4.47 |
+| HAProxy | 2.16 / 5.29 | 4.99 / 7.58 | 3.48 / **4.97** | 33.52 / **63.10** | 3.28 / 5.38 |
+| Envoy | 5.90 / 10.83 | 12.24 / 20.03 | 7.83 / 12.50 | 82.84 / 183.04 | 7.51 / 15.24 |
+| Caddy | 9.28 / 35.65 | 20.50 / 64.51 | 9.41 / 33.44 | 193.63 / 703.98 | 9.02 / 33.38 |
 
 ### Startup time and memory footprint
 
@@ -72,11 +75,16 @@ Tail latency (`ms`, `p50 / p99`, H2 `mean / max`):
 
 | Proxy | Cold start (ms) | Idle RSS (MB) | Peak RSS under load (MB) | 2,000 idle conns RSS (MB) |
 | :--- | ---: | ---: | ---: | ---: |
-| **goose-edge** | 10.4 | **16.2** | 102.1 | **18.1** (2000/2000) |
-| nginx | 8.0 | 34.0 | 70.4 | 36.7 (2000/2000) |
-| HAProxy | 50.6 | 20.7 | 61.9 | 22.9 (2000/2000) |
-| Envoy | 40.7 | 52.6 | 140.3 | 82.0 (2000/2000) |
-| Caddy | 31.3 | 40.7 | 236.6 | 95.9 (2000/2000) |
+| **goose-edge** | 36.7 | 26.8 | 125.7 | 29.8 (2000/2000) |
+| nginx | **12.6** | 34.2 | 69.1 | 36.7 (2000/2000) |
+| HAProxy | 71.2 | **20.9** | **61.5** | **23.1** (2000/2000) |
+| Envoy | 53.5 | 52.6 | 145.2 | 82.1 (2000/2000) |
+| Caddy | 48.6 | 39.9 | 254.5 | 86.7 (2000/2000) |
+
+Compared to pre-optimization `v0.3.0` (`a4705bb`) on the same Ryzen 5 5500U
+host, bounded H2/H1 buffer pooling and direct head writes raised TLS H2 (`S3`)
+throughput from `60,875` to `80,032` RPS, cut H2 max latency from `95.01 ms` to
+`63.33 ms`, and reduced peak RSS from `196.01 MB` to `125.7 MB`.
 
 See [bench/vs-vendors/results/RESULTS.md](bench/vs-vendors/results/RESULTS.md)
 and [bench/vs-vendors/configs/](bench/vs-vendors/configs/) for full charts,
@@ -131,7 +139,7 @@ using the same atomic path as `POST /_lb/reload`. On shutdown signals,
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.9";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
-import edge from "github.com/Lemon4ksan/goose-edge@v0.2.0";
+import edge from "github.com/Lemon4ksan/goose-edge@v0.3.0";
 
 fn main() {
     let ok = gateway::run_gateway_from_file(
@@ -149,15 +157,32 @@ fn main() {
 Configuration is a JSON document containing six top-level sections:
 
 - `listeners`: Array of listener entries (`name`, `bind_host`, `bind_port`,
-  `protocol`, `enable_h2`, `enable_h3`). HTTPS listeners negotiate `h2` and
+  `protocol`, `enable_h2`, `enable_h3`, `client_ca_file`, `client_auth`,
+  `client_cert_header`, `sni_certs`). HTTPS listeners negotiate `h2` and
   `http/1.1` over TLS 1.3 ALPN when `enable_h2` is true. Enabling `enable_h3`
   binds a dual-stack UDP QUIC socket on the same port, adds
-  `Alt-Svc: h3=":<port>"`, and emits HTTP/3 `GOAWAY` on drain. With
-  `workers >= 2`, the coordinator binds each UDP socket once and assigns it to
-  worker `0` to prevent `EADDRINUSE` without `SO_REUSEPORT`.
-- `control`: Control plane settings (`bind_host`, `bind_port`, `bearer_token`).
+  `Alt-Svc: h3=":<port>"`, emits HTTP/3 `GOAWAY` on drain, and enforces
+  `strict_sni_host`, `max_conns_per_ip` with idle eviction, and
+  `min_body_rate_bps` / `max_body_timeout_ms`. Setting `client_auth` to
+  `"required"` (listener-level or per `sni_certs` override, with
+  `client_ca_file`) verifies client certificates on TLS 1.3 and disables
+  HTTP/3 UDP binding and `Alt-Svc: h3` advertisement on that listener. Setting
+  `client_cert_header` to `true` forwards the verified leaf certificate in
+  RFC 9440 `Client-Cert` (inbound `Client-Cert` and `Client-Cert-Chain` headers
+  from clients are always stripped). With `workers >= 2`, the coordinator binds
+  each UDP socket once and assigns it to worker `0` to prevent `EADDRINUSE`
+  without `SO_REUSEPORT`.
+- `control`: Control plane settings (`bind_host`, `bind_port`, `bearer_token`)
+  served by a non-blocking `epoll`-multiplexed listener (up to `16` concurrent
+  connections, `1s` pre-auth deadline, and bounded accept error backoff).
 - `pools`: Backend pools (`name`, `policy` such as `round_robin`, `p2c`, or
-  `consistent_hash`, optional `hash_key_source`, `health_check`, `targets`).
+  `consistent_hash`, optional `hash_key_source`, `health_check`,
+  `outlier_detection`, `retry_budget`, `targets`). `outlier_detection` enables
+  worker-local passive ejection (`enabled`, `consecutive_5xx` default `5`,
+  `base_ejection_ms` default `30000`, `max_ejection_percent` default `50`).
+  `retry_budget` bounds upstream retries in a sliding window (`enabled`,
+  `max_retry_percent` default `20`, `min_concurrency` default `3`, `window_ms`
+  default `10000`).
 - `routes`: Routing rules matching `host` and `path_prefix` to a target `pool`,
   with optional `strip_prefix`, `allow_websocket`, `rate_limit`, and
   `disable_response_buffering`.
