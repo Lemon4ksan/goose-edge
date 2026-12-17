@@ -6,7 +6,7 @@ namespace config;
 import std;
 import os;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 
 import .types;
 import .parse_json_internal;

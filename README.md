@@ -102,7 +102,7 @@ python3 bench/vs-vendors/run.py --duration 15 --warmup 3
 
 `goose-edge` can be run as a standalone gateway binary or imported as a Goose
 library package (`edge.goose` + `edge.build`). Tested with Goose `v2026.5` and
-`goose-wing@main` on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
+`goose-wing@v0.4.0` on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
 
 ### 1. Run as a standalone binary
 
@@ -129,8 +129,8 @@ using the same atomic path as `POST /_lb/reload`. On shutdown signals,
 
 ```goose
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import edge from "github.com/Lemon4ksan/goose-edge@v0.2.0";
 
 fn main() {

@@ -4,8 +4,8 @@
 // CHECK: EDGE_CONTROL_TLS_LIVE_OK
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -68,7 +68,7 @@ fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
 
 fn send_https_control_req(
     port:    u16,
-    trust:   const tls::TrustAnchorStore&,
+    trust:   tls::TrustStoreHandle,
     raw_req: const u8[:],
     out_rx:  u8[..4096]&,
 ) {
@@ -169,8 +169,10 @@ fn run_tls_control_live_phase(cert_path: const u8[:], key_path: const u8[:]) {
     assert(port > 0);
 
     let tid = thread_spawn(control_tls_server_worker, TlsWorkerArgs { listener_fd: lfd, cfg: tls_cfg });
-    var trust = tls::TrustAnchorStore { .. };
-    assert(tls::add_trust_anchor_cert_der(trust, cert_der[..]));
+    let trust, ok_trust = tls::trust_store_alloc();
+    assert(ok_trust);
+    defer tls::trust_store_release(trust);
+    assert(tls::trust_store_add_cert_der(trust, cert_der[..]));
 
     // 1. Unauthenticated GET /_lb/status over TLS 1.3 -> 401 Unauthorized
     var rx: u8[..4096] = [];

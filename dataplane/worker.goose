@@ -5,7 +5,7 @@ namespace dataplane;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import config.config;
 import router.router;
 import state.state;
@@ -87,6 +87,8 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.idle_upstreams.clear();
     w.limiters.clear();
     dataplane_internal::release_worker_tls_ctxs(w);
+    tls::trust_store_release(w.upstream_trust_store);
+    w.upstream_trust_store = tls::TrustStoreHandle { .. };
     var tls_env: u8[>..] = [];
     w.force_pure_tls = env("GOOSE_EDGE_TLS_BACKEND", tls_env) &&
         tls_env[..].eq_ascii_fold("pure");
@@ -175,7 +177,8 @@ fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&
         w.epoll_fd = -1;
     }
     clear_worker_pool_storage(w);
-    w.upstream_trust_store = tls::TrustAnchorStore { .. };
+    tls::trust_store_release(w.upstream_trust_store);
+    w.upstream_trust_store = tls::TrustStoreHandle { .. };
     w.upstream_insecure_skip_verify = false;
     w.active_conn_count = 0;
     w.earliest_deadline_ns = 0;
