@@ -18,6 +18,7 @@ import .stream_shared_internal;
 
 namespace core = wing_core;
 namespace http2 = wing_http2;
+namespace proxy = wing_proxy;
 namespace rfc = wing_rfc;
 
 // ---- H2StreamSlot Lifecycle & Pool Management ----------------------------
@@ -243,10 +244,20 @@ fn eval_req_body_budget(
     return 0;
 }
 
-fn calc_h2_stream_relay_deadline(
-    snap:   const state::RuntimeSnapshot&,
-    stream: const dataplane::H2StreamSlot&,
-    now_ns: u64,
+inline fn h3_stream_req_body_pending(stream: const dataplane::H3StreamSlot&) -> bool {
+    if stream.req_end_seen { return false; }
+    if stream.req_body_mode == proxy::StreamBodyMode.FixedLength &&
+       stream.req_body_bytes >= max(stream.req_content_length, 0) {
+        return false;
+    }
+    return true;
+}
+
+fn calc_stream_relay_deadline_core<S>(
+    snap:         const state::RuntimeSnapshot&,
+    stream:       const S&,
+    body_pending: bool,
+    now_ns:       u64,
 ) -> u64 {
     let kind = if stream.disable_buffering {
         dataplane::PoolTimeoutKind.Idle
@@ -255,12 +266,32 @@ fn calc_h2_stream_relay_deadline(
     };
     let to_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
     let base_dl = dataplane_internal::calc_deadline_ns(now_ns, to_ms);
-    if !stream.req_done && !stream.req_end_seen {
+    if body_pending {
         return clamp_req_body_deadline_ns(
             snap, base_dl, stream.req_body_start_ns, stream.req_body_window_start_ns,
         );
     }
     return base_dl;
+}
+
+fn calc_h2_stream_relay_deadline(
+    snap:   const state::RuntimeSnapshot&,
+    stream: const dataplane::H2StreamSlot&,
+    now_ns: u64,
+) -> u64 {
+    return calc_stream_relay_deadline_core(
+        snap, stream, !stream.req_done && !stream.req_end_seen, now_ns,
+    );
+}
+
+fn calc_h3_stream_relay_deadline(
+    snap:   const state::RuntimeSnapshot&,
+    stream: const dataplane::H3StreamSlot&,
+    now_ns: u64,
+) -> u64 {
+    return calc_stream_relay_deadline_core(
+        snap, stream, h3_stream_req_body_pending(stream), now_ns,
+    );
 }
 
 fn emit_h2_stream_access_log(

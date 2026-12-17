@@ -407,6 +407,7 @@ fn process_coordinator_acme_events(
         var ev, has_ev = qpoll<state::AcmeCoordinatorEvent>();
         if !has_ev { break; }
         processed = true;
+        let ev_req_id = ev.req_id;
         let changed = state::apply_acme_event(st, ev);
         state::zeroize_acme_event(ev);
         var ack_ok = changed;
@@ -420,7 +421,7 @@ fn process_coordinator_acme_events(
                 ack_ok = false;
             }
         }
-        let _ = core::spsc_push(gw.acme_ack_ring, if ack_ok { 1 } else { 0 });
+        let _ = core::spsc_push(gw.acme_ack_ring, pack_acme_coord_ack(ev_req_id, ack_ok));
     }
     return processed;
 }

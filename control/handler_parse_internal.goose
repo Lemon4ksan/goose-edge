@@ -13,11 +13,16 @@ namespace core = wing_core;
 namespace http = wing_http;
 namespace rfc = wing_rfc;
 
-const MAX_CONTROL_HEADER_BYTES: i64         = config::MAX_HEADER_BYTES_LIMIT;
-const MAX_CONTROL_BODY_BYTES:   i64         = 65536;
-const MAX_CONTROL_WIRE_BYTES:   i64         = MAX_CONTROL_HEADER_BYTES + MAX_CONTROL_BODY_BYTES + 1024;
-const CONTROL_RECV_TIMEOUT_MS:  u32         = 5000;
-const CONTROL_SERVER_NAME:      const u8[:] = "goose-edge-control";
+const MAX_CONTROL_HEADER_BYTES:   i64         = config::MAX_HEADER_BYTES_LIMIT;
+const MAX_CONTROL_BODY_BYTES:     i64         = 65536;
+const MAX_CONTROL_WIRE_BYTES:     i64         = MAX_CONTROL_HEADER_BYTES + MAX_CONTROL_BODY_BYTES + 1024;
+const CONTROL_RECV_TIMEOUT_MS:    u32         = 5000;
+const CONTROL_AUTH_TIMEOUT_MS:    i64         = 1000;
+const MAX_CONTROL_CONNS:          i64         = 16;
+const CONTROL_ACCEPT_MIN_BACKOFF: i64         = 5;
+const CONTROL_ACCEPT_MAX_BACKOFF: i64         = 200;
+const CONTROL_POLL_TAG_LISTENER:  u64         = 0xFFFF;
+const CONTROL_SERVER_NAME:        const u8[:] = "goose-edge-control";
 
 enum ControlRouteKind {
     Healthz,

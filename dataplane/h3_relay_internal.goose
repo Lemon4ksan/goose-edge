@@ -12,6 +12,7 @@ import .runtime_types;
 import .runtime_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
+import .h2_slot_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
@@ -425,13 +426,7 @@ fn step_h3_stream_relay_body(
     guard si >= 0 && si < w.h3_streams.len else { return; }
     let stream .= w.h3_streams[si];
     if req_moved || resp_moved {
-        let kind = if stream.disable_buffering {
-            dataplane::PoolTimeoutKind.Idle
-        } else {
-            dataplane::PoolTimeoutKind.Read
-        };
-        let r_ms = dataplane_internal::resolve_pool_timeout_ms(snap, stream, kind);
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, r_ms);
+        stream.deadline_ns = calc_h3_stream_relay_deadline(snap, stream, now_ns);
     }
     let ri = stream.relay_buf_idx as i64;
     if stream.resp_fin_sent && stream.tx_slab_bytes == 0 && ri >= 0 && ri < w.relay_bufs.len &&
@@ -444,6 +439,41 @@ inline fn h3_stream_is_pre_write_dial(s: const dataplane::H3StreamSlot&) -> bool
     return s.stage == dataplane::H2StreamStage.ConnectUpstream ||
         s.stage == dataplane::H2StreamStage.UpstreamTlsHandshake ||
         (s.stage == dataplane::H2StreamStage.SendUpstreamHead && !s.upstream_wrote_any);
+}
+
+fn handle_h3_stream_deadline_expired(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    stream_idx: i32,
+    stream:     dataplane::H3StreamSlot&,
+    now_ns:     u64,
+) -> bool {
+    if stream.stage == dataplane::H2StreamStage.RelayBody && h3_stream_req_body_pending(stream) {
+        let brc = eval_req_body_budget(
+            snap, stream.req_body_start_ns, stream.req_body_window_start_ns,
+            stream.req_body_window_bytes, now_ns,
+        );
+        if brc == 0 {
+            stream.deadline_ns = calc_h3_stream_relay_deadline(snap, stream, now_ns);
+            return true;
+        }
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_REQUEST_TIMEOUT, "Request Timeout",
+            dataplane::TelemetryOutcomeFlag.Normal, now_ns,
+        );
+        return false;
+    }
+    if stream.stage == dataplane::H2StreamStage.ConnectUpstream ||
+       stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
+        handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
+    } else {
+        fail_h3_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_GATEWAY_TIMEOUT, "Gateway Timeout",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+    }
+    return false;
 }
 
 fn step_h3_stream_slot(
@@ -469,16 +499,24 @@ fn step_h3_stream_slot(
         return;
     }
     if stream.deadline_ns > 0 && now_ns >= stream.deadline_ns {
-        if stream.stage == dataplane::H2StreamStage.ConnectUpstream ||
-           stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake {
-            handle_h3_stream_connect_failure(w, snap, dec, stream_idx, now_ns);
-        } else {
-            fail_h3_stream_upstream(
-                w, snap, dec, stream_idx, rfc::STATUS_GATEWAY_TIMEOUT, "Gateway Timeout",
-                dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
-            );
+        guard handle_h3_stream_deadline_expired(w, snap, dec, stream_idx, stream, now_ns) else {
+            return;
         }
-        return;
+    } else if stream.stage == dataplane::H2StreamStage.RelayBody && h3_stream_req_body_pending(stream) {
+        let brc = eval_req_body_budget(
+            snap, stream.req_body_start_ns, stream.req_body_window_start_ns,
+            stream.req_body_window_bytes, now_ns,
+        );
+        if brc < 0 {
+            fail_h3_stream_upstream(
+                w, snap, dec, stream_idx, rfc::STATUS_REQUEST_TIMEOUT, "Request Timeout",
+                dataplane::TelemetryOutcomeFlag.Normal, now_ns,
+            );
+            return;
+        }
+        if brc == 0 {
+            stream.deadline_ns = calc_h3_stream_relay_deadline(snap, stream, now_ns);
+        }
     }
     match stream.stage {
         ConnectUpstream => { step_h3_stream_connect(w, snap, dec, stream_idx, now_ns); },

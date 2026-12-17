@@ -374,10 +374,92 @@ fn test_control_allow_insecure_http() {
     assert(cfg.control.allow_insecure_http);
 }
 
+struct AcmeCoordThreadArgs {
+    ack_ring:  core::SpscRing = core::SpscRing { .. },
+    done_ring: core::SpscRing = core::SpscRing { .. },
+}
+
+thread_fn run_acme_coord_ack_worker(args: AcmeCoordThreadArgs) {
+    var cfg = config::EdgeConfig { .. };
+    defer config::reset_edge_config(cfg);
+    var raw: u8[>..] = [];
+    append_base_json(raw, "");
+    assert(config::parse_config_json(raw[..], cfg));
+
+    var st = state::CoordinatorState { .. };
+    var snap = state::RuntimeSnapshot { .. };
+    defer {
+        state::zeroize_runtime_snapshot(snap);
+        state::zeroize_coordinator_state(st);
+    };
+    assert(state::init_coordinator_state(cfg, 1000, st));
+
+    var w_ring, ok_w = core::spsc_init(65536);
+    assert(ok_w);
+    defer core::spsc_close(w_ring);
+    var gw = gateway_internal::GatewayHandles {
+        num_workers:   1,
+        acme_ack_ring: args.ack_ring,
+        ..
+    };
+    gw.coord_rings[0] = w_ring;
+
+    var need_retry = false;
+    var processed_total: i64 = 0;
+    let dl = core::deadline_after(core::millis(3000));
+    while processed_total < 2 && dl.remaining().nanos > 0 {
+        if gateway_internal::process_coordinator_acme_events(st, snap, gw, need_retry) {
+            processed_total += 1;
+            state::spsc_discard_framed_rx(w_ring);
+        }
+        core::sleep(core::millis(1));
+    }
+    let _ = core::spsc_push(args.done_ring, processed_total as u64);
+}
+
+fn test_acme_ack_correlation_ids() {
+    var ack_ring, ok_a = core::spsc_init(16);
+    var done_ring, ok_d = core::spsc_init(4);
+    assert(ok_a && ok_d);
+    defer {
+        core::spsc_close(ack_ring);
+        core::spsc_close(done_ring);
+    };
+
+    // 1. Stale ACK word (mismatched seq) is skipped until matching correlation ID arrives.
+    assert(core::spsc_push(ack_ring, gateway_internal::pack_acme_coord_ack(999, false)));
+    assert(core::spsc_push(ack_ring, gateway_internal::pack_acme_coord_ack(7, true)));
+    assert(gateway_internal::wait_acme_coord_ack(ack_ring, 7));
+
+    // 2. End-to-end bridge + coordinator skips stale ACK (888) and matches monotonic seq 1 & 2.
+    assert(core::spsc_push(ack_ring, gateway_internal::pack_acme_coord_ack(888, false)));
+    let tid = thread_spawn(run_acme_coord_ack_worker, AcmeCoordThreadArgs {
+        ack_ring:  ack_ring,
+        done_ring: done_ring,
+    });
+
+    var bridge = gateway_internal::GatewayAcmeBridge {
+        ack_ring: ack_ring,
+        ..
+    };
+    assert(bridge.next_req_id == 1);
+    assert(wing_client::acme_publish_http01(bridge, "TokCorr0123456789abcd", "TokCorr0123456789abcd.key"));
+    assert(bridge.next_req_id == 2);
+
+    // Clearing a non-existent challenge yields ack_ok = false matched on req_id == 2.
+    wing_client::acme_clear_http01(bridge, "MissingToken012345678");
+    assert(bridge.next_req_id == 3);
+
+    assert(thread_wait(tid));
+    var done_val: u64 = 0;
+    assert(core::spsc_pop(done_ring, done_val) && done_val == 2);
+}
+
 fn main() {
     test_node_id_config_and_status();
     test_http01_challenge_store_and_snapshot_fallback();
     test_acme_leader_lock_and_follower_skip();
     test_control_allow_insecure_http();
+    test_acme_ack_correlation_ids();
     print("EDGE_CLUSTER_ACME_NODE_ID_OK\n");
 }

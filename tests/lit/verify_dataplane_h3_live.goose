@@ -36,6 +36,8 @@ const H3_TAG_RST_ACK:       u32 = 11;
 const H3_TAG_RST_CHK:       u32 = 12;
 const H3_TAG_P0_TOTAL:      u32 = 13;
 const H3_TAG_ALOG_CHK:      u32 = 14;
+const H3_TAG_H3_COUNT:      u32 = 15;
+const H3_TAG_IP_COUNT:      u32 = 16;
 
 const TEST_RSA_N: const u8[256] = [
     0xBA, 0x01, 0x1F, 0x1D, 0x6E, 0xF1, 0xA8, 0x09, 0x6F, 0x85, 0x31, 0x54, 0x48, 0x19, 0xE6, 0x51,
@@ -1094,6 +1096,16 @@ fn handle_worker_query(
             0
         };
         reply_worker_i64(live_tx, tag, ok_a);
+    } else if tag == H3_TAG_H3_COUNT {
+        reply_worker_i64(live_tx, tag, w.h3_active_conn_count);
+    } else if tag == H3_TAG_IP_COUNT {
+        var ip_cnt: i64 = 0;
+        for &ent in w.ip_counts {
+            if ent.state == 1 && ent.ip[..] == "127.0.0.1" {
+                ip_cnt = ent.count;
+            }
+        }
+        reply_worker_i64(live_tx, tag, ip_cnt);
     }
 }
 
@@ -1680,7 +1692,7 @@ fn h3_cli_send_preambles(c: TestH3Client&) {
     h3_cli_send_stream_chunked(c, 10, s_dec[..], false);
 }
 
-fn h3_cli_connect(
+fn h3_cli_try_connect(
     bind_ip:   const u8[:],
     dst_ip:    const u8[:],
     srv_port:  u16,
@@ -1688,8 +1700,9 @@ fn h3_cli_connect(
     trust_pem: const u8[:],
     odcid:     const u8[:],
     scid:      const u8[:],
+    wait_ms:   u64,
     out_c:     TestH3Client&,
-) {
+) -> bool {
     out_c = TestH3Client { srv_port: srv_port, .. };
     assert(out_c.dst_ip.try_set(dst_ip));
     out_c.fd = net::udp_open_dual(bind_ip, 0, 0);
@@ -1727,8 +1740,9 @@ fn h3_cli_connect(
     }
     cli_send_sealed_packet(out_c, quic::QuicHeaderType.Initial, init_plain[..]);
 
-    let dl = wait_deadline_ns(4000);
+    let dl = wait_deadline_ns(wait_ms);
     while !(out_c.handshake_done && out_c.peer_settings) &&
+          !out_c.saw_conn_close &&
           core::as_nanos(core::monotonic_now()) < dl {
         h3_cli_pump(out_c);
         if out_c.app_installed && !out_c.preambles_sent {
@@ -1743,7 +1757,22 @@ fn h3_cli_connect(
         }
         core::sleep(core::millis(1));
     }
-    assert(out_c.handshake_done && out_c.peer_settings);
+    return out_c.handshake_done && out_c.peer_settings && !out_c.saw_conn_close;
+}
+
+fn h3_cli_connect(
+    bind_ip:   const u8[:],
+    dst_ip:    const u8[:],
+    srv_port:  u16,
+    sni:       const u8[:],
+    trust_pem: const u8[:],
+    odcid:     const u8[:],
+    scid:      const u8[:],
+    out_c:     TestH3Client&,
+) {
+    assert(h3_cli_try_connect(
+        bind_ip, dst_ip, srv_port, sni, trust_pem, odcid, scid, 4000, out_c,
+    ));
 }
 
 fn h3_cli_send_request(
@@ -2204,6 +2233,156 @@ fn write_h3_mw_config(
     assert(write_file(cfg_path, cfg_json[..]));
 }
 
+fn verify_h3_ip_limit_eviction_and_body_timeout(
+    up_port:     u16,
+    bad_port:    u16,
+    tls_up_port: u16,
+    cert_path:   const u8[:],
+    key_path:    const u8[:],
+    a_cert:      const u8[:],
+    a_key:       const u8[:],
+    b_cert:      const u8[:],
+    b_key:       const u8[:],
+    trust_a_pem: const u8[:],
+    sse_open_tx: core::SpscRing&,
+    sse_free_tx: core::SpscRing&,
+) {
+    let t_tcp = net::tcp_listen("127.0.0.1", 0, 16);
+    let t_udp = net::udp_open_dual("::", 0, 0);
+    assert(t_tcp > 0 && net::tcp_set_nonblocking(t_tcp, true) && t_udp > 0);
+    defer net::tcp_close(t_tcp);
+    let t_port = net::tcp_getsockname_port(t_udp);
+
+    let s_snap, ok1 = core::spsc_init(2048);
+    let s_stop, ok2 = core::spsc_init(16);
+    let s_live, ok3 = core::spsc_init(32);
+    assert(ok1 && ok2 && ok3);
+    defer {
+        state::spsc_discard_framed_rx(s_snap);
+        core::spsc_close(s_snap);
+        core::spsc_close(s_stop);
+        core::spsc_close(s_live);
+    };
+
+    var coord_sec = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(coord_sec);
+    init_h3_coordinator(
+        t_port, up_port, bad_port, tls_up_port, up_port, 0, cert_path, key_path,
+        a_cert, a_key, b_cert, b_key, "route-sec", true, coord_sec,
+    );
+    coord_sec.runtime.workers = 1;
+    coord_sec.runtime.max_conns_per_ip = 2;
+    coord_sec.runtime.min_body_rate_bps = 4096;
+    coord_sec.runtime.body_rate_window_ms = 150;
+    coord_sec.runtime.max_body_timeout_ms = 400;
+    push_h3_snapshot(coord_sec, s_snap);
+
+    let sec_tid = thread_spawn(run_h3_worker_loop, WorkerRunnerArgs {
+        tcp_fd:             t_tcp,
+        udp_fd:             t_udp,
+        snap_rx:            s_snap,
+        stop_rx:            s_stop,
+        live_tx:            s_live,
+        close_before_final: true,
+        ..
+    });
+
+    // Alert #19: H3 enforces max_conns_per_ip, ip_counts tracking, and idle eviction.
+    var c1 = TestH3Client { .. };
+    let od1: u8[8] = [0xC1, 1, 2, 3, 4, 5, 6, 7];
+    let sc1: u8[4] = [0xD1, 1, 2, 3];
+    h3_cli_connect("127.0.0.1", "127.0.0.1", t_port, "a.example.test", trust_a_pem, od1[..], sc1[..], c1);
+    defer close_test_h3_client(c1);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_H3_COUNT) == 1);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_IP_COUNT) == 1);
+
+    var c2 = TestH3Client { .. };
+    let od2: u8[8] = [0xC2, 1, 2, 3, 4, 5, 6, 7];
+    let sc2: u8[4] = [0xD2, 1, 2, 3];
+    h3_cli_connect("127.0.0.1", "127.0.0.1", t_port, "a.example.test", trust_a_pem, od2[..], sc2[..], c2);
+    defer close_test_h3_client(c2);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_H3_COUNT) == 2);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_IP_COUNT) == 2);
+
+    var c3 = TestH3Client { .. };
+    let od3: u8[8] = [0xC3, 1, 2, 3, 4, 5, 6, 7];
+    let sc3: u8[4] = [0xD3, 1, 2, 3];
+    h3_cli_connect("127.0.0.1", "127.0.0.1", t_port, "a.example.test", trust_a_pem, od3[..], sc3[..], c3);
+    defer close_test_h3_client(c3);
+
+    let dl_ev = wait_deadline_ns(2000);
+    while !c1.saw_conn_close && core::as_nanos(core::monotonic_now()) < dl_ev {
+        h3_cli_pump(c1);
+        core::sleep(core::millis(1));
+    }
+    assert(c1.saw_conn_close);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_H3_COUNT) == 2);
+    assert(query_worker_i64(s_stop, s_live, H3_TAG_IP_COUNT) == 2);
+
+    // Alert #20 (min_body_rate_bps): stalled POST body returns 408 Request Timeout.
+    h3_cli_send_request(c3, 0, "POST", "a.example.test", "/post-64k", "content-length", "4096", false);
+    h3_cli_send_data_paced(c3, 0, "slow", false);
+    let st_rate = pump_client_stream_fin(c3, 0, 2500);
+    assert(c3.streams[st_rate].status == 408);
+
+    // Alert #20 (max_body_timeout_ms): trickling above min_body_rate_bps hits 408 at 400ms.
+    h3_cli_send_request(c3, 4, "POST", "a.example.test", "/post-64k", "content-length", "16384", false);
+    var trickle_ok = false;
+    var trickle_buf: u8[700] = [0x41; 700];
+    let st_abs = find_or_add_cli_stream(c3, 4);
+    let dl_abs = wait_deadline_ns(2500);
+    while !c3.streams[st_abs].fin_seen && core::as_nanos(core::monotonic_now()) < dl_abs {
+        h3_cli_send_data_paced(c3, 4, trickle_buf[..], false);
+        h3_cli_pump(c3);
+        core::sleep(core::millis(60));
+        if c3.streams[st_abs].fin_seen {
+            trickle_ok = true;
+            break;
+        }
+    }
+    assert(trickle_ok && c3.streams[st_abs].status == 408);
+
+    // Alert #19 (non-idle saturation): 2 active streams block a 3rd conn from the same IP.
+    h3_cli_send_request(c2, 0, "GET", "a.example.test", "/sse", "", "", true);
+    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
+    h3_cli_send_request(c3, 8, "GET", "a.example.test", "/sse", "", "", true);
+    wait_spsc_tag(sse_open_tx, H3_TAG_SSE_OPEN);
+
+    var c4 = TestH3Client { .. };
+    let od4: u8[8] = [0xC4, 1, 2, 3, 4, 5, 6, 7];
+    let sc4: u8[4] = [0xD4, 1, 2, 3];
+    let ok_c4 = h3_cli_try_connect(
+        "127.0.0.1", "127.0.0.1", t_port, "a.example.test", trust_a_pem, od4[..], sc4[..], 600, c4,
+    );
+    close_test_h3_client(c4);
+    assert(!ok_c4);
+
+    assert(state::spsc_send_framed_msg(sse_free_tx, H3_TAG_SSE_FREE, "go"));
+    assert(state::spsc_send_framed_msg(sse_free_tx, H3_TAG_SSE_FREE, "go"));
+    let _ = pump_client_stream_fin(c2, 0, 2500);
+    let _ = pump_client_stream_fin(c3, 8, 2500);
+
+    // Client-initiated QUIC CONNECTION_CLOSE decrements both h3_active_conn_count and ip_counts.
+    var close_plain: u8[..32] = [];
+    assert(quic::encode_connection_close_frame(0, 0, "bye", close_plain));
+    cli_send_sealed_packet(c2, quic::QuicHeaderType.OneRtt, close_plain[..]);
+    var dec_ok = false;
+    let dl_dec = wait_deadline_ns(2000);
+    while core::as_nanos(core::monotonic_now()) < dl_dec {
+        if query_worker_i64(s_stop, s_live, H3_TAG_H3_COUNT) == 1 &&
+           query_worker_i64(s_stop, s_live, H3_TAG_IP_COUNT) == 1 {
+            dec_ok = true;
+            break;
+        }
+        core::sleep(core::millis(5));
+    }
+    assert(dec_ok);
+
+    assert(state::spsc_send_framed_msg(s_stop, H3_TAG_STOP, "stop"));
+    assert(wait_spsc_i64(s_live, H3_TAG_FINAL) == 0);
+    assert(thread_wait(sec_tid));
+}
+
 fn verify_multiworker_h3_gateway(
     up_port:   u16,
     cert_path: const u8[:],
@@ -2450,6 +2629,11 @@ fn run_h3_drain_and_disable_checks(
     let s60 = pump_client_stream_fin(ca, 60);
     assert(ca.streams[s60].status == 200 && ca.streams[s60].body[..] == "alpha");
 
+    // Alert #18: strict_sni_host rejects H3 authority mismatch with 421 Misdirected Request.
+    h3_cli_send_request(ca, 64, "GET", "b.example.test", "/get-a", "", "", true);
+    let s64 = pump_client_stream_fin(ca, 64);
+    assert(ca.streams[s64].status == 421);
+
     coord_v3.is_draining = true;
     coord_v3.config_version = 4;
     push_h3_snapshot(coord_v3, snap_tx);
@@ -2630,6 +2814,11 @@ fn main() {
     verify_h3_multistream_teardown(
         up_port, bad_port, tls_up_port, def_cert_path, def_key_path,
         cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], trust_a_pem[..], sse_open_tx,
+    );
+    verify_h3_ip_limit_eviction_and_body_timeout(
+        up_port, bad_port, tls_up_port, def_cert_path, def_key_path,
+        cert_a_pem[..], key_a_pem[..], cert_b_pem[..], key_b_pem[..], trust_a_pem[..],
+        sse_open_tx, sse_free_tx,
     );
     verify_multiworker_h3_gateway(up_port, def_cert_path, def_key_path, def_cert_pem[..]);
 

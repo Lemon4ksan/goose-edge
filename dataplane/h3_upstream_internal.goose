@@ -13,6 +13,7 @@ import .runtime_internal;
 import .conn_io_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
+import .h2_slot_internal;
 import .h2_relay_internal;
 import .h3_slot_internal;
 import .h3_wire_internal;
@@ -334,10 +335,7 @@ fn step_h3_stream_send_head(
         );
         stream.up_head_sent_off = 0;
         stream.stage = dataplane::H2StreamStage.RelayBody;
-        let r_ms = dataplane_internal::resolve_pool_timeout_ms(
-            snap, stream, dataplane::PoolTimeoutKind.Read,
-        );
-        stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, r_ms);
+        stream.deadline_ns = calc_h3_stream_relay_deadline(snap, stream, now_ns);
     }
 }
 

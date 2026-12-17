@@ -125,16 +125,33 @@ thread_fn control_plane_thread(args: ControlThreadArgs) {
     );
 }
 
-fn wait_acme_coord_ack(ack_ring: const core::SpscRing&) -> bool {
+fn wait_acme_coord_ack(ack_ring: const core::SpscRing&, expected_req_id: u64) -> bool {
+    let want_id = expected_req_id & ACME_ACK_ID_MASK;
+    guard want_id != 0 else { return false; }
     let dl = core::deadline_after(core::millis(ACME_BRIDGE_TIMEOUT_MS));
     while dl.remaining().nanos > 0 && !gateway_acme_should_stop() {
         var ack_val = 0 as u64;
         if core::spsc_pop(ack_ring, ack_val) {
-            return ack_val == 1;
+            if (ack_val & ACME_ACK_ID_MASK) == want_id {
+                return (ack_val & ACME_ACK_OK_BIT) != 0;
+            }
+            continue;
         }
         sleep_ms(1);
     }
     return false;
+}
+
+fn submit_acme_coord_event(
+    b:  GatewayAcmeBridge&,
+    ev: state::AcmeCoordinatorEvent&,
+) -> bool {
+    let masked = b.next_req_id & ACME_ACK_ID_MASK;
+    let req_id = if masked == 0 { 1 } else { masked };
+    b.next_req_id = if req_id >= ACME_ACK_ID_MASK { 1 } else { req_id + 1 };
+    ev.req_id = req_id;
+    guard qput(ev) else { return false; }
+    return wait_acme_coord_ack(b.ack_ring, req_id);
 }
 
 fn wing_client::acme_publish_http01(
@@ -156,8 +173,7 @@ fn wing_client::acme_publish_http01(
     var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.PublishHttp01, .. };
     defer state::zeroize_acme_event(ev);
     guard ev.token.try_set(token) && ev.key_auth.try_set(key_auth) else { return false; }
-    guard qput(ev) else { return false; }
-    guard gateway_internal::wait_acme_coord_ack(b.ack_ring) else { return false; }
+    guard gateway_internal::submit_acme_coord_event(b, ev) else { return false; }
     committed = true;
     return true;
 }
@@ -169,9 +185,7 @@ fn wing_client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token
     var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.ClearHttp01, .. };
     defer state::zeroize_acme_event(ev);
     guard ev.token.try_set(token) else { return; }
-    if qput(ev) {
-        let _ = gateway_internal::wait_acme_coord_ack(b.ack_ring);
-    }
+    let _ = gateway_internal::submit_acme_coord_event(b, ev);
 }
 
 fn acme_mgr::acme_publish_tls_alpn01(
@@ -184,8 +198,7 @@ fn acme_mgr::acme_publish_tls_alpn01(
     defer state::zeroize_acme_event(ev);
     guard ev.domain.try_set(domain) && ev.key_pem.try_set(key_pem) else { return false; }
     ev.cert_pem.append(cert_pem);
-    guard qput(ev) else { return false; }
-    return gateway_internal::wait_acme_coord_ack(b.ack_ring);
+    return gateway_internal::submit_acme_coord_event(b, ev);
 }
 
 fn acme_mgr::acme_clear_tls_alpn01(
@@ -195,9 +208,7 @@ fn acme_mgr::acme_clear_tls_alpn01(
     var ev = state::AcmeCoordinatorEvent { kind: state::AcmeEventKind.ClearTlsAlpn01, .. };
     defer state::zeroize_acme_event(ev);
     guard ev.domain.try_set(domain) else { return; }
-    if qput(ev) {
-        let _ = gateway_internal::wait_acme_coord_ack(b.ack_ring);
-    }
+    let _ = gateway_internal::submit_acme_coord_event(b, ev);
 }
 
 fn acme_mgr::acme_install_sni_cert(
@@ -210,8 +221,7 @@ fn acme_mgr::acme_install_sni_cert(
     defer state::zeroize_acme_event(ev);
     guard ev.domain.try_set(domain) && ev.key_pem.try_set(key_pem) else { return false; }
     ev.cert_pem.append(cert_pem);
-    guard qput(ev) else { return false; }
-    return gateway_internal::wait_acme_coord_ack(b.ack_ring);
+    return gateway_internal::submit_acme_coord_event(b, ev);
 }
 
 thread_fn acme_manager_thread(args: AcmeThreadArgs) {

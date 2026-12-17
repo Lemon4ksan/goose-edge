@@ -52,66 +52,182 @@ fn listen_control_socket(cfg: const config::ControlConfig&) -> i64 {
     return fd;
 }
 
-fn serve_control_connection<Exec>(
-    conn_fd: i64,
-    cfg:     const config::ControlConfig&,
-    use_tls: bool,
-    tls_cfg: const tls::TlsBackendConfig&,
-    exec:    Exec&,
+fn dispatch_parsed_control_slot<Exec>(
+    mux:      control_internal::ControlMux&,
+    slot_idx: i64,
+    cfg:      const config::ControlConfig&,
+    req:      http::Request&,
+    exec:     Exec&,
+    now_ms:   i64,
 ) {
-    var tr: net::Transport = net::Transport.Disconnected;
-    if use_tls {
-        let slot_id, _, st = tls::endpoint_server_handshake_fd(
-            conn_fd, tls_cfg, control_internal::CONTROL_RECV_TIMEOUT_MS,
-        );
-        guard st == tls::TlsBackendStatus.Ok && slot_id >= 0 else {
-            net::tcp_close(conn_fd);
-            return;
-        }
-        tr = net::Transport.TlsBackend { fd: conn_fd, endpoint_slot: slot_id };
-    } else {
-        tr = net::Transport.Tcp { fd: conn_fd };
-    }
-    defer {
-        if !use_tls {
-            control_internal::drain_and_shutdown_plain_tcp(conn_fd);
-        }
-        tr.close();
-    };
+    guard slot_idx >= 0 && slot_idx < mux.wire_bufs.len else { return; }
+    let io_buf .= mux.wire_bufs[slot_idx].data;
+    core::secure_zeroize_slice(io_buf[..]);
+    io_buf.clear();
 
-    var in_buf:   u8[>..] = [];
-    var wire_out: u8[>..] = [];
-    var req = http::new_request("GET", "");
     var res = http::Response { .. };
     defer {
-        core::secure_zeroize_slice(in_buf[..]);
-        in_buf.clear();
         core::secure_zeroize_slice(res.body[..]);
         res.body.clear();
-        core::secure_zeroize_slice(wire_out[..]);
-        wire_out.clear();
+    };
+    dispatch_control_http(req, res, cfg.bearer_token[..], is_control_draining(exec), exec);
+    http::set_header(res, "Connection", "close");
+    server::serialize_http1_response(res, control_internal::CONTROL_SERVER_NAME, io_buf);
+
+    guard slot_idx < mux.slots.len else { return; }
+    let slot .= mux.slots[slot_idx];
+    slot.wire_tx_off = 0;
+    slot.stage = control_internal::ControlConnStage.WriteResponse;
+    slot.deadline_ms = core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
+}
+
+fn enter_control_parse_error(
+    mux:      control_internal::ControlMux&,
+    slot_idx: i64,
+    parse_st: server::H1WireParseStatus,
+    now_ms:   i64,
+) {
+    guard slot_idx >= 0 && slot_idx < mux.wire_bufs.len else { return; }
+    let io_buf .= mux.wire_bufs[slot_idx].data;
+    core::secure_zeroize_slice(io_buf[..]);
+    io_buf.clear();
+    control_internal::serialize_control_parse_error(parse_st, io_buf);
+    guard slot_idx < mux.slots.len else { return; }
+    let slot .= mux.slots[slot_idx];
+    slot.wire_tx_off = 0;
+    slot.stage = control_internal::ControlConnStage.WriteResponse;
+    slot.deadline_ms = core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
+}
+
+fn step_control_read_request<Exec>(
+    mux:      control_internal::ControlMux&,
+    slot_idx: i64,
+    cfg:      const config::ControlConfig&,
+    exec:     Exec&,
+    now_ms:   i64,
+) -> bool {
+    guard slot_idx >= 0 && slot_idx < mux.slots.len && slot_idx < mux.wire_bufs.len else {
+        return false;
+    }
+    var chunk: u8[4096] = [0; 4096];
+    var req = http::new_request("GET", "");
+    defer {
+        core::secure_zeroize_slice(chunk[..]);
         control_internal::zeroize_control_request(req);
     };
+    for _ in 64 {
+        let recvd = control_internal::ctrl_read_app_chunk(mux, slot_idx, chunk[..]);
+        if recvd == -2 { return true; }
+        if recvd < 0 { return false; }
+        guard slot_idx < mux.wire_bufs.len else { return false; }
+        let io_buf .= mux.wire_bufs[slot_idx].data;
+        if recvd == 0 {
+            guard io_buf.len > 0 else { return false; }
+            enter_control_parse_error(mux, slot_idx, server::H1WireParseStatus.BadRequest, now_ms);
+            return true;
+        }
+        guard recvd <= (chunk.len as i32) else { return false; }
+        if io_buf.len > control_internal::MAX_CONTROL_WIRE_BYTES - (recvd as i64) ||
+           !io_buf.try_append(chunk[..recvd]) {
+            enter_control_parse_error(
+                mux, slot_idx, server::H1WireParseStatus.ContentTooLarge, now_ms,
+            );
+            return true;
+        }
+        control_internal::zeroize_control_request(req);
+        let parse_st, consumed = server::parse_http1_wire_request_with_limits(
+            io_buf[..], req, control_internal::MAX_CONTROL_HEADER_BYTES,
+            control_internal::MAX_CONTROL_BODY_BYTES,
+        );
+        if parse_st == server::H1WireParseStatus.Ok && consumed > 0 {
+            dispatch_parsed_control_slot(mux, slot_idx, cfg, req, exec, now_ms);
+            return true;
+        }
+        if parse_st != server::H1WireParseStatus.Incomplete {
+            enter_control_parse_error(mux, slot_idx, parse_st, now_ms);
+            return true;
+        }
+    }
+    return true;
+}
 
-    guard control_internal::read_control_wire_request(tr, in_buf, req, wire_out) else { return; }
+fn step_one_control_slot<Exec>(
+    mux:      control_internal::ControlMux&,
+    slot_idx: i64,
+    cfg:      const config::ControlConfig&,
+    exec:     Exec&,
+    now_ms:   i64,
+) {
+    guard slot_idx >= 0 && slot_idx < mux.slots.len else { return; }
+    mux.slots[slot_idx].needs_step = false;
+    if mux.slots[slot_idx].stage == control_internal::ControlConnStage.TlsHandshake {
+        guard control_internal::step_control_tls_handshake(mux, slot_idx) else {
+            control_internal::close_control_slot(mux, slot_idx);
+            return;
+        }
+    }
+    guard slot_idx < mux.slots.len else { return; }
+    if mux.slots[slot_idx].stage == control_internal::ControlConnStage.ReadRequest {
+        guard step_control_read_request(mux, slot_idx, cfg, exec, now_ms) else {
+            control_internal::close_control_slot(mux, slot_idx);
+            return;
+        }
+    }
+    guard slot_idx < mux.slots.len else { return; }
+    if mux.slots[slot_idx].stage == control_internal::ControlConnStage.WriteResponse {
+        let wrc = control_internal::step_control_write_response(mux, slot_idx);
+        if wrc != 0 {
+            control_internal::close_control_slot(mux, slot_idx);
+            return;
+        }
+    }
+    if !control_internal::sync_control_slot_poll(mux, slot_idx) {
+        control_internal::close_control_slot(mux, slot_idx);
+    }
+}
 
-    let draining = is_control_draining(exec);
-    dispatch_control_http(req, res, cfg.bearer_token[..], draining, exec);
-    http::set_header(res, "Connection", "close");
-
-    wire_out.clear();
-    server::serialize_http1_response(res, control_internal::CONTROL_SERVER_NAME, wire_out);
-    let _ = control_internal::send_all_transport(tr, wire_out[..]);
+fn step_control_ready_and_deadlines<Exec>(
+    mux:    control_internal::ControlMux&,
+    nev:    i32,
+    cfg:    const config::ControlConfig&,
+    exec:   Exec&,
+    now_ms: i64,
+) {
+    for ei in (nev as i64) {
+        guard ei < mux.poll_tags.len else { break; }
+        let tag = mux.poll_tags[ei];
+        let si = tag as i64;
+        if tag != control_internal::CONTROL_POLL_TAG_LISTENER && si >= 0 && si < mux.slots.len {
+            mux.slots[si].needs_step = true;
+        }
+    }
+    for i in mux.slots.len {
+        guard i < mux.slots.len else { break; }
+        let s .= mux.slots[i];
+        guard s.stage != control_internal::ControlConnStage.Free else { continue; }
+        if s.deadline_ms > 0 && now_ms >= s.deadline_ms {
+            control_internal::close_control_slot(mux, i);
+            continue;
+        }
+        if s.needs_step {
+            step_one_control_slot(mux, i, cfg, exec, now_ms);
+        }
+    }
 }
 
 // Serves Control Plane HTTP/1.1 (or TLS 1.3) requests on an already-bound `listener_fd`
-// until `StopFn()` returns `true`. Enforces security preconditions fail-closed.
+// until `StopFn()` returns `true`. Enforces non-blocking multiplexed I/O, bounded pre-auth
+// deadlines, accept-error backoff, and fail-closed socket teardown.
 fn serve_control_listener<Exec, StopFn: fn() -> bool>(
     listener_fd: i64,
     cfg:         const config::ControlConfig&,
     exec:        Exec&,
 ) -> bool {
-    guard listener_fd > 0 && validate_listener_security(cfg) else { return false; }
+    guard listener_fd > 0 &&
+        net::tcp_getsockname_port(listener_fd) > 0 &&
+        validate_listener_security(cfg) else {
+        return false;
+    }
 
     let use_tls = cfg.tls.cert_file.len > 0 && cfg.tls.key_file.len > 0;
     var tls_cfg = tls::TlsBackendConfig { .. };
@@ -119,12 +235,35 @@ fn serve_control_listener<Exec, StopFn: fn() -> bool>(
         guard control_internal::build_control_tls_config(cfg, tls_cfg) else { return false; }
     }
 
+    var mux = control_internal::ControlMux { .. };
+    mux.epfd = net::epoll_create();
+    guard mux.epfd >= 0 else { return false; }
+    defer {
+        control_internal::close_all_control_slots(mux);
+        if mux.epfd >= 0 {
+            let _ = net::epoll_del(mux.epfd, listener_fd);
+            net::epoll_close(mux.epfd);
+            mux.epfd = -1;
+        }
+    };
+    guard net::epoll_add(
+        mux.epfd, listener_fd, net::EPOLL_READ, control_internal::CONTROL_POLL_TAG_LISTENER,
+    ) else {
+        return false;
+    }
+
+    var backoff_ms = control_internal::CONTROL_ACCEPT_MIN_BACKOFF;
     while !StopFn() {
-        let conn = net::tcp_accept(listener_fd, 100);
-        if conn <= 0 { continue; }
-        let _ = net::tcp_set_nodelay(conn, true);
-        let _ = net::tcp_set_user_timeout(conn, control_internal::CONTROL_RECV_TIMEOUT_MS);
-        serve_control_connection(conn, cfg, use_tls, tls_cfg, exec);
+        let pre_ms = (core::as_nanos(core::monotonic_now()) / 1000000) as i64;
+        let poll_ms = control_internal::calc_control_poll_timeout_ms(mux, pre_ms);
+        let nev = net::epoll_wait(mux.epfd, mux.poll_fds, mux.poll_tags, poll_ms);
+        let now_ms = (core::as_nanos(core::monotonic_now()) / 1000000) as i64;
+        var fatal_err = false;
+        control_internal::accept_pending_control_conns(
+            mux, listener_fd, use_tls, tls_cfg, backoff_ms, fatal_err, now_ms,
+        );
+        guard !fatal_err else { return false; }
+        step_control_ready_and_deadlines(mux, nev, cfg, exec, now_ms);
     }
     return true;
 }
