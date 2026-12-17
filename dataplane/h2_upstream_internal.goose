@@ -459,3 +459,53 @@ fn step_h2_stream_send_head(
         stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
     }
 }
+
+fn send_or_queue_h2_upstream_head(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    stream_idx: i32,
+    now_ns:     u64,
+) -> bool {
+    let si: i64 = stream_idx;
+    guard si >= 0 && si < w.h2_streams.len else { return true; }
+    let stream .= w.h2_streams[si];
+    guard stream.in_use else { return true; }
+    if stream.stage != dataplane::H2StreamStage.SendUpstreamHead ||
+       stream.has_upstream_tls || stream.upstream_tx_buf_idx >= 0 {
+        let was_send_head = stream.stage == dataplane::H2StreamStage.SendUpstreamHead;
+        if dec.upstream_head.len > 0 {
+            guard h2_slab_append(
+                w, stream.up_head_head_slab, stream.up_head_tail_slab,
+                stream.up_head_bytes, dec.upstream_head[..],
+            ) else { return false; }
+        }
+        if was_send_head {
+            step_h2_stream_send_head(w, snap, dec, stream_idx, now_ns);
+        }
+        return true;
+    }
+    let head_len = dec.upstream_head.len;
+    let n = if head_len > 0 { net::tcp_send(stream.upstream_fd, dec.upstream_head[..]) } else { 0 };
+    if n < 0 && n != -2 {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return true;
+    }
+    let sent = if n > 0 { min(n as i64, head_len) } else { 0 };
+    if sent > 0 { stream.upstream_wrote_any = true; }
+    if sent >= head_len {
+        stream.upstream_wrote_any = true;
+        stream.stage = dataplane::H2StreamStage.RelayBody;
+        stream.deadline_ns = calc_h2_stream_relay_deadline(snap, stream, now_ns);
+        return true;
+    }
+    let cur_len = dec.upstream_head.len;
+    guard sent >= 0 && sent <= cur_len else { return true; }
+    return h2_slab_append(
+        w, stream.up_head_head_slab, stream.up_head_tail_slab,
+        stream.up_head_bytes, dec.upstream_head[sent..],
+    );
+}

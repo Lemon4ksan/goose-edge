@@ -27,14 +27,16 @@ fn link_h2_stream_to_conn(w: dataplane::WorkerRuntime&, conn_idx: i32, stream_id
     let ci: i64 = conn_idx;
     let si: i64 = stream_idx;
     guard ci >= 0 && ci < w.conns.len && si >= 0 && si < w.h2_streams.len else { return; }
-    let old_head = w.conns[ci].h2_stream_head;
+    let old_tail = w.conns[ci].h2_stream_tail;
     w.h2_streams[si].conn_idx = conn_idx;
-    w.h2_streams[si].prev_on_conn = -1;
-    w.h2_streams[si].next_on_conn = old_head;
-    if old_head >= 0 && old_head < w.h2_streams.len {
-        w.h2_streams[old_head].prev_on_conn = stream_idx;
+    w.h2_streams[si].prev_on_conn = old_tail;
+    w.h2_streams[si].next_on_conn = -1;
+    if old_tail >= 0 && old_tail < w.h2_streams.len {
+        w.h2_streams[old_tail].next_on_conn = stream_idx;
+    } else {
+        w.conns[ci].h2_stream_head = stream_idx;
     }
-    w.conns[ci].h2_stream_head = stream_idx;
+    w.conns[ci].h2_stream_tail = stream_idx;
 }
 
 fn unlink_h2_stream_from_conn(w: dataplane::WorkerRuntime&, stream_idx: i32) {
@@ -50,6 +52,8 @@ fn unlink_h2_stream_from_conn(w: dataplane::WorkerRuntime&, stream_idx: i32) {
     }
     if next_i >= 0 && next_i < w.h2_streams.len {
         w.h2_streams[next_i].prev_on_conn = prev_i;
+    } else if c_idx >= 0 && c_idx < w.conns.len && w.conns[c_idx].h2_stream_tail == stream_idx {
+        w.conns[c_idx].h2_stream_tail = prev_i;
     }
     w.h2_streams[si].prev_on_conn = -1;
     w.h2_streams[si].next_on_conn = -1;

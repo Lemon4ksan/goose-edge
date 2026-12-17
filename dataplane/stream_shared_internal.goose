@@ -145,7 +145,7 @@ fn emit_stream_access_log_common<S>(
     );
 }
 
-fn init_stream_common_from_decision<S>(
+fn init_stream_common_metadata<S>(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     dec:          const dataplane::CoreDecision&,
@@ -193,6 +193,24 @@ fn init_stream_common_from_decision<S>(
         now_ns,
         dataplane_internal::resolve_pool_timeout_ms(snap, stream, dataplane::PoolTimeoutKind.Connect),
     );
+    return true;
+}
+
+fn init_stream_common_from_decision<S>(
+    w:            dataplane::WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    dec:          const dataplane::CoreDecision&,
+    stream:       S&,
+    listener_idx: i32,
+    req_head:     const dataplane::ProxyRequestHead&,
+    end_stream:   bool,
+    now_ns:       u64,
+) -> bool {
+    guard init_stream_common_metadata(
+        w, snap, dec, stream, listener_idx, req_head, end_stream, now_ns,
+    ) else {
+        return false;
+    }
     return h2_slab_append(
         w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes,
         dec.upstream_head[..],

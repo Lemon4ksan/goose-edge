@@ -263,22 +263,6 @@ fn sweep_worker_deadlines(w: dataplane::WorkerRuntime&, now_ns: u64) {
     w.earliest_deadline_ns = next_min;
 }
 
-fn note_h2_conn_deadlines(w: dataplane::WorkerRuntime&, conn_idx: i32) {
-    let ci: i64 = conn_idx;
-    guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return; }
-    note_worker_deadline(w, w.conns[ci].deadline_ns);
-    var cur = w.conns[ci].h2_stream_head;
-    for _ in w.h2_streams.len {
-        guard cur >= 0 && cur < w.h2_streams.len else { break; }
-        let hs .= w.h2_streams[cur];
-        let nxt = hs.next_on_conn;
-        if hs.in_use {
-            note_worker_deadline(w, hs.deadline_ns);
-        }
-        cur = nxt;
-    }
-}
-
 fn enqueue_next_ready_conn(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     let ci = conn_idx as i64;
     guard ci >= 0 && ci < w.conns.len else { return; }

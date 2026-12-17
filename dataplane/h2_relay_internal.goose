@@ -253,37 +253,38 @@ fn parse_h2_upstream_head(
     out_arena: http::OverflowArena&,
     out_meta:  dataplane_internal::UpstreamSpillHeadMeta&,
 ) -> i32 {
-    http::reset_for_keep_alive(out_hdrs);
     http::reset_for_keep_alive(tmp_hdrs);
-    http::reset_overflow_arena(out_arena);
-    out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
-    var committed = false;
-    defer if !committed {
-        http::reset_for_keep_alive(out_hdrs);
-        http::reset_overflow_arena(out_arena);
-        out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
-    };
 
     let hdr_end = core::fast_find_crlfcrlf(raw);
     guard hdr_end >= 0 else {
+        http::reset_for_keep_alive(out_hdrs);
+        http::reset_overflow_arena(out_arena);
+        out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
         return if raw.len < H2_MAX_UPSTREAM_HEADER_BYTES { 0 } else { -1 };
     }
     let local_end = core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
     guard local_end >= 0 && local_end <= raw.len &&
         local_end <= H2_MAX_UPSTREAM_HEADER_BYTES else {
+        http::reset_for_keep_alive(out_hdrs);
+        http::reset_overflow_arena(out_arena);
+        out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
         return -1;
     }
 
     var tmp_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(tmp_arena);
     let perr = http::parse_response_headers_with_overflow(raw[..local_end], tmp_hdrs, tmp_arena, false);
-    guard perr == http::HeaderParseError.None else { return -1; }
+    guard perr == http::HeaderParseError.None else {
+        http::reset_for_keep_alive(out_hdrs);
+        http::reset_overflow_arena(out_arena);
+        out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
+        return -1;
+    }
 
     guard dataplane_internal::finalize_upstream_head_spill(
         tmp_hdrs, tmp_arena, tmp_hdrs.status_code, method, local_end,
         out_hdrs, out_arena, out_meta,
     ) else { return -1; }
-    committed = true;
     return 1;
 }
 
@@ -985,6 +986,168 @@ fn try_send_compressed_h2_fast_resp(
     return 1;
 }
 
+fn append_h2_proxy_policy_headers_no_spill(
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+    status_code:  i32,
+    scan:         const dataplane_internal::FastH1RespScan&,
+    out_hdrs:     http::HeaderMap&,
+) -> bool {
+    let via_name = dataplane_internal::resolve_via_name(snap);
+    var via_val: u8[..48] = [];
+    guard via_val.try_append("1.1 ") && via_val.try_append(via_name) else { return false; }
+    guard http::append_header(out_hdrs, "via", via_val[..]) else { return false; }
+    if !scan.has_server {
+        guard http::append_header(out_hdrs, "server", via_name) else { return false; }
+    }
+    if !proxy::is_interim_1xx_status(status_code) && !scan.has_altsvc &&
+       listener_idx >= 0 && listener_idx < snap.listeners.len {
+        var altsvc: u8[..64] = [];
+        dataplane_internal::format_listener_altsvc_value(snap.listeners[listener_idx], altsvc);
+        if altsvc.len > 0 {
+            guard http::append_header(out_hdrs, "alt-svc", altsvc[..]) else { return false; }
+        }
+    }
+    return true;
+}
+
+fn build_fast_h2_resp_headers(
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+    status_code:  i32,
+    scan:         const dataplane_internal::FastH1RespScan&,
+    src_hdrs:     const http::HeaderMap&,
+    out_hdrs:     http::HeaderMap&,
+) -> bool {
+    http::reset_for_keep_alive(out_hdrs);
+    for &ent in src_hdrs.entries {
+        let hn = http::entry_name(src_hdrs, ent);
+        if http::is_hop_by_hop_header_name(hn) { continue; }
+        let hv = http::entry_value(src_hdrs, ent);
+        guard http::append_header(out_hdrs, hn, hv) else { return false; }
+    }
+    return append_h2_proxy_policy_headers_no_spill(snap, listener_idx, status_code, scan, out_hdrs);
+}
+
+fn send_h2_fast_no_spill_headers(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    slot:       dataplane::ConnSlot&,
+    stream:     dataplane::H2StreamSlot&,
+    stream_idx: i32,
+    sc:         i32,
+    is_empty:   bool,
+    now_ns:     u64,
+) -> bool {
+    var sent_hdrs = http2::h2_edge_send_headers(
+        slot.h2_sess, stream.stream_id, sc, w.up_head_scratch.headers, is_empty,
+    );
+    if !sent_hdrs {
+        if !pump_h2_tx_to_tls(w, slot) {
+            close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
+            return false;
+        }
+        sent_hdrs = http2::h2_edge_send_headers(
+            slot.h2_sess, stream.stream_id, sc, w.up_head_scratch.headers, is_empty,
+        );
+    }
+    guard sent_hdrs else {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
+        return false;
+    }
+    return true;
+}
+
+fn finish_h2_fast_scratch_send(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    slot:       dataplane::ConnSlot&,
+    stream:     dataplane::H2StreamSlot&,
+    stream_idx: i32,
+    meta:       const dataplane_internal::UpstreamSpillHeadMeta&,
+    is_empty:   bool,
+    n:          i64,
+    now_ns:     u64,
+) -> i32 {
+    stream.resp_head_parsed = true;
+    stream.resp_head_sent = true;
+    stream.last_resp_status = meta.status_code;
+    guard apply_h2_stream_resp_framing(w, stream, meta, is_empty) else {
+        close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
+        return -1;
+    }
+    var body_off = meta.consumed;
+    if is_empty {
+        stream.resp_fin_sent = true;
+    } else if !send_h2_fast_scratch_body(w, snap, dec, slot, stream, stream_idx, n, body_off, now_ns) {
+        return -1;
+    }
+    if body_off < n && !spill_scratch_to_h2_stream_rx(w, stream, body_off, n) {
+        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
+        return -1;
+    }
+    return 1;
+}
+
+fn try_send_fast_h2_no_spill_scratch_resp(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    dec:        dataplane::CoreDecision&,
+    slot:       dataplane::ConnSlot&,
+    stream:     dataplane::H2StreamSlot&,
+    stream_idx: i32,
+    n:          i64,
+    now_ns:     u64,
+) -> i32 {
+    let hdr_end = core::fast_find_crlfcrlf(w.io_scratch[..n]);
+    guard hdr_end >= 0 else { return 0; }
+    let local_end = core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
+    guard local_end > 0 && local_end <= n && local_end <= 8192 else { return 0; }
+    http::reset_for_keep_alive(w.tmp_hdrs_scratch);
+    guard http::parse_response_headers(
+        w.io_scratch[..local_end], w.tmp_hdrs_scratch, false,
+    ) == http::HeaderParseError.None else {
+        return 0;
+    }
+    let sc = w.tmp_hdrs_scratch.status_code;
+    guard !proxy::is_interim_1xx_status(sc) && sc != rfc::STATUS_SWITCHING_PROTOCOLS &&
+        !rfc::is_empty_body_status(sc) && !stream.req_method[..].eq_ascii_fold("HEAD") else {
+        return 0;
+    }
+    let scan = dataplane_internal::scan_fast_h1_upstream_headers(w.tmp_hdrs_scratch);
+    guard scan.can_fast && scan.has_cl && scan.cl_val >= 0 else { return 0; }
+    guard !snap.runtime.compression.enabled ||
+        stream.preferred_encoding == dataplane::ResponseEncoding.Identity else {
+        return 0;
+    }
+    guard build_fast_h2_resp_headers(
+        snap, slot.listener_idx, sc, scan, w.tmp_hdrs_scratch, w.up_head_scratch.headers,
+    ) else {
+        return 0;
+    }
+    let is_h10 = w.tmp_hdrs_scratch.http_major == 1 && w.tmp_hdrs_scratch.http_minor == 0;
+    var meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
+    meta.status_code = sc;
+    meta.consumed = local_end;
+    meta.content_len = scan.cl_val;
+    meta.is_sse = scan.is_sse;
+    meta.keep_alive = !scan.conn_close && (!is_h10 || scan.conn_ka);
+    let is_empty = meta.content_len == 0;
+    guard send_h2_fast_no_spill_headers(
+        w, snap, dec, slot, stream, stream_idx, meta.status_code, is_empty, now_ns,
+    ) else {
+        return -1;
+    }
+    return finish_h2_fast_scratch_send(
+        w, snap, dec, slot, stream, stream_idx, meta, is_empty, n, now_ns,
+    );
+}
+
 // Fast scratch-direct upstream RX + head parse + FixedLength DATA send without allocating
 // an `io_16k_bufs` slot when the response completes in a single read.
 // Returns `1` (handled), `0` (spilled / fall back to buffered path), or `-1` (failed/closed).
@@ -1033,6 +1196,12 @@ fn try_fast_h2_scratch_rx_and_send(
     }
     guard n <= w.io_scratch.len else { return -1; }
     activity = true;
+    let fast_no_spill = try_send_fast_h2_no_spill_scratch_resp(
+        w, snap, dec, slot, stream, stream_idx, n, now_ns,
+    );
+    if fast_no_spill != 0 {
+        return fast_no_spill;
+    }
     var meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
     var out_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(out_arena);
@@ -1085,39 +1254,30 @@ fn try_fast_h2_scratch_rx_and_send(
         );
         if comp_rc != 0 { return comp_rc; }
     }
-    guard http2::h2_edge_send_headers_spill(
+    var sent_hdrs = http2::h2_edge_send_headers_spill(
         slot.h2_sess, stream.stream_id, meta.status_code,
         w.up_head_scratch.headers, out_arena, is_empty,
-    ) else {
-        if drain_h2_session_into_slabs(w, slot) {
-            fail_h2_stream_upstream(
-                w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
-                dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
-            );
-        } else {
+    );
+    if !sent_hdrs {
+        if !pump_h2_tx_to_tls(w, slot) {
             close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
+            return -1;
         }
+        sent_hdrs = http2::h2_edge_send_headers_spill(
+            slot.h2_sess, stream.stream_id, meta.status_code,
+            w.up_head_scratch.headers, out_arena, is_empty,
+        );
+    }
+    guard sent_hdrs else {
+        fail_h2_stream_upstream(
+            w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
+            dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        );
         return -1;
     }
-    stream.resp_head_parsed = true;
-    stream.resp_head_sent = true;
-    stream.last_resp_status = meta.status_code;
-    guard apply_h2_stream_resp_framing(w, stream, meta, is_empty) else {
-        close_h2_conn_and_streams(w, snap, stream.conn_idx, now_ns);
-        return -1;
-    }
-    var body_off = meta.consumed;
-    if is_empty {
-        stream.resp_fin_sent = true;
-    } else if !send_h2_fast_scratch_body(w, snap, dec, slot, stream, stream_idx, n, body_off, now_ns) {
-        return -1;
-    }
-    if body_off < n && !spill_scratch_to_h2_stream_rx(w, stream, body_off, n) {
-        fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
-        return -1;
-    }
-    guard drain_h2_session_or_abort(w, snap, stream.conn_idx, now_ns) else { return -1; }
-    return 1;
+    return finish_h2_fast_scratch_send(
+        w, snap, dec, slot, stream, stream_idx, meta, is_empty, n, now_ns,
+    );
 }
 
 fn pump_h2_relay_resp_phase(

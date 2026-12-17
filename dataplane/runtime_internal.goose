@@ -219,8 +219,10 @@ fn promote_conn_head_4k_to_64k(w: dataplane::WorkerRuntime&, slot: dataplane::Co
     guard ok && b64 >= 0 && b64 < w.head_64k_bufs.len else { return false; }
     let b4 = slot.head_4k_buf_idx as i64;
     if b4 >= 0 && b4 < w.head_4k_bufs.len {
-        let ok_cp = w.head_64k_bufs[b64].data.try_set(w.head_4k_bufs[b4].data[..]);
-        guard ok_cp else {
+        var tmp_4k: u8[..4096] = [];
+        guard tmp_4k.try_set(w.head_4k_bufs[b4].data[..]) &&
+            b64 >= 0 && b64 < w.head_64k_bufs.len &&
+            w.head_64k_bufs[b64].data.try_set(tmp_4k[..]) else {
             var tmp = b64_idx;
             free_head_64k_buf(w, tmp);
             return false;
@@ -228,6 +230,14 @@ fn promote_conn_head_4k_to_64k(w: dataplane::WorkerRuntime&, slot: dataplane::Co
         free_head_4k_buf(w, slot.head_4k_buf_idx);
     }
     slot.head_64k_buf_idx = b64_idx;
+    return true;
+}
+
+fn ensure_conn_head_64k_buf(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard slot.head_64k_buf_idx < 0 else { return true; }
+    let idx, ok = alloc_head_64k_buf(w);
+    guard ok && idx >= 0 && idx < w.head_64k_bufs.len else { return false; }
+    slot.head_64k_buf_idx = idx;
     return true;
 }
 
@@ -1296,11 +1306,28 @@ fn release_idle_head_bufs_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane
     if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len == 0 {
         free_head_64k_buf(w, slot.head_64k_buf_idx);
     }
-    release_idle_client_tls_buf_if_empty(w, slot);
+}
+
+fn resolve_client_tls_sni(slot: dataplane::ConnSlot&) -> const u8[:] {
+    guard slot.has_client_tls else { return ""; }
+    if !slot.client_tls_sni_cached {
+        let sni = tls::tls_endpoint_client_sni(slot.client_tls);
+        let _ = slot.client_tls_sni.try_set(sni[..]);
+        slot.client_tls_sni_cached = true;
+    }
+    return slot.client_tls_sni[..];
+}
+
+fn release_idle_h2_conn_bufs(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
+    release_idle_head_bufs_if_empty(w, slot);
+    if slot.h2_stream_head < 0 {
+        release_idle_client_tls_buf_if_empty(w, slot);
+    }
 }
 
 fn release_idle_conn_h1_buf_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
     release_idle_head_bufs_if_empty(w, slot);
+    release_idle_client_tls_buf_if_empty(w, slot);
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return; }
     let b .= w.h1_bufs[bi];

@@ -47,7 +47,7 @@ fn init_h2_stream_from_decision(
     let stream .= w.h2_streams[si];
     stream.conn_idx = conn_idx;
     stream.stream_id = stream_id;
-    guard init_stream_common_from_decision(
+    guard init_stream_common_metadata(
         w, snap, dec, stream, listener_idx, req_head, end_stream, now_ns,
     ) else {
         reset_h2_stream_slot(w, stream);
@@ -178,8 +178,7 @@ fn eval_and_init_h2_stream(
         return -1, ok_dr;
     }
     if slot.has_client_tls {
-        let sni = tls::tls_endpoint_client_sni(slot.client_tls);
-        let _ = w.h2_req_head_scratch.tls_sni.try_set(sni[..]);
+        let _ = w.h2_req_head_scratch.tls_sni.try_set(dataplane_internal::resolve_client_tls_sni(slot));
     }
     let li: i64 = slot.listener_idx;
     guard li >= 0 && li < snap.listeners.len else {
@@ -257,10 +256,8 @@ fn handle_h2_request_head_event(
     }
     if sidx >= 0 {
         begin_fresh_h2_stream_dial(w, snap, dec, sidx, now_ns);
-        let si: i64 = sidx;
-        if si >= 0 && si < w.h2_streams.len && w.h2_streams[si].in_use &&
-            w.h2_streams[si].stage == dataplane::H2StreamStage.SendUpstreamHead {
-            step_h2_stream_send_head(w, snap, dec, sidx, now_ns);
+        if !send_or_queue_h2_upstream_head(w, snap, dec, sidx, now_ns) {
+            close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
         }
     }
 }
@@ -573,7 +570,7 @@ fn h2_stream_has_pending_local_work(
     return h2_stream_relay_local_work(w, hs, tx_pressured);
 }
 
-fn h2_conn_has_pending_local_work(
+fn h2_conn_has_local_slot_work(
     w:        const dataplane::WorkerRuntime&,
     conn_idx: i32,
     slot:     const dataplane::ConnSlot&,
@@ -587,20 +584,31 @@ fn h2_conn_has_pending_local_work(
         return slot.h2_tx_bytes == 0 && !dataplane_internal::slot_has_client_tx_pending(w, slot);
     }
     let ingress_ok = !h2_conn_has_ingress_backpressure(w, conn_idx);
-    let bi = slot.h1_buf_idx as i64;
-    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
-    if ingress_ok && crx_room && slot.client_tls_more_in {
-        return true;
-    }
+    let crx_room = dataplane_internal::slot_client_rx_has_room(w, slot);
+    return ingress_ok && crx_room && slot.client_tls_more_in;
+}
+
+fn note_h2_deadlines_and_check_local_work(
+    w:        dataplane::WorkerRuntime&,
+    conn_idx: i32,
+    slot:     const dataplane::ConnSlot&,
+) -> bool {
+    dataplane_internal::note_worker_deadline(w, slot.deadline_ns);
+    var has_local = h2_conn_has_local_slot_work(w, conn_idx, slot);
     let tx_pressured = h2_conn_has_tx_backpressure(slot);
     var cur = slot.h2_stream_head;
     for _ in w.h2_streams.len {
         guard cur >= 0 && cur < w.h2_streams.len else { break; }
         let hs .= w.h2_streams[cur];
-        if hs.in_use && h2_stream_has_pending_local_work(w, hs, tx_pressured) { return true; }
+        if hs.in_use {
+            dataplane_internal::note_worker_deadline(w, hs.deadline_ns);
+            if !has_local && h2_stream_has_pending_local_work(w, hs, tx_pressured) {
+                has_local = true;
+            }
+        }
         cur = hs.next_on_conn;
     }
-    return false;
+    return has_local;
 }
 
 fn h2_stream_poll_interest(
@@ -654,8 +662,7 @@ fn sync_h2_conn_poll_interests(
     let want_write = slot.h2_tx_bytes > 0 ||
         dataplane_internal::tls_side_tx_len(w, slot.client_tls_buf_idx) > 0 ||
         slot.client_tls_wire_pending;
-    let bi = slot.h1_buf_idx as i64;
-    let crx_room = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
+    let crx_room = dataplane_internal::slot_client_rx_has_room(w, slot);
     let want_read = !slot.client_eof && !slot.close_after_client_tx &&
         !h2_conn_has_ingress_backpressure(w, conn_idx) &&
         crx_room &&
@@ -732,27 +739,15 @@ fn check_h2_conn_idle_or_closed(
     return true;
 }
 
-fn pump_h2_conn_ingress(
+fn feed_h2_rx_buf<B>(
     w:        dataplane::WorkerRuntime&,
     snap:     state::RuntimeSnapshot&,
     conn_idx: i32,
     slot:     dataplane::ConnSlot&,
+    crx:      B&,
     fed_any:  bool&,
     now_ns:   u64,
 ) -> bool {
-    fed_any = false;
-    guard !slot.close_after_client_tx && !h2_conn_has_ingress_backpressure(w, conn_idx) else {
-        return true;
-    }
-    if slot.client_readable || slot.client_hup || slot.client_tls_more_in || slot.h1_buf_idx < 0 {
-        guard dataplane_internal::pump_client_rx(w, slot) else {
-            close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
-            return false;
-        }
-    }
-    let bi = slot.h1_buf_idx as i64;
-    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
-    let crx .= w.h1_bufs[bi].client_rx;
     while crx.len > 0 && !h2_conn_has_ingress_backpressure(w, conn_idx) {
         let cons, ok_feed = http2::h2_edge_feed(slot.h2_sess, crx[..]);
         if cons > 0 {
@@ -774,6 +769,57 @@ fn pump_h2_conn_ingress(
     return true;
 }
 
+fn pump_and_feed_h2_buf<B>(
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    conn_idx: i32,
+    slot:     dataplane::ConnSlot&,
+    crx:      B&,
+    fed_any:  bool&,
+    now_ns:   u64,
+) -> bool {
+    let was_full = crx.len >= crx.cap;
+    guard feed_h2_rx_buf(w, snap, conn_idx, slot, crx, fed_any, now_ns) else { return false; }
+    if was_full && crx.len < crx.cap && !slot.client_eof {
+        slot.client_readable = true;
+    }
+    return true;
+}
+
+fn pump_h2_conn_ingress(
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    conn_idx: i32,
+    slot:     dataplane::ConnSlot&,
+    fed_any:  bool&,
+    now_ns:   u64,
+) -> bool {
+    fed_any = false;
+    guard !slot.close_after_client_tx && !h2_conn_has_ingress_backpressure(w, conn_idx) else {
+        return true;
+    }
+    if slot.client_readable || slot.client_hup || slot.client_tls_more_in {
+        if slot.h1_buf_idx < 0 {
+            guard dataplane_internal::ensure_conn_head_64k_buf(w, slot) else {
+                close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
+                return false;
+            }
+        }
+        guard dataplane_internal::pump_client_head_or_rx(w, slot) else {
+            close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
+            return false;
+        }
+        slot.client_readable = false;
+    }
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len {
+        return pump_and_feed_h2_buf(w, snap, conn_idx, slot, w.h1_bufs[bi].client_rx, fed_any, now_ns);
+    }
+    let b64 = slot.head_64k_buf_idx as i64;
+    guard b64 >= 0 && b64 < w.head_64k_bufs.len else { return true; }
+    return pump_and_feed_h2_buf(w, snap, conn_idx, slot, w.head_64k_bufs[b64].data, fed_any, now_ns);
+}
+
 fn finish_h2_conn_step(
     w:        dataplane::WorkerRuntime&,
     snap:     state::RuntimeSnapshot&,
@@ -781,8 +827,7 @@ fn finish_h2_conn_step(
     slot:     dataplane::ConnSlot&,
     now_ns:   u64,
 ) {
-    let bi = slot.h1_buf_idx as i64;
-    let crx_empty = bi < 0 || bi >= w.h1_bufs.len || w.h1_bufs[bi].client_rx.len == 0;
+    let crx_empty = dataplane_internal::slot_client_rx_len(w, slot) == 0;
     let tx_pend = dataplane_internal::slot_has_client_tx_pending(w, slot);
     let drain_done = slot.close_after_client_tx && slot.h2_tx_bytes == 0 && !tx_pend;
     let eof_done = slot.client_eof && crx_empty && slot.h2_tx_bytes == 0 && !tx_pend;
@@ -790,6 +835,7 @@ fn finish_h2_conn_step(
         close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
         return;
     }
+    dataplane_internal::release_idle_h2_conn_bufs(w, slot);
     slot.client_readable = false;
     slot.client_writable = false;
     slot.client_err = false;
@@ -837,16 +883,14 @@ fn step_h2_multiplex_conn(
         guard pump_h2_conn_ingress(w, snap, conn_idx, slot, fed_any, now_ns) else { return; }
         handle_h2_session_events(w, snap, dec, conn_idx, now_ns);
         guard slot.in_use && slot.stage == dataplane::ConnStage.H2Multiplex else { return; }
-        if fed_any && !pump_h2_tx_to_tls(w, slot) {
+        let more_rx = slot.client_readable || slot.client_tls_more_in;
+        if fed_any && more_rx && !pump_h2_tx_to_tls(w, slot) {
             close_h2_conn_and_streams(w, snap, conn_idx, now_ns);
             return;
         }
-        if !fed_any || slot.close_after_client_tx || slot.client_eof ||
+        if !fed_any || !more_rx || slot.close_after_client_tx || slot.client_eof ||
             h2_conn_has_ingress_backpressure(w, conn_idx) {
             break;
-        }
-        if pass > 0 && !slot.client_tls_more_in {
-            slot.client_readable = true;
         }
     }
     var cur = slot.h2_stream_head;
