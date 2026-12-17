@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.2.0...v0.3.0) (2026-12-17)
+
+
+### Features
+
+* **dataplane,tls,acme,router:** optimize TLS/memory/IO hot paths and add LB features ([#3](https://github.com/Lemon4ksan/goose-edge/issues/3)) ([825b8e7](https://github.com/Lemon4ksan/goose-edge/commit/825b8e71fe6364d61e2d1132b10cb34c9a263444))
+* **deps:** upgrade to goose-wing@v0.4.0 and goose-crypto@v0.9.9 ([a4705bb](https://github.com/Lemon4ksan/goose-edge/commit/a4705bbc98f8f8d5e92de85392287b0187b32893))
+* **tls,config,dataplane,bench:** add X25519MLKEM768 hybrid KEX routing and OpenSSL 3.5 benchmark ([#4](https://github.com/Lemon4ksan/goose-edge/issues/4)) ([20c2773](https://github.com/Lemon4ksan/goose-edge/commit/20c2773678064681615892e1c93a205d65e9716e))
+* **tls,dataplane,config:** add downstream mTLS, outlier ejection, and retry budgets ([535a459](https://github.com/Lemon4ksan/goose-edge/commit/535a459ddd56cbba748c6f8e775e5ecc45cf75e9))
+
+
+### Bug Fixes
+
+* **security:** resolve all 7 v0.3.0 code scanning alerts ([#16](https://github.com/Lemon4ksan/goose-edge/issues/16)-[#22](https://github.com/Lemon4ksan/goose-edge/issues/22)) ([e6bb171](https://github.com/Lemon4ksan/goose-edge/commit/e6bb171bb45d85694f15d63e9006d00a6c41f5f6))
+
+
+### Performance Improvements
+
+* **dataplane:** reduce peak RSS and H2 tail latency under multiplexed load ([8cec678](https://github.com/Lemon4ksan/goose-edge/commit/8cec6780203525c9aa0d0e00b9bbb065e6812f83))
+
 ## [0.2.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.1.0...v0.2.0) (2026-12-05)
 
 
