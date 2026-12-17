@@ -4,8 +4,8 @@
 // CHECK: DATAPLANE_H2_MULTIPLEX_OK
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -620,7 +620,10 @@ thread_fn run_single_worker_loop(args: WorkerRunnerArgs) {
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
     if args.up_ca_der.len > 0 {
-        assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, args.up_ca_der[..]));
+        let ts, ok_ts = tls::trust_store_alloc();
+        assert(ok_ts);
+        w.upstream_trust_store = ts;
+        assert(tls::trust_store_add_cert_der(w.upstream_trust_store, args.up_ca_der[..]));
     }
 
     var snap = state::RuntimeSnapshot { .. };
@@ -736,8 +739,10 @@ fn tls_connect_alpn(
     out_ep:    tls::TlsEndpoint&,
 ) -> bool {
     out_fd = connect_blocking_loopback(port);
-    var trust = tls::TrustAnchorStore { .. };
-    assert(tls::add_trust_anchor_cert_der(trust, ca_der));
+    let trust, ok_trust = tls::trust_store_alloc();
+    assert(ok_trust);
+    defer tls::trust_store_release(trust);
+    assert(tls::trust_store_add_cert_der(trust, ca_der));
     var cfg = tls::TlsBackendConfig {
         kind:             tls::TlsBackendKind.PureGoose,
         use_system_roots: false,

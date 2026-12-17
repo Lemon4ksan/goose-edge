@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import config.config;
 import state.state;
 import .types;
@@ -766,9 +766,8 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     cfg.key_pem_file.clear();
     cfg.enable_pq_hybrid = false;
     cfg.enable_session_tickets = false;
-    if cfg.trust_store.anchors.len > 0 {
-        cfg.trust_store.anchors.clear();
-    }
+    cfg.trust_store = tls::TrustStoreHandle { .. };
+    cfg.crl = tls::CrlHandle { .. };
 }
 
 fn release_worker_tls_ctxs(w: dataplane::WorkerRuntime&) {
@@ -993,6 +992,7 @@ fn open_server_tls_for_slot(
         return tls::TlsEndpoint { .. }, false;
     }
     let ep, st = tls::tls_endpoint_open(cfg);
+    cfg.trust_store = tls::TrustStoreHandle { .. };
     return ep, st == tls::TlsBackendStatus.Ok;
 }
 
@@ -1006,6 +1006,7 @@ fn open_acme_alpn_tls_for_slot(w: dataplane::WorkerRuntime&) -> tls::TlsEndpoint
         return tls::TlsEndpoint { .. }, false;
     }
     let ep, st = tls::tls_endpoint_open(cfg);
+    cfg.trust_store = tls::TrustStoreHandle { .. };
     return ep, st == tls::TlsBackendStatus.Ok;
 }
 
@@ -1013,7 +1014,7 @@ fn try_open_openssl_client_for_target(
     w:   dataplane::WorkerRuntime&,
     sni: const u8[:],
 ) -> tls::TlsEndpoint, bool {
-    guard !w.force_pure_tls && w.upstream_trust_store.anchors.len == 0 &&
+    guard !w.force_pure_tls && tls::trust_store_len(w.upstream_trust_store) == 0 &&
         tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) &&
         ensure_worker_client_tls_ctx(w) else {
         return tls::TlsEndpoint { .. }, false;
@@ -1026,7 +1027,7 @@ fn configure_pure_client_tls_trust(
     w:   const dataplane::WorkerRuntime&,
     cfg: tls::TlsBackendConfig&,
 ) {
-    if w.upstream_trust_store.anchors.len > 0 {
+    if tls::trust_store_len(w.upstream_trust_store) > 0 {
         cfg.trust_store = w.upstream_trust_store;
     } else if w.upstream_insecure_skip_verify {
         cfg.insecure_skip_verify = true;
@@ -1049,6 +1050,7 @@ fn open_client_tls_for_target(
     guard cfg.server_name.try_set(sni) else { return tls::TlsEndpoint { .. }, false; };
     guard cfg.alpn_wire.try_set("\x08http/1.1") else { return tls::TlsEndpoint { .. }, false; };
     let ep, st = tls::tls_endpoint_open(cfg);
+    cfg.trust_store = tls::TrustStoreHandle { .. };
     return ep, st == tls::TlsBackendStatus.Ok;
 }
 

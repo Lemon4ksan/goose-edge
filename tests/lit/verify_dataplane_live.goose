@@ -8,8 +8,8 @@
 // CHECK: DATAPLANE_STREAM_BOUNDARY_OK
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -780,7 +780,10 @@ thread_fn dataplane_worker_thread(args: WorkerThreadArgs) {
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
     if args.upstream_root_der.len > 0 {
-        assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, args.upstream_root_der[..]));
+        let ts, ok_ts = tls::trust_store_alloc();
+        assert(ok_ts);
+        w.upstream_trust_store = ts;
+        assert(tls::trust_store_add_cert_der(w.upstream_trust_store, args.upstream_root_der[..]));
     }
 
     var stop_val:  u64                        = 0;
@@ -1061,15 +1064,17 @@ fn tls_client_verify_and_get(
     guard fd >= 0 else { return false; };
     defer net::tcp_close(fd);
 
-    var trust = tls::TrustAnchorStore { .. };
-    guard tls::add_trust_anchor_cert_der(trust, trust_der) else { return false; };
+    let trust, ok_trust = tls::trust_store_alloc();
+    guard ok_trust else { return false; };
+    defer tls::trust_store_release(trust);
+    guard tls::trust_store_add_cert_der(trust, trust_der) else { return false; };
     var cfg = tls::TlsBackendConfig {
         kind:                   tls::TlsBackendKind.PureGoose,
         is_server:              false,
         insecure_skip_verify:   false,
         use_system_roots:       false,
-        enable_session_tickets: false,
         trust_store:            trust,
+        enable_session_tickets: false,
         ..
     };
     guard cfg.server_name.try_set(sni_host) && cfg.alpn_wire.try_set("\x08http/1.1") else { return false; };
@@ -1599,15 +1604,17 @@ fn tls_client_post_and_recv(
     guard fd >= 0 else { return false; };
     defer net::tcp_close(fd);
 
-    var trust = tls::TrustAnchorStore { .. };
-    guard tls::add_trust_anchor_cert_der(trust, trust_der) else { return false; };
+    let trust, ok_trust = tls::trust_store_alloc();
+    guard ok_trust else { return false; };
+    defer tls::trust_store_release(trust);
+    guard tls::trust_store_add_cert_der(trust, trust_der) else { return false; };
     var cfg = tls::TlsBackendConfig {
         kind:                   tls::TlsBackendKind.PureGoose,
         is_server:              false,
         insecure_skip_verify:   false,
         use_system_roots:       false,
-        enable_session_tickets: false,
         trust_store:            trust,
+        enable_session_tickets: false,
         ..
     };
     guard cfg.server_name.try_set(sni_host) && cfg.alpn_wire.try_set("\x08http/1.1") else { return false; };
@@ -2048,12 +2055,15 @@ fn test_orphaned_tls_handshake_no_oob() {
     var dec = dataplane::CoreDecision { .. };
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
-    assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, ca_der[..]));
+    let ts, ok_ts = tls::trust_store_alloc();
+    assert(ok_ts);
+    w.upstream_trust_store = ts;
+    assert(tls::trust_store_add_cert_der(w.upstream_trust_store, ca_der[..]));
 
     var ucfg = tls::TlsBackendConfig {
-        kind:        tls::TlsBackendKind.PureGoose, min_version: tls::TlsMinVersion.Tls13,
-        is_server:   false, use_system_roots: false, enable_session_tickets: false,
-        trust_store: w.upstream_trust_store, ..
+        kind:                   tls::TlsBackendKind.PureGoose, min_version: tls::TlsMinVersion.Tls13,
+        is_server:              false, use_system_roots: false, trust_store: w.upstream_trust_store,
+        enable_session_tickets: false, ..
     };
     assert(ucfg.server_name.try_set("orphan.test") && ucfg.alpn_wire.try_set("\x08http/1.1"));
     let uep, ust = tls::tls_endpoint_open(ucfg);

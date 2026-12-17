@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import config.config;
 import .types;
 import .snapshot;
@@ -33,10 +33,15 @@ fn upsert_sni_cert_storage(
 
     let is_default = kind == SniCertKind.DefaultListener;
     let from_acme = kind == SniCertKind.AcmeManaged;
-    let norm_domain = if is_default { "" } else { tls::x509_strip_trailing_dot(domain) };
+    var dom_buf: u8[256] = [0; 256];
+    var dom_len: i64     = 0;
     if !is_default {
-        guard norm_domain.len > 0 && norm_domain.len <= 255 else { return false; }
+        let stripped = tls::x509_strip_trailing_dot(domain);
+        guard stripped.len > 0 && stripped.len <= 255 else { return false; }
+        dom_buf[..stripped.len].copy_from(stripped);
+        dom_len = stripped.len;
     }
+    let norm_domain = dom_buf[..dom_len];
     let expiry, ok_leaf = state_internal::parse_leaf_cert_expiry_unix(cert_pem);
     guard ok_leaf else { return false; }
 

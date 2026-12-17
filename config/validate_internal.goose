@@ -4,7 +4,7 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import .types;
 
 namespace core = wing_core;
@@ -28,11 +28,19 @@ fn is_valid_node_id(id: const u8[:]) -> bool {
     return true;
 }
 
+// Copies bounded domain bytes into a fixed buffer so `make_byte_tokenizer` never holds a grow-shrink slice.
+fn validate_san_dns_name_from_bounded(dom: const u8[:]) -> bool {
+    guard dom.len >= 1 && dom.len <= 253 else { return false; }
+    var buf: u8[256] = [0; 256];
+    buf[..dom.len].copy_from(dom);
+    return tls::validate_san_dns_name(buf[..dom.len]);
+}
+
 fn is_valid_acme_domain(dom: const u8[:]) -> bool {
     guard dom.len > 0 && dom.len <= config::MAX_DOMAIN_NAME_LEN else { return false; }
     guard dom.contains_byte('.') && !dom.contains_byte('*') else { return false; }
     guard !dom.eq_ascii_fold("account") else { return false; }
-    return tls::validate_san_dns_name(dom);
+    return validate_san_dns_name_from_bounded(dom);
 }
 
 fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
@@ -40,9 +48,9 @@ fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
     if dom.starts_with("*.") {
         let rest = dom[2..];
         return rest.len > 0 && rest.contains_byte('.') && !rest.contains_byte('*') &&
-            tls::validate_san_dns_name(rest);
+            validate_san_dns_name_from_bounded(rest);
     }
-    return !dom.contains_byte('*') && tls::validate_san_dns_name(dom);
+    return !dom.contains_byte('*') && validate_san_dns_name_from_bounded(dom);
 }
 
 fn listener_has_sni_passthrough(

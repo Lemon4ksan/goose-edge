@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import state.state;
 import .types;
 
@@ -545,7 +545,7 @@ root struct WorkerRuntime {
     free_up_conns:                 i32[>..]                       = [],
     idle_upstreams:                i32[>..]                       = [],
     limiters:                      security::EdgeRateLimiter[>..] = [],
-    upstream_trust_store:          tls::TrustAnchorStore          = tls::TrustAnchorStore { .. },
+    upstream_trust_store:          tls::TrustStoreHandle          = tls::TrustStoreHandle { .. },
     tls_cfg_scratch:               tls::TlsBackendConfig          = tls::TlsBackendConfig { .. },
     server_tls_ctxs:               tls::TlsServerCtx[>..]         = [],
     client_tls_ctx:                tls::TlsClientCtx              = tls::TlsClientCtx { .. },

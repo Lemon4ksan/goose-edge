@@ -4,8 +4,8 @@
 // CHECK: DATAPLANE_H3_MULTIPLEX_OK
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -1182,7 +1182,10 @@ thread_fn run_h3_worker_loop(args: WorkerRunnerArgs) {
     assert(dataplane::worker_init(w, 0));
     defer dataplane::worker_close(w);
     if args.up_ca_der.len > 0 {
-        assert(tls::add_trust_anchor_cert_der(w.upstream_trust_store, args.up_ca_der[..]));
+        let ts, ok_ts = tls::trust_store_alloc();
+        assert(ok_ts);
+        w.upstream_trust_store = ts;
+        assert(tls::trust_store_add_cert_der(w.upstream_trust_store, args.up_ca_der[..]));
     }
 
     var snap = state::RuntimeSnapshot { .. };
@@ -1729,6 +1732,13 @@ fn h3_cli_connect(
           core::as_nanos(core::monotonic_now()) < dl {
         h3_cli_pump(out_c);
         if out_c.app_installed && !out_c.preambles_sent {
+            let raw_peer_tp = tls::quic_tls_client_peer_tp(out_c.tls_cli);
+            let peer_tp, ok_peer_tp = quic::decode_transport_params(raw_peer_tp[..], true);
+            assert(ok_peer_tp);
+            out_c.conn.stream_table.remote_max_streams_bidi = peer_tp.initial_max_streams_bidi;
+            out_c.conn.stream_table.has_remote_max_streams_bidi = true;
+            out_c.conn.stream_table.remote_max_streams_uni = peer_tp.initial_max_streams_uni;
+            out_c.conn.stream_table.has_remote_max_streams_uni = true;
             h3_cli_send_preambles(out_c);
         }
         core::sleep(core::millis(1));
@@ -1789,8 +1799,10 @@ fn verify_concurrent_tcp_tls_get(port: u16, ca_der: const u8[:]) {
     let fd = net::tcp_connect("127.0.0.1", port, 3000);
     assert(fd > 0);
     defer net::tcp_close(fd);
-    var trust = tls::TrustAnchorStore { .. };
-    assert(tls::add_trust_anchor_cert_der(trust, ca_der));
+    let trust, ok_trust = tls::trust_store_alloc();
+    assert(ok_trust);
+    defer tls::trust_store_release(trust);
+    assert(tls::trust_store_add_cert_der(trust, ca_der));
     var cfg = tls::TlsBackendConfig {
         kind:             tls::TlsBackendKind.PureGoose,
         use_system_roots: false,
