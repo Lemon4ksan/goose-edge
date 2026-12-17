@@ -205,6 +205,7 @@ fn select_slab_retry_target_common<S>(
     stream:    S&,
     peer_ip:   const u8[:],
     sync_mode: RetryActiveSyncMode,
+    now_ns:    u64 = 0,
 ) -> bool {
     let pi: i64 = stream.pool_idx;
     let ri: i64 = stream.route_idx;
@@ -214,12 +215,16 @@ fn select_slab_retry_target_common<S>(
     }
     let pool_cfg .= snap.pools[pi];
     let route_cfg .= snap.routes[ri];
+    let now_ms = dataplane_internal::calc_eff_now_ms(now_ns);
     let worker_cap = dataplane_internal::calc_worker_target_cap(
         pool_cfg.max_conns_per_target, snap.runtime.workers,
     );
     guard dataplane_internal::has_selectable_target_masked(
-        pool_cfg.cluster, stream.tried_target_mask, worker_cap,
+        pool_cfg.cluster, stream.tried_target_mask, worker_cap, now_ms,
     ) else {
+        return false;
+    }
+    guard dataplane_internal::retry_budget_try_consume(w, snap, stream.pool_idx, now_ns) else {
         return false;
     }
 
@@ -247,7 +252,7 @@ fn select_slab_retry_target_common<S>(
     dataplane_internal::build_retry_hash_key(pool_cfg, peer_ip, uri_buf[..], hdrs, spill, hash_key);
 
     let new_idx, ok_sel = dataplane_internal::select_masked_cluster_target(
-        pool_cfg.cluster, stream.tried_target_mask, worker_cap, hash_key[..],
+        pool_cfg.cluster, stream.tried_target_mask, worker_cap, hash_key[..], now_ms,
     );
     let ni = new_idx as i64;
     guard ok_sel && ni >= 0 && ni < pool_cfg.cluster.targets.len && ni < pool_cfg.target_ids.len else {

@@ -225,6 +225,7 @@ fn handle_h3_req_head_event(
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
     let dec_t = dec.target_idx;
+    dataplane_internal::retry_budget_record_request(w, snap, dec_p, now_ns);
     let _, ok_s = init_h3_stream_from_decision(
         w, snap, dec, ep_slot, conn_slot, ev.stream_id, w.h2_req_head_scratch, ev.end_stream, now_ns,
     );

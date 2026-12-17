@@ -62,6 +62,66 @@ inline fn parse_pool_timeouts(r: json::Reader&, to: config::PoolTimeouts&, had_e
     };
 }
 
+// Parses `outlier_detection` JSON configuration fields into `od`.
+//
+// Example:
+//   r = `{"enabled":true,"consecutive_5xx":5,"base_ejection_ms":30000,"max_ejection_percent":50}`
+//   returns: had_err = false, od.consecutive_5xx = 5
+inline fn parse_outlier_detection(
+    r:       json::Reader&,
+    od:      config::OutlierDetectionConfig&,
+    had_err: bool&,
+) {
+    guard json::peek(r) == '{' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    json::each_member(r) { key =>
+        if key == "enabled" {
+            od.enabled = read_json_bool_val(r, had_err);
+        } else if key == "consecutive_5xx" {
+            od.consecutive_5xx = read_json_i64_bounded(r, 0, 10000, had_err) as! i32;
+        } else if key == "base_ejection_ms" {
+            od.base_ejection_ms = read_json_i64_bounded(r, 0, 86400000, had_err) as! u64;
+        } else if key == "max_ejection_percent" {
+            od.max_ejection_percent = read_json_i64_bounded(r, 0, 100, had_err) as! i32;
+        } else {
+            json::skip(r);
+        }
+    };
+}
+
+// Parses `retry_budget` JSON configuration fields into `rb`.
+//
+// Example:
+//   r = `{"enabled":true,"max_retry_percent":20,"min_concurrency":3,"window_ms":10000}`
+//   returns: had_err = false, rb.max_retry_percent = 20
+inline fn parse_retry_budget(
+    r:       json::Reader&,
+    rb:      config::RetryBudgetConfig&,
+    had_err: bool&,
+) {
+    guard json::peek(r) == '{' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    json::each_member(r) { key =>
+        if key == "enabled" {
+            rb.enabled = read_json_bool_val(r, had_err);
+        } else if key == "max_retry_percent" {
+            rb.max_retry_percent = read_json_i64_bounded(r, 0, 100, had_err) as! i32;
+        } else if key == "min_concurrency" {
+            rb.min_concurrency = read_json_i64_bounded(r, 0, 10000, had_err) as! i32;
+        } else if key == "window_ms" {
+            rb.window_ms = read_json_i64_bounded(r, 0, 3600000, had_err) as! u64;
+        } else {
+            json::skip(r);
+        }
+    };
+}
+
 // Parses `health_check` JSON configuration fields into `hc`.
 //
 // Example:
@@ -233,6 +293,10 @@ inline fn parse_pool_member(
         parse_pool_timeouts(r, pool.timeouts, had_err);
     } else if key == "health_check" {
         parse_health_check(r, pool.health_check, had_err);
+    } else if key == "outlier_detection" {
+        parse_outlier_detection(r, pool.outlier_detection, had_err);
+    } else if key == "retry_budget" {
+        parse_retry_budget(r, pool.retry_budget, had_err);
     } else if key == "discovery" {
         parse_dns_discovery(r, pool.discovery, had_err);
     } else if key == "dynamic_targets" {

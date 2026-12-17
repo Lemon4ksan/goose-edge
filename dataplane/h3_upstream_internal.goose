@@ -43,14 +43,15 @@ fn handle_h3_stream_connect_failure(
     close_h3_stream_upstream(w, snap, stream, dataplane::UpstreamEndMode.AbortFailure, now_ns);
     if !was_orphaned && fpi >= 0 && fpi < snap.pools.len &&
        fti >= 0 && fti < snap.pools[fpi].cluster.targets.len {
-        proxy::record_upstream_failure(snap.pools[fpi].cluster, fail_tgt);
+        dataplane_internal::record_upstream_passive_failure(
+            w, snap, fail_pool, fail_tgt, now_ns,
+        );
     }
 
     let can_retry = !was_orphaned && stream.allow_retry_connect &&
         !stream.upstream_wrote_any && stream.retry_count < stream.max_retries;
     if can_retry {
         let live_after = dataplane::worker_live_target_conns(w, fail_pool, fail_tgt);
-        stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
         var peer_ip: u8[..64] = [];
         let hci = stream.h3_conn_slot as i64;
         if hci >= 0 && hci < w.h3_conns.len && w.h3_conns[hci].in_use {
@@ -59,8 +60,9 @@ fn handle_h3_stream_connect_failure(
         }
         stream.up_head_sent_off = 0;
         if select_slab_retry_target_common(
-            w, snap, stream, peer_ip[..], RetryActiveSyncMode.SyncSnapshot,
+            w, snap, stream, peer_ip[..], RetryActiveSyncMode.SyncSnapshot, now_ns,
         ) {
+            stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
             dataplane_internal::emit_slot_telemetry(
                 w, fail_pool, fail_tgt, stream.req_start_ns, 0,
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
@@ -76,6 +78,7 @@ fn handle_h3_stream_connect_failure(
     fail_h3_stream_upstream(
         w, snap, dec, stream_idx, rfc::STATUS_BAD_GATEWAY, "Bad Gateway",
         dataplane::TelemetryOutcomeFlag.PassiveFailure, now_ns,
+        dataplane::StreamOutlierPolicy.SkipAlreadyRecorded,
     );
 }
 

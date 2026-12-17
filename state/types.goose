@@ -16,7 +16,7 @@ const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;
 
 const SNAPSHOT_MAGIC:           u32 = 0x47455331; // "GES1"
-const SNAPSHOT_FORMAT_VERSION:  u16 = 2;
+const SNAPSHOT_FORMAT_VERSION:  u16 = 3;
 const MAX_ACME_CHALLENGES:      i64 = 32;
 const MAX_ACME_ALPN_CHALLENGES: i64 = 64;
 const MAX_SNI_CERT_ENTRIES:     i64 = 2048;
@@ -72,28 +72,32 @@ enum SniCertKind {
 }
 
 struct SnapshotPool {
-    name:                 u8[..64]                  = [],
-    cluster:              proxy::UpstreamCluster    = proxy::UpstreamCluster { .. },
-    target_ids:           u8[..64][..16]            = [],
-    hash_key:             config::HashKeySpec       = config::HashKeySpec { .. },
-    max_conns_per_target: i32                       = 256,
-    timeouts:             config::PoolTimeouts      = config::PoolTimeouts { .. },
-    health_check:         config::HealthCheckConfig = config::HealthCheckConfig { .. },
+    name:                 u8[..64]                       = [],
+    cluster:              proxy::UpstreamCluster         = proxy::UpstreamCluster { .. },
+    target_ids:           u8[..64][..16]                 = [],
+    hash_key:             config::HashKeySpec            = config::HashKeySpec { .. },
+    max_conns_per_target: i32                            = 256,
+    timeouts:             config::PoolTimeouts           = config::PoolTimeouts { .. },
+    health_check:         config::HealthCheckConfig      = config::HealthCheckConfig { .. },
+    outlier_detection:    config::OutlierDetectionConfig = config::OutlierDetectionConfig { .. },
+    retry_budget:         config::RetryBudgetConfig      = config::RetryBudgetConfig { .. },
 }
 
 struct CoordinatorPool {
-    name:                 u8[..64]                    = [],
-    cluster:              proxy::UpstreamCluster      = proxy::UpstreamCluster { .. },
-    health_checker:       proxy::ClusterHealthChecker = proxy::ClusterHealthChecker { .. },
-    target_ids:           u8[..64][..16]              = [],
-    target_stats:         TargetStats[..16]           = [],
-    stats:                PoolStats                   = PoolStats { .. },
-    hash_key:             config::HashKeySpec         = config::HashKeySpec { .. },
-    max_conns_per_target: i32                         = 256,
-    timeouts:             config::PoolTimeouts        = config::PoolTimeouts { .. },
-    health_check:         config::HealthCheckConfig   = config::HealthCheckConfig { .. },
-    discovery:            config::DnsDiscoveryConfig  = config::DnsDiscoveryConfig { .. },
-    health_check_enabled: bool                        = true,
+    name:                 u8[..64]                       = [],
+    cluster:              proxy::UpstreamCluster         = proxy::UpstreamCluster { .. },
+    health_checker:       proxy::ClusterHealthChecker    = proxy::ClusterHealthChecker { .. },
+    target_ids:           u8[..64][..16]                 = [],
+    target_stats:         TargetStats[..16]              = [],
+    stats:                PoolStats                      = PoolStats { .. },
+    hash_key:             config::HashKeySpec            = config::HashKeySpec { .. },
+    max_conns_per_target: i32                            = 256,
+    timeouts:             config::PoolTimeouts           = config::PoolTimeouts { .. },
+    health_check:         config::HealthCheckConfig      = config::HealthCheckConfig { .. },
+    outlier_detection:    config::OutlierDetectionConfig = config::OutlierDetectionConfig { .. },
+    retry_budget:         config::RetryBudgetConfig      = config::RetryBudgetConfig { .. },
+    discovery:            config::DnsDiscoveryConfig     = config::DnsDiscoveryConfig { .. },
+    health_check_enabled: bool                           = true,
 }
 
 struct TelemetryBatch {

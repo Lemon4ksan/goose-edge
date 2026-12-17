@@ -25,7 +25,6 @@ fn select_retry_upstream_target(
     slot:   ConnSlot&,
     now_ns: u64,
 ) -> bool {
-    let _ = now_ns;
     let pi = slot.pool_idx as i64;
     let ri = slot.route_idx as i64;
     guard !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len &&
@@ -34,12 +33,16 @@ fn select_retry_upstream_target(
     }
     let pool_cfg .= snap.pools[pi];
     let route_cfg .= snap.routes[ri];
+    let now_ms = dataplane_internal::calc_eff_now_ms(now_ns);
     let worker_cap = dataplane_internal::calc_worker_target_cap(
         pool_cfg.max_conns_per_target, snap.runtime.workers,
     );
     guard dataplane_internal::has_selectable_target_masked(
-        pool_cfg.cluster, slot.tried_target_mask, worker_cap,
+        pool_cfg.cluster, slot.tried_target_mask, worker_cap, now_ms,
     ) else { return false; }
+    guard dataplane_internal::retry_budget_try_consume(w, snap, slot.pool_idx, now_ns) else {
+        return false;
+    }
 
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
@@ -64,19 +67,29 @@ fn select_retry_upstream_target(
     } else {
         fallback_scheme
     };
+    var fwd_cert = false;
+    let li = slot.listener_idx as i64;
+    if li >= 0 && li < snap.listeners.len {
+        fwd_cert = dataplane_internal::resolve_effective_client_cert_header(
+            snap.listeners[li], h1.req_head.tls_sni[..],
+        );
+    }
+    let cert_der = dataplane_internal::slot_client_cert_der_slice(w, slot);
     let pol = dataplane_internal::RouteSerializePolicy {
-        preserve_host:      route_cfg.preserve_host,
-        trust_incoming_xff: snap.runtime.trust_xff,
-        allow_ws:           slot.is_ws_upgrade,
-        max_conns_per_t:    worker_cap,
-        via_name:           dataplane_internal::resolve_via_name(snap),
+        preserve_host:       route_cfg.preserve_host,
+        trust_incoming_xff:  snap.runtime.trust_xff,
+        allow_ws:            slot.is_ws_upgrade,
+        max_conns_per_t:     worker_cap,
+        via_name:            dataplane_internal::resolve_via_name(snap),
+        forward_client_cert: fwd_cert,
+        client_cert_der:     if fwd_cert { cert_der } else { "" },
     };
     var new_head: u8[>..] = [];
     let empty_spill = dataplane_internal::SpillSliceView { .. };
     let new_idx, prep_st = dataplane_internal::select_and_serialize_upstream_head(
         pool_cfg.cluster, pol, slot.tried_target_mask, worker_cap,
         h1.req_head, empty_spill, rewritten_uri[..],
-        slot.client_ip[..], eff_scheme, hash_key[..], new_head,
+        slot.client_ip[..], eff_scheme, hash_key[..], new_head, now_ms,
     );
     let new_idx_i: i64 = new_idx;
     guard prep_st == rfc::STATUS_OK && new_idx_i >= 0 && new_idx_i < pool_cfg.target_ids.len else {

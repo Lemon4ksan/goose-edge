@@ -61,7 +61,7 @@ fn build_https_redirect_location(
 
 fn format_listener_altsvc_value(listener_cfg: const config::ListenerConfig&, out: u8[..64]&) {
     out.clear();
-    guard listener_cfg.protocol == config::ListenerProtocol.Https && listener_cfg.enable_h3 else {
+    guard config::listener_allows_h3(listener_cfg) else {
         return;
     }
     http::format_altsvc_header(out, "h3", listener_cfg.bind_port, H3_ALTSVC_MAX_AGE_SEC, false);
@@ -266,15 +266,22 @@ fn calc_worker_target_cap(max_conns_per_target: i32, workers: i32) -> i32 {
     return calc_ceil_div_u64(max_conns_per_target as u64, workers as u64) as i32;
 }
 
-fn has_selectable_target_masked(
+inline fn has_selectable_target_masked(
     cluster:    const proxy::UpstreamCluster&,
     tried_mask: u16,
     worker_cap: i32,
+    now_ms:     i64 = 0,
 ) -> bool {
     guard cluster.targets.len > 0 && !cluster.circuit_open else { return false; }
+    let eff_ms = if now_ms > 0 {
+        now_ms
+    } else {
+        (core::as_nanos(core::monotonic_now()) / 1000000) as! i64
+    };
     for &t, i in cluster.targets {
         let bit = core::shl_sat_u64(1, i as u32) as u16;
-        if (tried_mask & bit) == 0 && t.is_healthy && !t.draining &&
+        let ejected = t.ejected_until_ms > 0 && eff_ms < t.ejected_until_ms;
+        if (tried_mask & bit) == 0 && t.is_healthy && !t.draining && !ejected &&
             (worker_cap <= 0 || t.active_conns < worker_cap) {
             return true;
         }
@@ -287,12 +294,24 @@ fn select_masked_cluster_target(
     tried_mask: u16,
     worker_cap: i32,
     hash_key:   const u8[:],
+    now_ms:     i64 = 0,
 ) -> i32, bool {
     guard cluster.targets.len > 0 && !cluster.circuit_open else { return -1, false; }
+    let eff_ms = if now_ms > 0 {
+        now_ms
+    } else {
+        (core::as_nanos(core::monotonic_now()) / 1000000) as! i64
+    };
     var masked: u16 = 0;
     for &t, i in cluster.targets {
+        if t.ejected_until_ms > 0 && eff_ms >= t.ejected_until_ms {
+            t.ejected_until_ms = 0;
+        }
         let bit = core::shl_sat_u64(1, i as u32) as u16;
-        let blocked = ((tried_mask & bit) != 0) || (worker_cap > 0 && t.active_conns >= worker_cap);
+        let ejected = t.ejected_until_ms > 0 && eff_ms < t.ejected_until_ms;
+        let blocked = ((tried_mask & bit) != 0) ||
+            (worker_cap > 0 && t.active_conns >= worker_cap) ||
+            ejected;
         if !t.draining && blocked {
             t.draining = true;
             masked |= bit;
@@ -309,11 +328,13 @@ fn select_masked_cluster_target(
 }
 
 struct RouteSerializePolicy {
-    preserve_host:      bool        = false,
-    trust_incoming_xff: bool        = false,
-    allow_ws:           bool        = false,
-    max_conns_per_t:    i32         = 0,
-    via_name:           const u8[:] = "",
+    preserve_host:       bool        = false,
+    trust_incoming_xff:  bool        = false,
+    allow_ws:            bool        = false,
+    max_conns_per_t:     i32         = 0,
+    via_name:            const u8[:] = "",
+    forward_client_cert: bool        = false,
+    client_cert_der:     const u8[:] = "",
 }
 
 fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Config&) {
@@ -321,12 +342,48 @@ fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Con
     out_cfg.trust_incoming_xff = pol.trust_incoming_xff;
     out_cfg.max_active_conns_per_target = pol.max_conns_per_t;
     out_cfg.enable_rate_limiting = false;
+    out_cfg.forward_client_cert = pol.forward_client_cert && pol.client_cert_der.len > 0;
+    if out_cfg.forward_client_cert && pol.client_cert_der.len <= out_cfg.client_cert_der.cap {
+        let _ = out_cfg.client_cert_der.try_set(pol.client_cert_der);
+        out_cfg.client_cert_der_len = out_cfg.client_cert_der.len as i32;
+    } else {
+        out_cfg.client_cert_der.clear();
+        out_cfg.client_cert_der_len = 0;
+    }
     out_cfg.upgrade_policy = if pol.allow_ws {
         proxy::UpgradePolicy.AllowWebSocket
     } else {
         proxy::UpgradePolicy.Strip
     };
     let _ = out_cfg.via_pseudonym.try_set(pol.via_name);
+}
+
+fn find_matching_listener_sni_idx(
+    lcfg: const config::ListenerConfig&,
+    sni:  const u8[:],
+) -> i64 {
+    let clean = sni.trim_end_byte('.');
+    guard clean.len > 0 else { return -1; }
+    var best_wild: i64 = -1;
+    for &sc, i in lcfg.sni_certs {
+        let dom = sc.domain[..].trim_end_byte('.');
+        if dom.eq_ascii_fold(clean) { return i; }
+        if best_wild < 0 && server::sni_pattern_matches(dom, clean) {
+            best_wild = i;
+        }
+    }
+    return best_wild;
+}
+
+fn resolve_effective_client_cert_header(
+    lcfg: const config::ListenerConfig&,
+    sni:  const u8[:],
+) -> bool {
+    let si = find_matching_listener_sni_idx(lcfg, sni);
+    if si >= 0 && si < lcfg.sni_certs.len && lcfg.sni_certs[si].has_client_cert_header_override {
+        return lcfg.sni_certs[si].client_cert_header;
+    }
+    return lcfg.client_cert_header;
 }
 
 const SYNTH_HDR_HOST:    u8 = 1;
@@ -459,6 +516,7 @@ fn serialize_upstream_head_with_synth(
 }
 
 inline fn is_fast_up_head_complex_header(hn: const u8[:]) -> bool {
+    if proxy::is_forwarded_metadata_header(hn) { return true; }
     return (hn.len == 2 && hn.eq_ascii_fold("te")) ||
         (hn.len == 3 && hn.eq_ascii_fold("via")) ||
         (hn.len == 7 && (hn.eq_ascii_fold("upgrade") || hn.eq_ascii_fold("trailer"))) ||
@@ -578,6 +636,7 @@ fn try_fast_serialize_upstream_head(
         head.content_length == 0 &&
         !pol.trust_incoming_xff &&
         !pol.allow_ws &&
+        !pol.forward_client_cert &&
         rewritten_uri.len > 0 && rewritten_uri[0] == '/' &&
         wire::is_valid_h1_request_target(rewritten_uri) else {
         return false;
@@ -629,8 +688,11 @@ fn select_and_serialize_upstream_head(
     eff_scheme:    const u8[:],
     hash_key:      const u8[:],
     out_wire:      u8[>..]&,
+    now_ms:        i64 = 0,
 ) -> i32, i32 {
-    let t_idx, ok_sel = select_masked_cluster_target(cluster, tried_mask, worker_cap, hash_key);
+    let t_idx, ok_sel = select_masked_cluster_target(
+        cluster, tried_mask, worker_cap, hash_key, now_ms,
+    );
     let ti = t_idx as i64;
     guard ok_sel && ti >= 0 && ti < cluster.targets.len else {
         return -1, rfc::STATUS_SERVICE_UNAVAILABLE;
@@ -764,18 +826,19 @@ fn check_route_rate_limit_allowed(
 }
 
 fn dispatch_matched_route(
-    snap:          state::RuntimeSnapshot&,
-    limiters:      security::EdgeRateLimiter[>..]&,
-    listener_cfg:  const config::ListenerConfig&,
-    route_idx:     i32,
-    pool_idx:      i32,
-    rewritten_uri: const u8[:],
-    head:          const dataplane::ProxyRequestHead&,
-    spill:         const SpillSliceView&,
-    via_name:      const u8[:],
-    altsvc_val:    const u8[:],
-    eff_now:       u64,
-    out_dec:       dataplane::CoreDecision&,
+    snap:            state::RuntimeSnapshot&,
+    limiters:        security::EdgeRateLimiter[>..]&,
+    listener_cfg:    const config::ListenerConfig&,
+    route_idx:       i32,
+    pool_idx:        i32,
+    rewritten_uri:   const u8[:],
+    head:            const dataplane::ProxyRequestHead&,
+    spill:           const SpillSliceView&,
+    via_name:        const u8[:],
+    altsvc_val:      const u8[:],
+    eff_now:         u64,
+    out_dec:         dataplane::CoreDecision&,
+    client_cert_der: const u8[:] = "",
 ) -> bool {
     let ri = route_idx as i64;
     let pi = pool_idx as i64;
@@ -795,10 +858,11 @@ fn dispatch_matched_route(
         return true;
     }
 
+    let now_ms = (eff_now / 1000000) as! i64;
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
     var target_idx: i32 = -1;
     var err_st:     i32 = rfc::STATUS_SERVICE_UNAVAILABLE;
-    if has_selectable_target_masked(pool.cluster, 0, worker_cap) {
+    if has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) {
         let fb: const u8[:] = if listener_cfg.protocol == config::ListenerProtocol.Https {
             "https"
         } else {
@@ -807,16 +871,19 @@ fn dispatch_matched_route(
         let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fb };
         var hash_key: u8[..256] = [];
         build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, spill, hash_key);
+        let fwd_cert = resolve_effective_client_cert_header(listener_cfg, head.tls_sni[..]);
         let pol = RouteSerializePolicy {
-            preserve_host:      rt.preserve_host,
-            trust_incoming_xff: snap.runtime.trust_xff,
-            allow_ws:           rt.allow_websocket && head.is_ws_upgrade,
-            max_conns_per_t:    worker_cap,
-            via_name:           via_name,
+            preserve_host:       rt.preserve_host,
+            trust_incoming_xff:  snap.runtime.trust_xff,
+            allow_ws:            rt.allow_websocket && head.is_ws_upgrade,
+            max_conns_per_t:     worker_cap,
+            via_name:            via_name,
+            forward_client_cert: fwd_cert,
+            client_cert_der:     if fwd_cert { client_cert_der } else { "" },
         };
         target_idx, err_st = select_and_serialize_upstream_head(
             pool.cluster, pol, 0, worker_cap, head, spill, rewritten_uri,
-            head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head,
+            head.client_ip[..], eff_scheme, hash_key[..], out_dec.upstream_head, now_ms,
         );
     }
     guard target_idx >= 0 else {
@@ -909,13 +976,14 @@ fn is_sni_host_allowed(
 //   listener_cfg = { protocol: Http, redirect_to_https: true }, head = { method: "GET", uri: "/app", host: "a.test" }
 //   returns: true, out_dec.action = CoreAction.RedirectHttps, out_dec.status_code = 308
 fn evaluate_request_core_slices(
-    snap:         state::RuntimeSnapshot&,
-    limiters:     security::EdgeRateLimiter[>..]&,
-    listener_cfg: const config::ListenerConfig&,
-    head:         const dataplane::ProxyRequestHead&,
-    spill:        const SpillSliceView&,
-    now_ns:       u64,
-    out_dec:      dataplane::CoreDecision&,
+    snap:            state::RuntimeSnapshot&,
+    limiters:        security::EdgeRateLimiter[>..]&,
+    listener_cfg:    const config::ListenerConfig&,
+    head:            const dataplane::ProxyRequestHead&,
+    spill:           const SpillSliceView&,
+    now_ns:          u64,
+    out_dec:         dataplane::CoreDecision&,
+    client_cert_der: const u8[:] = "",
 ) -> bool {
     dataplane::reset_core_decision(out_dec);
     let eff_now = if now_ns > 0 { now_ns } else { core::as_nanos(core::monotonic_now()) };
@@ -978,7 +1046,7 @@ fn evaluate_request_core_slices(
     if rcfg.strip_prefix.len == 0 {
         return dispatch_matched_route(
             snap, limiters, listener_cfg, best_ri as i32, pool_idx, head.uri[..], head,
-            spill, via_name, altsvc, eff_now, out_dec,
+            spill, via_name, altsvc, eff_now, out_dec, client_cert_der,
         );
     }
     let spfx = rcfg.strip_prefix[..];
@@ -987,7 +1055,7 @@ fn evaluate_request_core_slices(
         path.starts_with(spfx) && spfx.len <= head.uri.len {
         return dispatch_matched_route(
             snap, limiters, listener_cfg, best_ri as i32, pool_idx, head.uri[spfx.len..], head,
-            spill, via_name, altsvc, eff_now, out_dec,
+            spill, via_name, altsvc, eff_now, out_dec, client_cert_der,
         );
     }
     var rewritten_uri: u8[..8192] = [];
@@ -1001,7 +1069,7 @@ fn evaluate_request_core_slices(
     }
     return dispatch_matched_route(
         snap, limiters, listener_cfg, best_ri as i32, pool_idx, rewritten_uri[..], head,
-        spill, via_name, altsvc, eff_now, out_dec,
+        spill, via_name, altsvc, eff_now, out_dec, client_cert_der,
     );
 }
 

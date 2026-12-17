@@ -308,6 +308,62 @@ fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     idx = -1;
 }
 
+fn alloc_client_cert_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+    if w.free_client_cert_bufs.len > 0 {
+        let last_i = w.free_client_cert_bufs.len - 1;
+        let idx = w.free_client_cert_bufs[last_i];
+        w.free_client_cert_bufs.resize(last_i);
+        let bi = idx as i64;
+        guard bi >= 0 && bi < w.client_cert_bufs.len else { return -1, false; }
+        w.client_cert_bufs[bi].der.clear();
+        return idx, true;
+    }
+    let idx = w.client_cert_bufs.len as i32;
+    w.client_cert_bufs.push(dataplane::ClientCertDerBuf { .. });
+    return idx, true;
+}
+
+fn free_client_cert_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+    let bi = idx as i64;
+    guard bi >= 0 && bi < w.client_cert_bufs.len else {
+        idx = -1;
+        return;
+    }
+    let cb .= w.client_cert_bufs[bi];
+    core::secure_zeroize_slice(cb.der[..]);
+    cb.der.clear();
+    w.free_client_cert_bufs.push(idx);
+    idx = -1;
+}
+
+fn slot_client_cert_der_slice(
+    w:    const dataplane::WorkerRuntime&,
+    slot: const dataplane::ConnSlot&,
+) -> const u8[:] {
+    let bi = slot.client_cert_buf_idx as i64;
+    guard bi >= 0 && bi < w.client_cert_bufs.len else { return ""; }
+    let cb = &w.client_cert_bufs[bi];
+    let n = cb.der.len;
+    guard n > 0 && n <= 4096 && n <= cb.der.cap else { return ""; }
+    return cb.der[..n];
+}
+
+fn store_slot_client_cert_der(
+    w:    dataplane::WorkerRuntime&,
+    slot: dataplane::ConnSlot&,
+    der:  const u8[:],
+) -> bool {
+    guard der.len > 0 && der.len <= 4096 else { return false; }
+    if slot.client_cert_buf_idx < 0 || slot.client_cert_buf_idx >= w.client_cert_bufs.len {
+        let idx, ok = alloc_client_cert_buf(w);
+        guard ok else { return false; }
+        slot.client_cert_buf_idx = idx;
+    }
+    let bi = slot.client_cert_buf_idx as i64;
+    guard bi >= 0 && bi < w.client_cert_bufs.len else { return false; }
+    return w.client_cert_bufs[bi].der.try_set(der);
+}
+
 fn ensure_conn_client_tls_buf(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     if slot.client_tls_buf_idx >= 0 && slot.client_tls_buf_idx < w.tls_bufs.len {
         return true;
@@ -1332,6 +1388,7 @@ fn reset_conn_slot_all(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&)
     if slot.relay_buf_idx >= 0 { free_relay_buf(w, slot.relay_buf_idx); }
     if slot.client_tls_buf_idx >= 0 { free_tls_side_buf(w, slot.client_tls_buf_idx); }
     if slot.upstream_tls_buf_idx >= 0 { free_tls_side_buf(w, slot.upstream_tls_buf_idx); }
+    if slot.client_cert_buf_idx >= 0 { free_client_cert_buf(w, slot.client_cert_buf_idx); }
     slot = dataplane::ConnSlot { .. };
 }
 
@@ -1395,6 +1452,10 @@ fn record_stream_upstream_success(
     let cl .= snap.pools[pi].cluster;
     guard ti >= 0 && ti < cl.targets.len else { return; }
     proxy::record_upstream_success(cl, t_idx);
+    let is_5xx = sc >= 500 && sc <= 599;
+    if is_5xx || (sc >= 100 && sc < 500) {
+        record_pool_target_outlier_result(w, snap, p_idx, t_idx, is_5xx, now_ns);
+    }
     let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
     emit_slot_telemetry(
         w, p_idx, t_idx, rstart, sc, dataplane::TelemetryOutcomeFlag.Normal, live_after, now_ns,
@@ -1965,5 +2026,238 @@ fn attach_pooled_upstream_to_slot<S>(
     slot.upstream_pool_conn_id = pooled_cid;
     slot.upstream_registered = up_reg;
     slot.upstream_interest = up_int;
+    return true;
+}
+
+inline fn calc_eff_now_ms(now_ns: u64) -> i64 {
+    let eff_ns = if now_ns > 0 { now_ns } else { core::as_nanos(core::monotonic_now()) };
+    return (eff_ns / 1000000) as! i64;
+}
+
+fn find_prev_outlier_target_idx(
+    ids: const u8[..64][..16]&,
+    tid: const u8[:],
+) -> i64 {
+    for &id_ent, i in ids {
+        if id_ent[..] == tid { return i; }
+    }
+    return -1;
+}
+
+fn reconcile_one_pool_outlier_and_retry(
+    op:       dataplane::WorkerPoolOutlierState&,
+    rb:       dataplane::WorkerPoolRetryBudget&,
+    sp:       state::SnapshotPool&,
+    preserve: bool,
+) {
+    if !preserve || op.pool_name[..] != sp.name[..] {
+        op = dataplane::WorkerPoolOutlierState { .. };
+        let _ = op.pool_name.try_set(sp.name[..]);
+        rb = dataplane::WorkerPoolRetryBudget { .. };
+        let _ = rb.pool_name.try_set(sp.name[..]);
+        for &tid_ref in sp.target_ids {
+            let _ = op.target_ids.try_push(tid_ref);
+            let _ = op.targets.try_push(dataplane::OutlierTargetState { .. });
+        }
+        return;
+    }
+    let old_ids = op.target_ids;
+    let old_st = op.targets;
+    op.target_ids.clear();
+    op.targets.clear();
+    for &tid_ref, ti in sp.target_ids {
+        let tid = tid_ref[..];
+        let _ = op.target_ids.try_push(tid_ref);
+        let prev_i = find_prev_outlier_target_idx(old_ids, tid);
+        let st = if prev_i >= 0 && prev_i < old_st.len {
+            old_st[prev_i]
+        } else {
+            dataplane::OutlierTargetState { .. }
+        };
+        let _ = op.targets.try_push(st);
+        if ti < sp.cluster.targets.len && st.ejected_until_ms > 0 {
+            sp.cluster.targets[ti].ejected_until_ms = st.ejected_until_ms;
+        }
+    }
+}
+
+fn reconcile_worker_outlier_and_retry_pools(
+    w:    dataplane::WorkerRuntime&,
+    snap: state::RuntimeSnapshot&,
+) {
+    let n_pools = min(snap.pools.len, dataplane::TARGET_INDEX_CAP);
+    for pi in n_pools {
+        guard pi < w.outlier_pools.len && pi < w.retry_budgets.len && pi < snap.pools.len else {
+            break;
+        }
+        reconcile_one_pool_outlier_and_retry(
+            w.outlier_pools[pi], w.retry_budgets[pi], snap.pools[pi], w.has_snapshot,
+        );
+    }
+    for pi in n_pools..dataplane::TARGET_INDEX_CAP {
+        w.outlier_pools[pi] = dataplane::WorkerPoolOutlierState { .. };
+        w.retry_budgets[pi] = dataplane::WorkerPoolRetryBudget { .. };
+    }
+}
+
+fn sweep_pool_expired_outliers(
+    w:        dataplane::WorkerRuntime&,
+    snap:     state::RuntimeSnapshot&,
+    pool_idx: i32,
+    now_ns:   u64,
+) {
+    let pi = pool_idx as i64;
+    guard pi >= 0 && pi < snap.pools.len && pi < dataplane::TARGET_INDEX_CAP else { return; }
+    let pool .= snap.pools[pi];
+    guard pool.outlier_detection.enabled else { return; }
+    let now_ms = calc_eff_now_ms(now_ns);
+    let op .= w.outlier_pools[pi];
+    let n = min(pool.cluster.targets.len, op.targets.len);
+    for ti in n {
+        let st .= op.targets[ti];
+        if st.ejected_until_ms > 0 && now_ms >= st.ejected_until_ms {
+            st.ejected_until_ms = 0;
+        }
+        pool.cluster.targets[ti].ejected_until_ms = st.ejected_until_ms;
+    }
+}
+
+fn count_active_pool_ejections(
+    op:     const dataplane::WorkerPoolOutlierState&,
+    n:      i64,
+    now_ms: i64,
+) -> i64 {
+    var cnt: i64 = 0;
+    let lim = min(n, op.targets.len);
+    for i in lim {
+        if op.targets[i].ejected_until_ms > now_ms {
+            cnt += 1;
+        }
+    }
+    return cnt;
+}
+
+fn record_pool_target_outlier_result(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    pool_idx:   i32,
+    target_idx: i32,
+    is_failure: bool,
+    now_ns:     u64,
+) {
+    let pi = pool_idx as i64;
+    let ti = target_idx as i64;
+    guard pi >= 0 && pi < snap.pools.len && pi < dataplane::TARGET_INDEX_CAP else { return; }
+    let pool .= snap.pools[pi];
+    let od .= pool.outlier_detection;
+    guard od.enabled && ti >= 0 && ti < pool.cluster.targets.len else { return; }
+    sweep_pool_expired_outliers(w, snap, pool_idx, now_ns);
+    let op .= w.outlier_pools[pi];
+    guard ti < op.targets.len else { return; }
+    let st .= op.targets[ti];
+    if !is_failure {
+        st.consec_failures = 0;
+        st.ejected_until_ms = 0;
+        pool.cluster.targets[ti].ejected_until_ms = 0;
+        return;
+    }
+    st.consec_failures = core::add_sat_i64(st.consec_failures, 1) as i32;
+    guard st.consec_failures >= od.consecutive_5xx else { return; }
+    let now_ms = calc_eff_now_ms(now_ns);
+    let new_until = core::add_sat_i64(now_ms, od.base_ejection_ms as! i64);
+    if st.ejected_until_ms > now_ms {
+        st.ejected_until_ms = max(st.ejected_until_ms, new_until);
+        pool.cluster.targets[ti].ejected_until_ms = st.ejected_until_ms;
+        st.consec_failures = 0;
+        return;
+    }
+    let cur_ejected = count_active_pool_ejections(op, pool.cluster.targets.len, now_ms);
+    let rhs = core::mul_sat_u64(pool.cluster.targets.len as u64, od.max_ejection_percent as u64);
+    guard core::mul_sat_u64((cur_ejected + 1) as u64, 100) <= rhs else { return; }
+    st.ejected_until_ms = new_until;
+    st.consec_failures = 0;
+    pool.cluster.targets[ti].ejected_until_ms = new_until;
+}
+
+fn record_upstream_passive_failure(
+    w:          dataplane::WorkerRuntime&,
+    snap:       state::RuntimeSnapshot&,
+    pool_idx:   i32,
+    target_idx: i32,
+    now_ns:     u64,
+) {
+    let pi = pool_idx as i64;
+    let ti = target_idx as i64;
+    guard pi >= 0 && pi < snap.pools.len &&
+        ti >= 0 && ti < snap.pools[pi].cluster.targets.len else {
+        return;
+    }
+    let pool .= snap.pools[pi];
+    if !(pool.outlier_detection.enabled && !pool.health_check.enabled) {
+        proxy::record_upstream_failure(pool.cluster, target_idx);
+    }
+    record_pool_target_outlier_result(w, snap, pool_idx, target_idx, true, now_ns);
+}
+
+inline fn retry_budget_bucket_slot(window_ms: u64, now_ns: u64) -> i64 {
+    let eff_win = max(window_ms as! i64, 100);
+    let bucket_ms = max(eff_win / dataplane::RETRY_BUDGET_BUCKETS, 10);
+    let now_ms = max(calc_eff_now_ms(now_ns), 0);
+    return now_ms / bucket_ms;
+}
+
+fn retry_budget_record_request(
+    w:        dataplane::WorkerRuntime&,
+    snap:     const state::RuntimeSnapshot&,
+    pool_idx: i32,
+    now_ns:   u64,
+) {
+    let pi = pool_idx as i64;
+    guard pi >= 0 && pi < snap.pools.len && pi < dataplane::TARGET_INDEX_CAP else { return; }
+    let rb_cfg .= snap.pools[pi].retry_budget;
+    guard rb_cfg.enabled else { return; }
+    let cur_slot = retry_budget_bucket_slot(rb_cfg.window_ms, now_ns);
+    let b_idx = cur_slot % dataplane::RETRY_BUDGET_BUCKETS;
+    let b .= w.retry_budgets[pi].buckets[b_idx];
+    if b.slot_id != cur_slot {
+        b = dataplane::RetryBudgetBucket { slot_id: cur_slot, .. };
+    }
+    if b.reqs < 0x100000000000 {
+        b.reqs += 1;
+    }
+}
+
+fn retry_budget_try_consume(
+    w:        dataplane::WorkerRuntime&,
+    snap:     const state::RuntimeSnapshot&,
+    pool_idx: i32,
+    now_ns:   u64,
+) -> bool {
+    let pi = pool_idx as i64;
+    guard pi >= 0 && pi < snap.pools.len && pi < dataplane::TARGET_INDEX_CAP else { return false; }
+    let rb_cfg .= snap.pools[pi].retry_budget;
+    guard rb_cfg.enabled else { return true; }
+    let cur_slot = retry_budget_bucket_slot(rb_cfg.window_ms, now_ns);
+    let rb .= w.retry_budgets[pi];
+    var total_reqs:    i64 = 0;
+    var total_retries: i64 = 0;
+    for &bk in rb.buckets {
+        if bk.slot_id >= 0 && cur_slot - bk.slot_id < dataplane::RETRY_BUDGET_BUCKETS {
+            total_reqs = min(total_reqs + bk.reqs, 0x1000000000000);
+            total_retries = min(total_retries + bk.retries, 0x1000000000000);
+        }
+    }
+    let min_ok = total_retries < rb_cfg.min_concurrency;
+    let pct_ok = core::mul_sat_u64((total_retries + 1) as u64, 100) <=
+        core::mul_sat_u64(total_reqs as u64, rb_cfg.max_retry_percent as u64);
+    guard min_ok || pct_ok else { return false; }
+    let b_idx = cur_slot % dataplane::RETRY_BUDGET_BUCKETS;
+    let cur_b .= rb.buckets[b_idx];
+    if cur_b.slot_id != cur_slot {
+        cur_b = dataplane::RetryBudgetBucket { slot_id: cur_slot, .. };
+    }
+    if cur_b.retries < 0x100000000000 {
+        cur_b.retries += 1;
+    }
     return true;
 }

@@ -130,6 +130,21 @@ inline fn parse_sni_cert_item(
             read_json_str(r, item.cert_file, had_err);
         } else if key == "key_file" {
             read_json_str(r, item.key_file, had_err);
+        } else if key == "client_ca_file" {
+            read_json_str(r, item.client_ca_file, had_err);
+        } else if key == "client_auth" {
+            var ca_buf: u8[..16] = [];
+            read_json_str(r, ca_buf, had_err);
+            let mode, ok_ca = parse_client_auth_mode(ca_buf[..]);
+            if ok_ca {
+                item.client_auth = mode;
+                item.has_client_auth_override = true;
+            } else {
+                had_err = true;
+            }
+        } else if key == "client_cert_header" {
+            item.client_cert_header = read_json_bool_val(r, had_err);
+            item.has_client_cert_header_override = true;
         } else {
             json::skip(r);
         }
@@ -150,10 +165,15 @@ inline fn parse_sni_cert_item(
         return;
     }
     out.extra_sni_certs.push(config::ExtraSniCertConfig {
-        listener_idx: l_idx,
-        domain:       item.domain,
-        cert_file:    item.cert_file,
-        key_file:     item.key_file,
+        listener_idx:                    l_idx,
+        domain:                          item.domain,
+        cert_file:                       item.cert_file,
+        key_file:                        item.key_file,
+        client_ca_file:                  item.client_ca_file,
+        client_auth:                     item.client_auth,
+        has_client_auth_override:        item.has_client_auth_override,
+        client_cert_header:              item.client_cert_header,
+        has_client_cert_header_override: item.has_client_cert_header_override,
     });
 }
 
@@ -263,6 +283,17 @@ inline fn parse_alpn_arr(r: json::Reader&, l: config::ListenerConfig&, had_err: 
     };
 }
 
+// Parses a client certificate authentication mode string (`"none"` or `"required"`).
+//
+// Example:
+//   raw = "required"
+//   returns: config::ClientAuthMode.Required, true
+fn parse_client_auth_mode(raw: const u8[:]) -> config::ClientAuthMode, bool {
+    if raw.eq_ascii_fold("none") { return config::ClientAuthMode.None, true; }
+    if raw.eq_ascii_fold("required") { return config::ClientAuthMode.Required, true; }
+    return config::ClientAuthMode.None, false;
+}
+
 // Parses a TLS backend policy string (`"auto"`, `"openssl"`, or `"pure"`).
 //
 // Example:
@@ -329,6 +360,21 @@ inline fn parse_listener_tls_member(
     }
     if key == "tls_require_mlkem" {
         l.tls_require_mlkem = read_json_bool_val(r, had_err);
+        return true;
+    }
+    if key == "client_ca_file" {
+        read_json_str(r, l.client_ca_file, had_err);
+        return true;
+    }
+    if key == "client_auth" {
+        var ca_buf: u8[..16] = [];
+        read_json_str(r, ca_buf, had_err);
+        let mode, ok_ca = parse_client_auth_mode(ca_buf[..]);
+        if ok_ca { l.client_auth = mode; } else { had_err = true; }
+        return true;
+    }
+    if key == "client_cert_header" {
+        l.client_cert_header = read_json_bool_val(r, had_err);
         return true;
     }
     return false;

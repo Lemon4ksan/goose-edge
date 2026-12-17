@@ -114,6 +114,11 @@ enum UpstreamOwnerKind {
     H3Stream,
 }
 
+enum StreamOutlierPolicy {
+    RecordPassive,
+    SkipAlreadyRecorded,
+}
+
 // Persistent epoll-registered upstream keep-alive TCP/TLS socket owned by a worker.
 struct PooledUpstreamSlot {
     in_use:        bool               = false,
@@ -170,6 +175,35 @@ struct StreamIoBuf {
     data: u8[..16384] = [],
 }
 
+// Lazily allocated verified downstream client certificate DER bytes (RFC 9440).
+struct ClientCertDerBuf {
+    der: u8[..4096] = [],
+}
+
+const RETRY_BUDGET_BUCKETS: i64 = 10;
+
+struct OutlierTargetState {
+    consec_failures:  i32 = 0,
+    ejected_until_ms: i64 = 0,
+}
+
+struct WorkerPoolOutlierState {
+    pool_name:  u8[..64]                 = [],
+    target_ids: u8[..64][..16]           = [],
+    targets:    OutlierTargetState[..16] = [],
+}
+
+struct RetryBudgetBucket {
+    slot_id: i64 = -1,
+    reqs:    i64 = 0,
+    retries: i64 = 0,
+}
+
+struct WorkerPoolRetryBudget {
+    pool_name: u8[..64]              = [],
+    buckets:   RetryBudgetBucket[10] = [RetryBudgetBucket { .. }; 10],
+}
+
 // Fixed-size per-connection state slot stored inside `WorkerRuntime.conns`.
 struct ConnSlot {
     in_use:                    bool                  = false,
@@ -189,6 +223,7 @@ struct ConnSlot {
     relay_buf_idx:             i32                   = -1,
     client_tls_buf_idx:        i32                   = -1,
     upstream_tls_buf_idx:      i32                   = -1,
+    client_cert_buf_idx:       i32                   = -1,
     has_client_tls:            bool                  = false,
     is_acme_alpn_tls:          bool                  = false,
     client_tls:                tls::TlsEndpoint      = tls::TlsEndpoint { .. },
@@ -527,6 +562,8 @@ root struct WorkerRuntime {
     free_relay_bufs:               i32[>..]                       = [],
     io_16k_bufs:                   StreamIoBuf[>..]               = [],
     free_io_16k_bufs:              i32[>..]                       = [],
+    client_cert_bufs:              ClientCertDerBuf[>..]          = [],
+    free_client_cert_bufs:         i32[>..]                       = [],
     ready_conns:                   i32[>..]                       = [],
     next_ready_conns:              i32[>..]                       = [],
     earliest_deadline_ns:          u64                            = 0,
@@ -563,6 +600,8 @@ root struct WorkerRuntime {
     force_pure_tls:                bool                           = false,
     upstream_insecure_skip_verify: bool                           = false,
     target_active_conns:           i32[16][16]                    = [[0; 16]; 16],
+    outlier_pools:                 WorkerPoolOutlierState[16]     = [WorkerPoolOutlierState { .. }; 16],
+    retry_budgets:                 WorkerPoolRetryBudget[16]      = [WorkerPoolRetryBudget { .. }; 16],
     telem_queue:                   state::TelemetryBatch[>..]     = [],
     access_log_queue:              state::AccessLogEntry[>..]     = [],
     active_conn_count:             i32                            = 0,

@@ -52,6 +52,8 @@ fn clear_worker_pool_storage(w: WorkerRuntime&) {
     w.free_relay_bufs.clear();
     w.io_16k_bufs.clear();
     w.free_io_16k_bufs.clear();
+    w.client_cert_bufs.clear();
+    w.free_client_cert_bufs.clear();
     w.ready_conns.clear();
     w.next_ready_conns.clear();
     w.h2_streams.clear();
@@ -94,6 +96,8 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
         tls_env[..].eq_ascii_fold("pure");
     w.cgroup_mem_max = dataplane_internal::cgroup_memory_max();
     w.target_active_conns = [[0; 16]; 16];
+    w.outlier_pools = [WorkerPoolOutlierState { .. }; 16];
+    w.retry_budgets = [WorkerPoolRetryBudget { .. }; 16];
 
     w.epoll_fd = net::epoll_create();
     guard w.epoll_fd >= 0 else { return false; }
@@ -130,6 +134,8 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         w.last_limiter_sig = lim_sig;
     }
     w.target_active_conns = [[0; 16]; 16];
+    w.outlier_pools = [WorkerPoolOutlierState { .. }; 16];
+    w.retry_budgets = [WorkerPoolRetryBudget { .. }; 16];
     let n_conns = w.conns.len;
     for i in n_conns {
         guard i < w.conns.len else { break; }
@@ -142,6 +148,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     dataplane_internal::h3_reconcile_listeners_on_snapshot(w, snap);
     dataplane_internal::h3_remap_streams_on_snapshot(w, snap);
     dataplane_internal::sync_snapshot_pool_active_conns(w, snap);
+    dataplane_internal::reconcile_worker_outlier_and_retry_pools(w, snap);
     dataplane_internal::reconcile_worker_server_tls_ctxs(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
