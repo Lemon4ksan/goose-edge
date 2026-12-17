@@ -23,6 +23,8 @@ const ACME_BRIDGE_TIMEOUT_MS:   i64 = 2000;
 const DEFAULT_ACME_TIMEOUT_MS:  u32 = 10000;
 const FD_PACK_MASK:             u64 = 0x0000FFFFFFFFFFFF;
 const DRAIN_SEQ_TAG_BIT:        u64 = 0x1000000000000000;
+const ACME_ACK_OK_BIT:          u64 = 0x8000000000000000;
+const ACME_ACK_ID_MASK:         u64 = 0x7FFFFFFFFFFFFFFF;
 const SNAPSHOT_SEND_RETRIES:    i32 = 200;
 const ACCESS_LOG_POLL_BATCH:    i64 = 64;
 const DNS_POLL_CHUNK_MS:        i64 = 25;
@@ -97,6 +99,7 @@ struct GatewayControlExec {
 struct GatewayAcmeBridge {
     ack_ring:         core::SpscRing = core::SpscRing { .. },
     acme_storage_dir: u8[..256]      = [],
+    next_req_id:      u64            = 1,
 }
 
 struct GatewayHandles {
@@ -132,6 +135,15 @@ struct CmdRollbackMark {
     target_idx:        i64  = -1,
     prev_tgt_draining: bool = false,
     prev_tgt_weight:   u16  = 1,
+}
+
+// Packs ACME coordinator `req_id` and `ok` status into a 64-bit SPSC ACK word.
+//
+// Example:
+//   req_id = 42, ok = true -> returns 0x800000000000002A
+inline fn pack_acme_coord_ack(req_id: u64, ok: bool) -> u64 {
+    let masked = req_id & ACME_ACK_ID_MASK;
+    return if ok { masked | ACME_ACK_OK_BIT } else { masked };
 }
 
 // ---- DrainCheckReq Framing Codec -------------------------------------------

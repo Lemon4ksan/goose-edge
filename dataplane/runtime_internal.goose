@@ -12,8 +12,11 @@ import .runtime_types;
 namespace core = wing_core;
 namespace http_internal = wing_http_internal;
 namespace http2 = wing_http2;
+namespace http3 = wing_http3;
 namespace net = wing_net;
 namespace proxy = wing_proxy;
+namespace quic = wing_quic;
+namespace rfc = wing_rfc;
 namespace tls = wing_tls;
 
 extern fn cgroup_memory_max() -> i64 = "edge_cgroup_memory_max";
@@ -1210,6 +1213,24 @@ fn slot_set_tracked_ip(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&,
     }
 }
 
+fn h3_slot_release_tracked_ip(w: dataplane::WorkerRuntime&, conn: dataplane::H3ConnSlot&) {
+    guard conn.ip_counted else { return; }
+    conn.ip_counted = false;
+    ip_table_dec(w, conn.peer_ip[..], conn.peer_ip_hash);
+}
+
+fn h3_slot_set_tracked_ip(w: dataplane::WorkerRuntime&, conn: dataplane::H3ConnSlot&, ip: const u8[:]) {
+    h3_slot_release_tracked_ip(w, conn);
+    if !conn.peer_ip.try_set(ip) {
+        conn.peer_ip.clear();
+    }
+    conn.peer_ip_hash = if conn.peer_ip.len > 0 { core::fnv1a_64(conn.peer_ip[..]) } else { 0 };
+    if conn.peer_ip.len > 0 {
+        let _ = ip_table_inc(w, conn.peer_ip[..], conn.peer_ip_hash);
+        conn.ip_counted = true;
+    }
+}
+
 fn release_idle_head_bufs_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
     let b4 = slot.head_4k_buf_idx as i64;
     if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len == 0 {
@@ -1447,6 +1468,23 @@ fn evict_tier_for_slot(slot: const dataplane::ConnSlot&) -> i64 {
     return -1;
 }
 
+inline fn calc_evict_score_bits(
+    w:              const dataplane::WorkerRuntime&,
+    tier:           i64,
+    ip_counted:     bool,
+    ip:             const u8[:],
+    ip_hash:        u64,
+    last_active_ns: u64,
+    accepted_ns:    u64,
+    now_ns:         u64,
+) -> i64 {
+    let ip_cnt = if ip_counted { ip_table_get_count(w, ip, ip_hash) } else { 1 };
+    let ip_boost: i64 = if ip_cnt > 1 { min(ip_cnt as i64, 1024) << 36 } else { 0 };
+    let ts = if last_active_ns > 0 { last_active_ns } else { accepted_ns };
+    let age_ms = min(core::sub_sat_u64(now_ns, ts) >> 20, 0x3FFFFFFF) as i64;
+    return (tier << 48) + ip_boost + age_ms;
+}
+
 fn score_evict_candidate(
     w:              const dataplane::WorkerRuntime&,
     slot:           const dataplane::ConnSlot&,
@@ -1458,15 +1496,27 @@ fn score_evict_candidate(
     if prefer_ip_hash != 0 && slot.client_ip_hash != prefer_ip_hash {
         return -1;
     }
-    let ip_cnt = if slot.ip_counted {
-        ip_table_get_count(w, slot.client_ip[..], slot.client_ip_hash)
-    } else {
-        1
-    };
-    let ip_boost: i64 = if ip_cnt > 1 { min(ip_cnt as i64, 1024) << 36 } else { 0 };
-    let ts = if slot.last_active_ns > 0 { slot.last_active_ns } else { slot.accepted_ns };
-    let age_ms = min(core::sub_sat_u64(now_ns, ts) >> 20, 0x3FFFFFFF) as i64;
-    return (tier << 48) + ip_boost + age_ms;
+    return calc_evict_score_bits(
+        w, tier, slot.ip_counted, slot.client_ip[..], slot.client_ip_hash,
+        slot.last_active_ns, slot.accepted_ns, now_ns,
+    );
+}
+
+fn score_evict_h3_candidate(
+    w:              const dataplane::WorkerRuntime&,
+    conn:           const dataplane::H3ConnSlot&,
+    now_ns:         u64,
+    prefer_ip_hash: u64,
+) -> i64 {
+    guard conn.in_use && conn.active_streams == 0 else { return -1; }
+    let tier: i64 = if conn.completed_reqs == 0 { 5 } else { 4 };
+    if prefer_ip_hash != 0 && conn.peer_ip_hash != prefer_ip_hash {
+        return -1;
+    }
+    return calc_evict_score_bits(
+        w, tier, conn.ip_counted, conn.peer_ip[..], conn.peer_ip_hash,
+        conn.last_active_ns, conn.accepted_ns, now_ns,
+    );
 }
 
 fn evict_one_idle_conn_slot(
@@ -1494,14 +1544,39 @@ fn evict_one_idle_conn_slot(
     w.free_slots.push(conn_idx);
 }
 
+fn evict_one_idle_h3_conn_slot(
+    w:        dataplane::WorkerRuntime&,
+    conn_idx: i32,
+) {
+    let ci = conn_idx as i64;
+    guard ci >= 0 && ci < w.h3_conns.len else { return; }
+    let conn .= w.h3_conns[ci];
+    guard conn.in_use && conn.active_streams == 0 else { return; }
+    let cid = conn.conn_id;
+    let ei = conn.ep_slot as i64;
+    h3_slot_release_tracked_ip(w, conn);
+    if conn.h3_opened {
+        http3::h3_edge_close(conn.h3_sess);
+        conn.h3_opened = false;
+    }
+    if ei >= 0 && ei < w.h3_listeners.len && w.h3_listeners[ei].in_use {
+        let l .= w.h3_listeners[ei];
+        quic::quic_server_close_conn(l.ep, cid, rfc::H3_ERR_NO_ERROR, "evicted");
+        l.needs_step = true;
+    }
+    conn = dataplane::H3ConnSlot { .. };
+    w.h3_active_conn_count = max(0, core::sub_sat_i64(w.h3_active_conn_count, 1)) as i32;
+    w.free_h3_conns.push(conn_idx);
+}
+
 fn find_best_evict_in_window(
     w:              dataplane::WorkerRuntime&,
     now_ns:         u64,
     prefer_ip_hash: u64,
     window:         i64,
-) -> i32 {
+) -> i32, i64 {
     let total = w.conns.len;
-    guard total > 0 else { return -1; }
+    guard total > 0 else { return -1, -1; }
     let steps = min(total, window);
     var cur = w.evict_cursor % total;
     var best_idx:   i32 = -1;
@@ -1517,7 +1592,35 @@ fn find_best_evict_in_window(
         if cur >= total { cur = 0; }
     }
     w.evict_cursor = cur;
-    return best_idx;
+    return best_idx, best_score;
+}
+
+fn find_best_h3_evict(
+    w:              const dataplane::WorkerRuntime&,
+    now_ns:         u64,
+    prefer_ip_hash: u64,
+) -> i32, i64 {
+    var best_idx:   i32 = -1;
+    var best_score: i64 = -1;
+    for &c, i in w.h3_conns {
+        let sc = score_evict_h3_candidate(w, c, now_ns, prefer_ip_hash);
+        if sc > best_score {
+            best_score = sc;
+            best_idx = i as i32;
+        }
+    }
+    return best_idx, best_score;
+}
+
+fn evict_best_idle_h3_conn(
+    w:              dataplane::WorkerRuntime&,
+    now_ns:         u64,
+    prefer_ip_hash: u64,
+) -> bool {
+    let best_idx, _ = find_best_h3_evict(w, now_ns, prefer_ip_hash);
+    guard best_idx >= 0 else { return false; }
+    evict_one_idle_h3_conn_slot(w, best_idx);
+    return true;
 }
 
 fn evict_best_idle_conn(
@@ -1526,13 +1629,21 @@ fn evict_best_idle_conn(
     prefer_ip_hash: u64,
 ) -> bool {
     let total = w.conns.len;
-    guard total > 0 else { return false; }
-    var best_idx = find_best_evict_in_window(w, now_ns, prefer_ip_hash, 512);
-    if best_idx < 0 && total > 512 {
-        best_idx = find_best_evict_in_window(w, now_ns, prefer_ip_hash, total);
+    var best_tcp_idx:   i32 = -1;
+    var best_tcp_score: i64 = -1;
+    if total > 0 {
+        best_tcp_idx, best_tcp_score = find_best_evict_in_window(w, now_ns, prefer_ip_hash, 512);
+        if best_tcp_idx < 0 && total > 512 {
+            best_tcp_idx, best_tcp_score = find_best_evict_in_window(w, now_ns, prefer_ip_hash, total);
+        }
     }
-    guard best_idx >= 0 else { return false; }
-    evict_one_idle_conn_slot(w, best_idx);
+    let best_h3_idx, best_h3_score = find_best_h3_evict(w, now_ns, prefer_ip_hash);
+    if best_h3_idx >= 0 && best_h3_score > best_tcp_score {
+        evict_one_idle_h3_conn_slot(w, best_h3_idx);
+        return true;
+    }
+    guard best_tcp_idx >= 0 else { return false; }
+    evict_one_idle_conn_slot(w, best_tcp_idx);
     return true;
 }
 
@@ -1559,6 +1670,41 @@ fn evict_idle_batch_under_mem_pressure(
         evicted += 1;
     }
     return evicted;
+}
+
+fn admit_worker_conn_capacity(
+    w:         dataplane::WorkerRuntime&,
+    snap:      const state::RuntimeSnapshot&,
+    client_ip: const u8[:],
+    now_ns:    u64,
+) -> bool {
+    w.accepts_since_mem_check = core::add_sat_i64(w.accepts_since_mem_check, 1) as i32;
+    refresh_worker_mem_usage(w, now_ns, false);
+    let mem_lvl = worker_mem_pressure_level(w);
+    if mem_lvl >= 2 {
+        let evicted = evict_idle_batch_under_mem_pressure(w, now_ns, 8);
+        guard evicted > 0 else { return false; }
+    } else if mem_lvl == 1 {
+        let _ = evict_idle_batch_under_mem_pressure(w, now_ns, 2);
+    }
+    if snap.runtime.max_conns_per_ip > 0 && client_ip.len > 0 {
+        let workers = max(snap.runtime.workers as i64, 1);
+        let ip_cap = max(1, (snap.runtime.max_conns_per_ip + workers - 1) / workers) as i32;
+        let ip_hash = core::fnv1a_64(client_ip);
+        if ip_table_get_count(w, client_ip, ip_hash) >= ip_cap {
+            guard evict_best_idle_conn(w, now_ns, ip_hash) else { return false; }
+        }
+    }
+    let cap_limit = if snap.runtime.max_conns_per_worker > 0 {
+        min(snap.runtime.max_conns_per_worker, dataplane::MAX_WORKER_CONN_SLOTS)
+    } else {
+        dataplane::MAX_WORKER_CONN_SLOTS
+    };
+    let total_active = core::add_sat_i64(w.active_conn_count, w.h3_active_conn_count);
+    if total_active >= cap_limit {
+        guard evict_best_idle_conn(w, now_ns, 0) else { return false; }
+    }
+    return true;
 }
 
 fn release_aborted_accept_slot(w: dataplane::WorkerRuntime&, conn_idx: i32) {

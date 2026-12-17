@@ -521,6 +521,33 @@ fn test_dns_discovery_config(cfg: config::EdgeConfig&) {
     assert(!config::validate_config(cfg));
 }
 
+fn test_edge_setenv_fail_closed() {
+    let _ = config::set_process_env("EDGE_TEST_ENV_SAFE", "");
+    defer { let _ = config::set_process_env("EDGE_TEST_ENV_SAFE", ""); };
+
+    // Invalid keys: empty, '=', embedded NUL, and oversize (>= 512 bytes)
+    assert(config::set_process_env("", "x") == -1);
+    assert(config::set_process_env("BAD=KEY", "x") == -1);
+    assert(config::set_process_env("BAD\x00KEY", "x") == -1);
+    var big_key: u8[>..] = [];
+    for _ in 512 { big_key.push('K'); }
+    assert(config::set_process_env(big_key[..], "x") == -1);
+
+    // Invalid values: embedded NUL and oversize (>= 4096 bytes)
+    assert(config::set_process_env("EDGE_TEST_ENV_SAFE", "bad\x00val") == -1);
+    var big_val: u8[>..] = [];
+    for _ in 4096 { big_val.push('V'); }
+    assert(config::set_process_env("EDGE_TEST_ENV_SAFE", big_val[..]) == -1);
+
+    // Valid set, read-back, and unset
+    assert(config::set_process_env("EDGE_TEST_ENV_SAFE", "ok_val") == 0);
+    var got: u8[>..] = [];
+    assert(env("EDGE_TEST_ENV_SAFE", got) && got[..] == "ok_val");
+    assert(config::set_process_env("EDGE_TEST_ENV_SAFE", "") == 0);
+    got.clear();
+    assert(!env("EDGE_TEST_ENV_SAFE", got));
+}
+
 fn main() {
     var cfg = config::EdgeConfig { .. };
     test_valid_configs(cfg);
@@ -532,5 +559,6 @@ fn main() {
     test_zeroize_and_file_load(cfg);
     test_acme_env_overrides(cfg);
     test_dns_discovery_config(cfg);
+    test_edge_setenv_fail_closed();
     print("EDGE_CONFIG_OK\n");
 }

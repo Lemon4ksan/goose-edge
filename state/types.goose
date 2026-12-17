@@ -165,6 +165,7 @@ enum AcmeEventKind {
 }
 
 struct AcmeCoordinatorEvent {
+    req_id:   u64           = 0,
     kind:     AcmeEventKind = AcmeEventKind.PublishHttp01,
     token:    u8[..64]      = [],
     key_auth: u8[..256]     = [],

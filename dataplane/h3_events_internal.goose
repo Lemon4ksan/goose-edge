@@ -84,6 +84,11 @@ fn init_h3_stream_from_decision(
         w.relay_bufs[rel_i], req_mode, req_head.content_length, proxy::StreamBodyMode.UntilEof, 0,
     );
     stream.h3_conn_slot = conn_slot;
+    if !stream.req_end_seen {
+        stream.req_body_start_ns = now_ns;
+        stream.req_body_window_start_ns = now_ns;
+        stream.req_body_window_bytes = 0;
+    }
     if ci < w.h3_conns.len {
         w.h3_conns[ci].active_streams += 1;
     }
@@ -158,6 +163,7 @@ fn handle_h3_req_head_event(
     let ci: i64 = conn_slot;
     guard ci >= 0 && ci < w.h3_conns.len else { return true; }
     let conn .= w.h3_conns[ci];
+    conn.last_active_ns = now_ns;
     if (ev.stream_id & rfc::QUIC_STREAM_TYPE_MASK) == rfc::QUIC_CLIENT_BIDI_TYPE {
         let next_gid = core::add_sat_u64(ev.stream_id, 4);
         if next_gid > conn.next_goaway_id { conn.next_goaway_id = next_gid; }
@@ -194,6 +200,9 @@ fn handle_h3_req_head_event(
             rfc::STATUS_BAD_REQUEST, "Bad Request", false, -1, -1, "bad_request", now_ns,
         );
         return true;
+    }
+    if conn.tls_sni.len > 0 {
+        let _ = w.h2_req_head_scratch.tls_sni.try_set(conn.tls_sni[..]);
     }
     let is_head = w.h2_req_head_scratch.method[..] == "HEAD";
 
@@ -304,6 +313,7 @@ fn queue_h3_req_data_slice(
         return H3EvPostKind.AbortStream;
     }
     stream.req_body_bytes = next_bytes;
+    stream.req_body_window_bytes = core::add_sat_i64(stream.req_body_window_bytes, data.len);
     return H3EvPostKind.None;
 }
 
@@ -488,28 +498,46 @@ fn open_h3_conn_on_handshake(
     snap:    const state::RuntimeSnapshot&,
     ep_slot: i32,
     conn_id: u64,
+    sni:     const u8[:],
     now_ns:  u64,
 ) {
     let ei: i64 = ep_slot;
     guard ei >= 0 && ei < w.h3_listeners.len else { return; }
-    let l .= w.h3_listeners[ei];
     let existing = find_h3_conn_slot(w, ep_slot, conn_id);
     if existing >= 0 { return; }
 
-    let c_idx, ok_c = alloc_h3_conn_slot(w);
-    let ci: i64 = c_idx;
-    guard ok_c && ci >= 0 && ci < w.h3_conns.len else {
-        quic::quic_server_close_conn(l.ep, conn_id, rfc::H3_ERR_EXCESSIVE_LOAD, "busy");
+    guard ei < w.h3_listeners.len else { return; }
+    let l0 .= w.h3_listeners[ei];
+    let ep_id = l0.ep;
+    var peer_ip: u8[..64] = [];
+    let _ = peer_ip.try_set(l0.last_rx_peer_ip[..]);
+    guard dataplane_internal::admit_worker_conn_capacity(w, snap, peer_ip[..], now_ns) else {
+        quic::quic_server_close_conn(ep_id, conn_id, rfc::H3_ERR_EXCESSIVE_LOAD, "busy");
         return;
     }
+
+    var c_idx, ok_c = alloc_h3_conn_slot(w);
+    if !ok_c && dataplane_internal::evict_best_idle_h3_conn(w, now_ns, 0) {
+        c_idx, ok_c = alloc_h3_conn_slot(w);
+    }
+    let ci: i64 = c_idx;
+    guard ok_c && ei < w.h3_listeners.len && ci >= 0 && ci < w.h3_conns.len else {
+        quic::quic_server_close_conn(ep_id, conn_id, rfc::H3_ERR_EXCESSIVE_LOAD, "busy");
+        return;
+    }
+    let l .= w.h3_listeners[ei];
     let conn .= w.h3_conns[ci];
     conn.ep_slot = ep_slot;
     conn.listener_idx = l.listener_idx;
     let _ = conn.listener_name.try_set(l.listener_name[..]);
     conn.conn_id = conn_id;
-    let _ = conn.peer_ip.try_set(l.last_rx_peer_ip[..]);
+    conn.accepted_ns = now_ns;
+    conn.last_active_ns = now_ns;
+    let _ = conn.tls_sni.try_set(sni);
+    dataplane_internal::h3_slot_set_tracked_ip(w, conn, peer_ip[..]);
     conn.h3_sess = http3::h3_edge_open();
     if conn.h3_sess.slot_idx < 0 {
+        dataplane_internal::h3_slot_release_tracked_ip(w, conn);
         conn = dataplane::H3ConnSlot { .. };
         if w.h3_active_conn_count > 0 { w.h3_active_conn_count -= 1; }
         w.free_h3_conns.push(c_idx);
@@ -530,6 +558,7 @@ fn open_h3_conn_on_handshake(
         && conn.qenc_tx.try_set(p_qenc[..])
         && conn.qdec_tx.try_set(p_qdec[..]) else {
         http3::h3_edge_close(conn.h3_sess);
+        dataplane_internal::h3_slot_release_tracked_ip(w, conn);
         conn = dataplane::H3ConnSlot { .. };
         if w.h3_active_conn_count > 0 { w.h3_active_conn_count -= 1; }
         w.free_h3_conns.push(c_idx);
@@ -563,6 +592,7 @@ fn handle_quic_stream_readable(
     w:       dataplane::WorkerRuntime&,
     ep_slot: i32,
     ev:      const quic::QuicServerEvent&,
+    now_ns:  u64,
 ) -> QuicEvPostAction {
     let c_slot = find_h3_conn_slot(w, ep_slot, ev.conn_id);
     guard ep_slot >= 0 && ep_slot < w.h3_listeners.len &&
@@ -572,6 +602,7 @@ fn handle_quic_stream_readable(
     }
     let l .= w.h3_listeners[ep_slot];
     let conn .= w.h3_conns[c_slot];
+    conn.last_active_ns = now_ns;
     w.h3_wire_scratch.clear();
     var fin = false;
     let nr = quic::quic_server_stream_read(
@@ -649,8 +680,10 @@ fn poll_one_quic_event(
     }
     match ev.kind {
         NeedSniCredentials => { handle_quic_need_sni(w, snap, ep_slot, ev); },
-        HandshakeComplete => { open_h3_conn_on_handshake(w, snap, ep_slot, ev.conn_id, now_ns); },
-        StreamReadable => { return true, handle_quic_stream_readable(w, ep_slot, ev); },
+        HandshakeComplete => {
+            open_h3_conn_on_handshake(w, snap, ep_slot, ev.conn_id, ev.sni[..], now_ns);
+        },
+        StreamReadable => { return true, handle_quic_stream_readable(w, ep_slot, ev, now_ns); },
         StreamReset => {
             return true, QuicEvPostAction {
                 kind:      QuicEvPostKind.StreamReset,

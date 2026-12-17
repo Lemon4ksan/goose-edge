@@ -28,12 +28,12 @@ typedef struct {
 } edge_bytes_ro;
 
 int32_t edge_setenv(edge_bytes_ro key, edge_bytes_ro val) {
-    char ckey[512];
-    char cval[4096];
+    char ckey[512] = {0};
+    char cval[4096] = {0};
     if (!key.data || key.len <= 0 || (size_t)key.len >= sizeof(ckey)) {
         return -1;
     }
-    if (val.len < 0 || (size_t)val.len >= sizeof(cval)) {
+    if (val.len < 0 || (size_t)val.len >= sizeof(cval) || (!val.data && val.len > 0)) {
         return -1;
     }
     for (int64_t i = 0; i < key.len; i++) {
@@ -42,13 +42,13 @@ int32_t edge_setenv(edge_bytes_ro key, edge_bytes_ro val) {
         }
     }
     for (int64_t i = 0; i < val.len; i++) {
-        if (val.data && val.data[i] == 0) {
+        if (val.data[i] == 0) {
             return -1;
         }
     }
     memcpy(ckey, key.data, (size_t)key.len);
     ckey[key.len] = '\0';
-    if (val.data && val.len > 0) {
+    if (val.len > 0) {
         memcpy(cval, val.data, (size_t)val.len);
     }
     cval[val.len] = '\0';

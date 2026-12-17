@@ -360,6 +360,10 @@ fn close_h3_stream_slot(
         if w.h3_conns[c_idx].active_streams > 0 {
             w.h3_conns[c_idx].active_streams -= 1;
         }
+        if stream.req_start_ns > 0 {
+            w.h3_conns[c_idx].completed_reqs =
+                core::add_sat_u64(w.h3_conns[c_idx].completed_reqs, 1) as u32;
+        }
     }
     reset_h3_stream_slot(w, stream);
     w.free_h3_streams.push(stream_idx);
@@ -410,6 +414,7 @@ fn close_h3_conn_and_streams(
         quic::quic_server_close_conn(l.ep, cid, app_err, reason);
         l.needs_step = true;
     }
+    h3_slot_release_tracked_ip(w, conn);
     conn = dataplane::H3ConnSlot { .. };
     if w.h3_active_conn_count > 0 { w.h3_active_conn_count -= 1; }
     w.free_h3_conns.push(conn_slot);

@@ -193,42 +193,6 @@ fn worker_close(w: WorkerRuntime&) {
     worker_close_with_snap(w, empty_snap);
 }
 
-fn admit_worker_conn_capacity(
-    w:         WorkerRuntime&,
-    snap:      const state::RuntimeSnapshot&,
-    client_ip: const u8[:],
-    now_ns:    u64,
-) -> bool {
-    w.accepts_since_mem_check = core::add_sat_i64(w.accepts_since_mem_check, 1) as i32;
-    dataplane_internal::refresh_worker_mem_usage(w, now_ns, false);
-    let mem_lvl = dataplane_internal::worker_mem_pressure_level(w);
-    if mem_lvl >= 2 {
-        let evicted = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 8);
-        guard evicted > 0 else { return false; }
-    } else if mem_lvl == 1 {
-        let _ = dataplane_internal::evict_idle_batch_under_mem_pressure(w, now_ns, 2);
-    }
-    if snap.runtime.max_conns_per_ip > 0 && client_ip.len > 0 {
-        let workers = max(snap.runtime.workers as i64, 1);
-        let ip_cap = max(1, (snap.runtime.max_conns_per_ip + workers - 1) / workers) as i32;
-        let ip_hash = core::fnv1a_64(client_ip);
-        if dataplane_internal::ip_table_get_count(w, client_ip, ip_hash) >= ip_cap {
-            guard dataplane_internal::evict_best_idle_conn(w, now_ns, ip_hash) else {
-                return false;
-            }
-        }
-    }
-    let cap_limit = if snap.runtime.max_conns_per_worker > 0 {
-        min(snap.runtime.max_conns_per_worker, MAX_WORKER_CONN_SLOTS)
-    } else {
-        MAX_WORKER_CONN_SLOTS
-    };
-    if w.active_conn_count >= cap_limit {
-        guard dataplane_internal::evict_best_idle_conn(w, now_ns, 0) else { return false; }
-    }
-    return true;
-}
-
 fn init_accepted_conn_stage(
     w:            WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
@@ -264,7 +228,9 @@ fn worker_accept_conn(
     guard fd > 0 else { return false; };
     let li: i64 = listener_idx;
     guard li >= 0 && li < snap.listeners.len else { return false; };
-    guard admit_worker_conn_capacity(w, snap, client_ip, now_ns) else { return false; };
+    guard dataplane_internal::admit_worker_conn_capacity(w, snap, client_ip, now_ns) else {
+        return false;
+    }
 
     let conn_idx, ok_alloc = dataplane_internal::alloc_conn_slot(w);
     let ci = conn_idx as i64;

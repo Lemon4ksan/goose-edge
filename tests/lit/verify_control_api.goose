@@ -701,10 +701,106 @@ fn test_live_tls_socket_bind() {
     net::tcp_close(tls_lfd);
 }
 
+var g_ctrl_bg_stop_ring:     core::SpscRing = core::SpscRing { .. };
+var g_ctrl_never_stop_calls: i64            = 0;
+
+fn ctrl_bg_should_stop() -> bool {
+    return core::spsc_count(g_ctrl_bg_stop_ring) > 0;
+}
+
+fn ctrl_never_stop() -> bool {
+    g_ctrl_never_stop_calls += 1;
+    return g_ctrl_never_stop_calls > 100;
+}
+
+struct BgCtrlArgs {
+    lfd:       i64                   = -1,
+    cfg:       config::ControlConfig = config::ControlConfig { .. },
+    stop_ring: core::SpscRing        = core::SpscRing { .. },
+}
+
+thread_fn bg_ctrl_server_worker(args: BgCtrlArgs) {
+    g_ctrl_bg_stop_ring = args.stop_ring;
+    var ex = LiveLoopExec { .. };
+    assert(control::serve_control_listener(args.lfd, args.cfg, ex, ctrl_bg_should_stop));
+}
+
+fn test_slow_unauthenticated_client_and_closed_listener() {
+    var cfg = config::ControlConfig { bind_port: 0, .. };
+    assert(cfg.bind_host.try_set("127.0.0.1"));
+    assert(cfg.bearer_token.try_set(TEST_TOKEN));
+
+    // Alert #17: closed listener_fd (EBADF) must exit cleanly without spinning.
+    let dead_lfd = control::listen_control_socket(cfg);
+    assert(dead_lfd > 0);
+    net::tcp_close(dead_lfd);
+    var dead_ex = LiveLoopExec { .. };
+    g_ctrl_never_stop_calls = 0;
+    let t0 = core::as_nanos(core::monotonic_now());
+    assert(!control::serve_control_listener(dead_lfd, cfg, dead_ex, ctrl_never_stop));
+    let elapsed_ms = (core::as_nanos(core::monotonic_now()) - t0) / 1000000;
+    assert(g_ctrl_never_stop_calls <= 2 && elapsed_ms < 500);
+
+    // Alert #16: slow unauthenticated client must not wedge concurrent authenticated requests
+    // and must be closed fail-closed when pre-auth read deadline expires.
+    let lfd = control::listen_control_socket(cfg);
+    assert(lfd > 0);
+    let port = net::tcp_getsockname_port(lfd);
+    assert(port > 0);
+    let stop_ring, ok_sr = core::spsc_init(4);
+    assert(ok_sr);
+    defer {
+        core::spsc_close(stop_ring);
+        net::tcp_close(lfd);
+    };
+
+    let tid = thread_spawn(bg_ctrl_server_worker, BgCtrlArgs {
+        lfd:       lfd,
+        cfg:       cfg,
+        stop_ring: stop_ring,
+    });
+
+    let slow_fd = net::tcp_connect("127.0.0.1", port, 2000);
+    assert(slow_fd > 0);
+    defer net::tcp_close(slow_fd);
+    let partial_req = "GET /_lb/status HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    assert(net::tcp_send(slow_fd, partial_req) == partial_req.len as i32);
+
+    // Concurrent authenticated client completes immediately while slow client stalls.
+    let good_fd = net::tcp_connect("127.0.0.1", port, 2000);
+    assert(good_fd > 0);
+    defer net::tcp_close(good_fd);
+    var auth_req: u8[..512] = [];
+    assert(auth_req.try_append("GET /_lb/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer "));
+    assert(auth_req.try_append(TEST_TOKEN));
+    assert(auth_req.try_append("\r\nConnection: close\r\n\r\n"));
+    let t_auth = core::as_nanos(core::monotonic_now());
+    assert(net::tcp_send(good_fd, auth_req[..]) == auth_req.len as i32);
+
+    var rx:    u8[..4096] = [];
+    var chunk: u8[1024]   = [0; 1024];
+    for _ in 8 {
+        let n = net::tcp_recv_slice(good_fd, chunk[..], 1000);
+        if n <= 0 { break; }
+        assert(rx.try_append(chunk[..n]));
+    }
+    let auth_ms = (core::as_nanos(core::monotonic_now()) - t_auth) / 1000000;
+    assert(auth_ms < 800);
+    assert_ctrl_json_bool(rx[..], "live", true);
+
+    // Slow unauthenticated client is evicted on pre-auth timeout (~1000 ms) without 200 OK.
+    let slow_n = net::tcp_recv_slice(slow_fd, chunk[..], 2500);
+    assert(slow_n == 0 || (slow_n > 0 && !core::starts_with(chunk[..slow_n], "HTTP/1.1 200")));
+
+    assert(core::spsc_push(stop_ring, 1));
+    assert(thread_wait(tid));
+}
+
 fn test_listener_security_and_live_tcp_tls() {
     test_control_socket_security();
     test_live_plain_control_tcp();
     test_live_tls_socket_bind();
+    test_slow_unauthenticated_client_and_closed_listener();
 }
 
 fn main() {
