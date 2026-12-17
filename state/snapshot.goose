@@ -43,6 +43,8 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
             max_conns_per_target: p.max_conns_per_target,
             timeouts:             p.timeouts,
             health_check:         p.health_check,
+            outlier_detection:    p.outlier_detection,
+            retry_budget:         p.retry_budget,
         });
     }
     for &rt in st.routes {

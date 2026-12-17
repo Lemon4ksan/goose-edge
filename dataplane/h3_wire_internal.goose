@@ -374,6 +374,7 @@ fn fail_h3_stream_upstream(
     phrase:      const u8[:],
     outcome:     dataplane::TelemetryOutcomeFlag,
     now_ns:      u64,
+    out_pol:     dataplane::StreamOutlierPolicy = dataplane::StreamOutlierPolicy.RecordPassive,
 ) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h3_streams.len else { return; }
@@ -389,8 +390,8 @@ fn fail_h3_stream_upstream(
     close_h3_stream_upstream(w, snap, stream, dataplane::UpstreamEndMode.AbortFailure, now_ns);
     if !orphaned && pi >= 0 && pi < snap.pools.len &&
        ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
-        if was_counted {
-            proxy::record_upstream_failure(snap.pools[pi].cluster, t_idx);
+        if was_counted && out_pol == dataplane::StreamOutlierPolicy.RecordPassive {
+            dataplane_internal::record_upstream_passive_failure(w, snap, p_idx, t_idx, now_ns);
         }
         let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
         dataplane_internal::emit_slot_telemetry(w, p_idx, t_idx, rstart, status_code, outcome, live_after, now_ns);

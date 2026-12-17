@@ -328,7 +328,8 @@ jobs:
             verify_cluster_acme_and_node_id \
             verify_goose_edge_e2e \
             verify_tcp_stream_live \
-            verify_speedup_features; do
+            verify_speedup_features \
+            verify_mtls_outlier_retry; do
             echo "=== Building and running tests/lit/${t}.goose ==="
             goose build --offline -O0 --cc gcc "tests/lit/${t}.goose" -o "build/${t}"
             "./build/${t}"

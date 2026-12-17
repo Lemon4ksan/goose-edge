@@ -130,9 +130,17 @@ inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConf
     for &sc in l.sni_certs {
         guard put_str_u16(out, sc.domain[..]) &&
             put_str_u16(out, sc.cert_file[..]) &&
-            put_str_u16(out, sc.key_file[..]) else {
+            put_str_u16(out, sc.key_file[..]) &&
+            put_str_u16(out, sc.client_ca_file[..]) else {
             return false;
         }
+        let sflags: u8[4] = [
+            enum_to_wire(sc.client_auth),
+            if sc.has_client_auth_override { 1 } else { 0 },
+            if sc.client_cert_header { 1 } else { 0 },
+            if sc.has_client_cert_header_override { 1 } else { 0 },
+        ];
+        out.append(sflags[..]);
     }
     return true;
 }
@@ -159,7 +167,7 @@ inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -
     h[3] = if l.redirect_to_https { 1 } else { 0 };
     out.append(h[..]);
     guard put_str_u8(out, l.tcp_pool[..]) else { return false; }
-    let lflags: u8[7] = [
+    let lflags: u8[9] = [
         if l.proxy_protocol_v2 { 1 } else { 0 },
         if l.accept_proxy_protocol_v2 { 1 } else { 0 },
         if l.strict_sni_host { 1 } else { 0 },
@@ -167,9 +175,13 @@ inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -
         if l.tls_enable_mlkem { 1 } else { 0 },
         enum_to_wire(l.tls_backend),
         if l.tls_require_mlkem { 1 } else { 0 },
+        enum_to_wire(l.client_auth),
+        if l.client_cert_header { 1 } else { 0 },
     ];
     out.append(lflags[..]);
-    guard put_str_u16(out, l.tls.cert_file[..]) && put_str_u16(out, l.tls.key_file[..]) else {
+    guard put_str_u16(out, l.tls.cert_file[..]) &&
+        put_str_u16(out, l.tls.key_file[..]) &&
+        put_str_u16(out, l.client_ca_file[..]) else {
         return false;
     }
     return encode_listener_sni_certs(out, l) && encode_listener_caps_and_alpn(out, l);
@@ -228,6 +240,17 @@ inline fn encode_snapshot_pool(out: u8[>..]&, p: const state::SnapshotPool&) -> 
     core::write_be_u16_at(h2[..], 24, p.health_check.expected_status);
     core::write_be_u16_at(h2[..], 26, t_count as! u16);
     out.append(h2[..]);
+
+    var h3: u8[34] = [0; 34];
+    h3[0] = if p.outlier_detection.enabled { 1 } else { 0 };
+    core::write_be_u32_at(h3[..], 1, p.outlier_detection.consecutive_5xx as! u32);
+    core::write_be_u64_at(h3[..], 5, p.outlier_detection.base_ejection_ms);
+    core::write_be_u32_at(h3[..], 13, p.outlier_detection.max_ejection_percent as! u32);
+    h3[17] = if p.retry_budget.enabled { 1 } else { 0 };
+    core::write_be_u32_at(h3[..], 18, p.retry_budget.max_retry_percent as! u32);
+    core::write_be_u32_at(h3[..], 22, p.retry_budget.min_concurrency as! u32);
+    core::write_be_u64_at(h3[..], 26, p.retry_budget.window_ms);
+    out.append(h3[..]);
     for j in t_count {
         guard j < p.target_ids.len && j < p.cluster.targets.len else { break; }
         let tid .= p.target_ids[j];
@@ -386,9 +409,18 @@ inline fn decode_listener_sni_certs(c: core::ByteCursor&, l: config::ListenerCon
         guard read_str_u16_into(c, sc.domain) &&
             read_str_u16_into(c, sc.cert_file) &&
             read_str_u16_into(c, sc.key_file) &&
-            l.sni_certs.try_push(sc) else {
+            read_str_u16_into(c, sc.client_ca_file) else {
             return false;
         }
+        let sf, ok_sf = core::read_bytes(c, 4);
+        guard ok_sf && sf.len == 4 else { return false; }
+        let s_auth, ok_sa = wire_to_enum<config::ClientAuthMode>(sf[0]);
+        guard ok_sa else { return false; }
+        sc.client_auth = s_auth;
+        sc.has_client_auth_override = sf[1] != 0;
+        sc.client_cert_header = sf[2] != 0;
+        sc.has_client_cert_header_override = sf[3] != 0;
+        guard l.sni_certs.try_push(sc) else { return false; }
     }
     return true;
 }
@@ -431,11 +463,12 @@ fn decode_listener_cfg(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool
     l.protocol = proto;
     l.redirect_to_https = h[3] != 0;
     guard read_str_u8_into(c, l.tcp_pool) else { return false; }
-    let lf, ok_lf = core::read_bytes(c, 7);
-    guard ok_lf && lf.len == 7 else { return false; }
+    let lf, ok_lf = core::read_bytes(c, 9);
+    guard ok_lf && lf.len == 9 else { return false; }
     let min_ver, ok_mv = wire_to_enum<tls::TlsMinVersion>(lf[3]);
     let tls_backend, ok_tb = wire_to_enum<config::TlsBackendPolicy>(lf[5]);
-    guard ok_mv && ok_tb else { return false; }
+    let client_auth, ok_ca = wire_to_enum<config::ClientAuthMode>(lf[7]);
+    guard ok_mv && ok_tb && ok_ca else { return false; }
     l.proxy_protocol_v2 = lf[0] != 0;
     l.accept_proxy_protocol_v2 = lf[1] != 0;
     l.strict_sni_host = lf[2] != 0;
@@ -443,9 +476,12 @@ fn decode_listener_cfg(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool
     l.tls_enable_mlkem = lf[4] != 0;
     l.tls_backend = tls_backend;
     l.tls_require_mlkem = lf[6] != 0;
+    l.client_auth = client_auth;
+    l.client_cert_header = lf[8] != 0;
 
     guard read_str_u16_into(c, l.tls.cert_file) &&
-        read_str_u16_into(c, l.tls.key_file) else {
+        read_str_u16_into(c, l.tls.key_file) &&
+        read_str_u16_into(c, l.client_ca_file) else {
         return false;
     }
     return decode_listener_sni_certs(c, l) && decode_listener_caps_and_alpn(c, l);
@@ -517,6 +553,21 @@ fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: state::SnapshotPool&) ->
     p.health_check.healthy_threshold = core::read_be_u32(h2, 16);
     p.health_check.unhealthy_threshold = core::read_be_u32(h2, 20);
     p.health_check.expected_status = core::read_be_u16(h2, 24);
+
+    let h3, ok_h3 = core::read_bytes(c, 34);
+    guard ok_h3 && h3.len == 34 else { return 0, false; }
+    p.outlier_detection = config::OutlierDetectionConfig {
+        enabled:              h3[0] != 0,
+        consecutive_5xx:      core::read_be_u32(h3, 1) as! i32,
+        base_ejection_ms:     core::read_be_u64(h3, 5),
+        max_ejection_percent: core::read_be_u32(h3, 13) as! i32,
+    };
+    p.retry_budget = config::RetryBudgetConfig {
+        enabled:           h3[17] != 0,
+        max_retry_percent: core::read_be_u32(h3, 18) as! i32,
+        min_concurrency:   core::read_be_u32(h3, 22) as! i32,
+        window_ms:         core::read_be_u64(h3, 26),
+    };
     return t_cnt, true;
 }
 

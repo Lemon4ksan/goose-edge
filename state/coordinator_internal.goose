@@ -78,6 +78,8 @@ fn init_single_pool(p_cfg: const config::PoolConfig&, out: state::CoordinatorSta
     pool.max_conns_per_target = p_cfg.max_conns_per_target;
     pool.timeouts = p_cfg.timeouts;
     pool.health_check = p_cfg.health_check;
+    pool.outlier_detection = p_cfg.outlier_detection;
+    pool.retry_budget = p_cfg.retry_budget;
     pool.discovery = p_cfg.discovery;
     pool.health_check_enabled = p_cfg.health_check.enabled;
 

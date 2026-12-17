@@ -28,7 +28,7 @@ fn worker_attach_h3_listener(
     }
     guard listener_idx < config::MAX_LISTENERS else { return false; }
     let lcfg .= snap.listeners[listener_idx];
-    guard lcfg.protocol == config::ListenerProtocol.Https && lcfg.enable_h3 else {
+    guard config::listener_allows_h3(lcfg) else {
         return false;
     }
     for &existing in w.h3_listeners {

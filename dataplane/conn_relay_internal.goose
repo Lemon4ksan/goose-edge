@@ -303,6 +303,10 @@ fn finish_relay_upstream_accounting(
         if !orphaned && pi >= 0 && pi < snap.pools.len &&
             ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
             proxy::record_upstream_success(snap.pools[pi].cluster, t_idx);
+            let is_5xx = resp_status >= 500 && resp_status <= 599;
+            if is_5xx || (resp_status >= 100 && resp_status < 500) {
+                record_pool_target_outlier_result(w, snap, p_idx, t_idx, is_5xx, now_ns);
+            }
             let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
             emit_slot_telemetry(
                 w, p_idx, t_idx, req_start, resp_status,

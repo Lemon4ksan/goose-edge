@@ -86,6 +86,11 @@ enum TlsBackendPolicy {
     Pure,
 }
 
+enum ClientAuthMode {
+    None,
+    Required,
+}
+
 struct CompressionConfig {
     enabled:   bool = false,
     gzip:      bool = true,
@@ -95,16 +100,26 @@ struct CompressionConfig {
 }
 
 struct SniCertConfig {
-    domain:    u8[..255] = [],
-    cert_file: u8[..256] = [],
-    key_file:  u8[..256] = [],
+    domain:                          u8[..255]      = [],
+    cert_file:                       u8[..256]      = [],
+    key_file:                        u8[..256]      = [],
+    client_ca_file:                  u8[..256]      = [],
+    client_auth:                     ClientAuthMode = ClientAuthMode.None,
+    has_client_auth_override:        bool           = false,
+    client_cert_header:              bool           = false,
+    has_client_cert_header_override: bool           = false,
 }
 
 struct ExtraSniCertConfig {
-    listener_idx: i32       = -1,
-    domain:       u8[..255] = [],
-    cert_file:    u8[..256] = [],
-    key_file:     u8[..256] = [],
+    listener_idx:                    i32            = -1,
+    domain:                          u8[..255]      = [],
+    cert_file:                       u8[..256]      = [],
+    key_file:                        u8[..256]      = [],
+    client_ca_file:                  u8[..256]      = [],
+    client_auth:                     ClientAuthMode = ClientAuthMode.None,
+    has_client_auth_override:        bool           = false,
+    client_cert_header:              bool           = false,
+    has_client_cert_header_override: bool           = false,
 }
 
 struct SniPassthroughRoute {
@@ -134,6 +149,9 @@ struct ListenerConfig {
     tls_enable_mlkem:         bool                = true,
     tls_backend:              TlsBackendPolicy    = TlsBackendPolicy.Auto,
     tls_require_mlkem:        bool                = false,
+    client_ca_file:           u8[..256]           = [],
+    client_auth:              ClientAuthMode      = ClientAuthMode.None,
+    client_cert_header:       bool                = false,
 }
 
 struct ControlConfig {
@@ -192,17 +210,33 @@ struct TargetConfig {
     sni_host: u8[..128] = [],
 }
 
+struct OutlierDetectionConfig {
+    enabled:              bool = false,
+    consecutive_5xx:      i32  = 5,
+    base_ejection_ms:     u64  = 30000,
+    max_ejection_percent: i32  = 50,
+}
+
+struct RetryBudgetConfig {
+    enabled:           bool = false,
+    max_retry_percent: i32  = 20,
+    min_concurrency:   i32  = 3,
+    window_ms:         u64  = 10000,
+}
+
 struct PoolConfig {
-    name:                 u8[..64]           = [],
-    policy:               proxy::LbPolicy    = proxy::LbPolicy.RoundRobin,
-    hash_key:             HashKeySpec        = HashKeySpec { .. },
-    max_fails:            i32                = 3,
-    max_conns_per_target: i32                = 256,
-    timeouts:             PoolTimeouts       = PoolTimeouts { .. },
-    health_check:         HealthCheckConfig  = HealthCheckConfig { .. },
-    discovery:            DnsDiscoveryConfig = DnsDiscoveryConfig { .. },
-    dynamic_targets:      bool               = false,
-    targets:              TargetConfig[..16] = [],
+    name:                 u8[..64]               = [],
+    policy:               proxy::LbPolicy        = proxy::LbPolicy.RoundRobin,
+    hash_key:             HashKeySpec            = HashKeySpec { .. },
+    max_fails:            i32                    = 3,
+    max_conns_per_target: i32                    = 256,
+    timeouts:             PoolTimeouts           = PoolTimeouts { .. },
+    health_check:         HealthCheckConfig      = HealthCheckConfig { .. },
+    outlier_detection:    OutlierDetectionConfig = OutlierDetectionConfig { .. },
+    retry_budget:         RetryBudgetConfig      = RetryBudgetConfig { .. },
+    discovery:            DnsDiscoveryConfig     = DnsDiscoveryConfig { .. },
+    dynamic_targets:      bool                   = false,
+    targets:              TargetConfig[..16]     = [],
 }
 
 struct RateLimitConfig {
@@ -329,6 +363,20 @@ inline fn is_valid_query_param_name(name: const u8[:]) -> bool {
         if b <= 0x20 || b >= 0x7F || b == '&' || b == '=' || b == '#' { return false; }
     }
     return true;
+}
+
+inline fn listener_requires_mtls(l: const ListenerConfig&) -> bool {
+    if l.client_auth == ClientAuthMode.Required { return true; }
+    for &sc in l.sni_certs {
+        if sc.has_client_auth_override && sc.client_auth == ClientAuthMode.Required {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline fn listener_allows_h3(l: const ListenerConfig&) -> bool {
+    return l.protocol == ListenerProtocol.Https && l.enable_h3 && !listener_requires_mtls(l);
 }
 
 // Parses a consistent-hash key source (`"client_ip"`, `"header:<Name>"`, `"query:<Param>"`, `"path"`).

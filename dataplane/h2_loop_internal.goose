@@ -195,8 +195,10 @@ fn eval_and_init_h2_stream(
         entries: req_arena.spill_entries[..],
         raw:     req_arena.spill_raw[..],
     };
+    let client_cert_der = dataplane_internal::slot_client_cert_der_slice(w, slot);
     let _ = dataplane_internal::evaluate_request_core_slices(
-        snap, w.limiters, snap.listeners[li], w.h2_req_head_scratch, spill, now_ns, dec,
+        snap, w.limiters, snap.listeners[li], w.h2_req_head_scratch,
+        spill, now_ns, dec, client_cert_der,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         let ok_dr = send_and_log_h2_local_decision(
@@ -207,6 +209,7 @@ fn eval_and_init_h2_stream(
     let dec_r = dec.route_idx;
     let dec_p = dec.pool_idx;
     let dec_t = dec.target_idx;
+    dataplane_internal::retry_budget_record_request(w, snap, dec_p, now_ns);
     let sidx, ok_s = init_h2_stream_from_decision(
         w, snap, dec, conn_idx, ev.stream_id, w.h2_req_head_scratch, ev.end_stream, now_ns,
     );

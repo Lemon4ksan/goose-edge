@@ -548,6 +548,95 @@ fn test_edge_setenv_fail_closed() {
     assert(!env("EDGE_TEST_ENV_SAFE", got));
 }
 
+fn test_mtls_outlier_retry_config(cfg: config::EdgeConfig&) {
+    // 1. Valid HTTPS mTLS listener + SNI override + outlier_detection + retry_budget
+    var ok_json: u8[>..] = [];
+    ok_json.append("{\"listeners\":[{\"name\":\"https-in\",\"bind_host\":\"127.0.0.1\",");
+    ok_json.append("\"bind_port\":8443,\"protocol\":\"https\",");
+    ok_json.append("\"tls\":{\"cert_file\":\"s.crt\",\"key_file\":\"s.key\"},");
+    ok_json.append("\"client_ca_file\":\"ca.pem\",\"client_auth\":\"required\",");
+    ok_json.append("\"client_cert_header\":true,");
+    ok_json.append("\"sni_certs\":[{\"domain\":\"sub.test\",\"cert_file\":\"a.crt\",");
+    ok_json.append("\"key_file\":\"a.key\",\"client_auth\":\"none\",");
+    ok_json.append("\"client_cert_header\":false}]}],");
+    ok_json.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    ok_json.append("\"pools\":[{\"name\":\"app\",\"outlier_detection\":{\"enabled\":true,");
+    ok_json.append("\"consecutive_5xx\":4,\"base_ejection_ms\":1500,\"max_ejection_percent\":60},");
+    ok_json.append("\"retry_budget\":{\"enabled\":true,\"max_retry_percent\":25,");
+    ok_json.append("\"min_concurrency\":2,\"window_ms\":5000},");
+    ok_json.append("\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    ok_json.append("\"routes\":[{\"name\":\"root\",\"host\":\"*\",");
+    ok_json.append("\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+    assert(config::parse_config_json(ok_json[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].client_ca_file[..] == "ca.pem");
+    assert(cfg.listeners[0].client_auth == config::ClientAuthMode.Required);
+    assert(cfg.listeners[0].client_cert_header);
+    assert(cfg.listeners[0].sni_certs[0].has_client_auth_override);
+    assert(cfg.listeners[0].sni_certs[0].client_auth == config::ClientAuthMode.None);
+    assert(cfg.listeners[0].sni_certs[0].has_client_cert_header_override);
+    assert(!cfg.listeners[0].sni_certs[0].client_cert_header);
+    assert(cfg.pools[0].outlier_detection.enabled);
+    assert(cfg.pools[0].outlier_detection.consecutive_5xx == 4);
+    assert(cfg.pools[0].outlier_detection.base_ejection_ms == 1500);
+    assert(cfg.pools[0].outlier_detection.max_ejection_percent == 60);
+    assert(cfg.pools[0].retry_budget.enabled);
+    assert(cfg.pools[0].retry_budget.max_retry_percent == 25);
+    assert(cfg.pools[0].retry_budget.min_concurrency == 2);
+    assert(cfg.pools[0].retry_budget.window_ms == 5000);
+
+    // 2. Reject unsupported/invalid client_auth modes ("optional", "bogus")
+    var opt_json: u8[>..] = [];
+    opt_json.append("{\"listeners\":[{\"name\":\"h\",\"bind_host\":\"127.0.0.1\",");
+    opt_json.append("\"bind_port\":8443,\"protocol\":\"https\",");
+    opt_json.append("\"tls\":{\"cert_file\":\"s.crt\",\"key_file\":\"s.key\"},");
+    opt_json.append("\"client_ca_file\":\"ca.pem\",\"client_auth\":\"optional\"}]}");
+    assert(!config::parse_config_json(opt_json[..], cfg));
+
+    // 3. Reject missing client_ca_file when required, dangling CA when none, and HTTP/TCP mTLS
+    assert(config::parse_config_json(ok_json[..], cfg));
+    cfg.listeners[0].client_ca_file.clear();
+    assert(!config::validate_config(cfg));
+    assert(cfg.listeners[0].client_ca_file.try_set("ca.pem"));
+    cfg.listeners[0].client_auth = config::ClientAuthMode.None;
+    assert(!config::validate_config(cfg));
+    cfg.listeners[0].client_ca_file.clear();
+    assert(config::validate_config(cfg));
+
+    // HTTP listener must not allow client_cert_header or client_ca_file or client_auth
+    cfg.listeners[0].protocol = config::ListenerProtocol.Http;
+    cfg.listeners[0].tls.cert_file.clear();
+    cfg.listeners[0].tls.key_file.clear();
+    cfg.listeners[0].sni_certs.clear();
+    assert(!config::validate_config(cfg));
+    cfg.listeners[0].client_cert_header = false;
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].client_ca_file.try_set("ca.pem"));
+    assert(!config::validate_config(cfg));
+
+    // 4. Reject invalid outlier_detection & retry_budget bounds
+    assert(config::parse_config_json(ok_json[..], cfg));
+    cfg.pools[0].outlier_detection.consecutive_5xx = 0;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].outlier_detection.consecutive_5xx = 4;
+    cfg.pools[0].outlier_detection.base_ejection_ms = 50;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].outlier_detection.base_ejection_ms = 1500;
+    cfg.pools[0].outlier_detection.max_ejection_percent = 0;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].outlier_detection.max_ejection_percent = 101;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].outlier_detection.max_ejection_percent = 50;
+
+    cfg.pools[0].retry_budget.window_ms = 50;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].retry_budget.window_ms = 5000;
+    cfg.pools[0].retry_budget.max_retry_percent = 101;
+    assert(!config::validate_config(cfg));
+    cfg.pools[0].retry_budget.max_retry_percent = 20;
+    assert(config::validate_config(cfg));
+}
+
 fn main() {
     var cfg = config::EdgeConfig { .. };
     test_valid_configs(cfg);
@@ -560,5 +649,6 @@ fn main() {
     test_acme_env_overrides(cfg);
     test_dns_discovery_config(cfg);
     test_edge_setenv_fail_closed();
+    test_mtls_outlier_retry_config(cfg);
     print("EDGE_CONFIG_OK\n");
 }

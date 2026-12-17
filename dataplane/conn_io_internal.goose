@@ -764,6 +764,8 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     cfg.use_system_roots = false;
     cfg.cert_pem_file.clear();
     cfg.key_pem_file.clear();
+    cfg.ca_file.clear();
+    cfg.require_client_cert = false;
     cfg.enable_pq_hybrid = false;
     cfg.enable_session_tickets = false;
     cfg.trust_store = tls::TrustStoreHandle { .. };
@@ -838,8 +840,14 @@ fn build_listener_openssl_server_ctx(
         require_alpn_match:     true,
         enable_session_tickets: true,
         enable_pq_hybrid:       lcfg.tls_enable_mlkem,
+        require_client_cert:    lcfg.client_auth == config::ClientAuthMode.Required,
         ..
     };
+    if cfg.require_client_cert {
+        guard lcfg.client_ca_file.len > 0 && cfg.ca_file.try_set(lcfg.client_ca_file[..]) else {
+            return tls::TlsServerCtx { closed: true, .. }, false;
+        }
+    }
     guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
         return tls::TlsServerCtx { closed: true, .. }, false;
     }
@@ -962,10 +970,58 @@ fn try_open_openssl_server_for_slot(
     return nep, nst == tls::TlsBackendStatus.Ok;
 }
 
+fn open_sni_mtls_override_endpoint(
+    w:    dataplane::WorkerRuntime&,
+    lcfg: const config::ListenerConfig&,
+    sni:  const u8[:],
+) -> tls::TlsEndpoint, bool, bool {
+    let si = find_matching_listener_sni_idx(lcfg, sni);
+    guard si >= 0 && si < lcfg.sni_certs.len else {
+        return tls::TlsEndpoint { .. }, false, false;
+    }
+    let sc .= lcfg.sni_certs[si];
+    guard sc.has_client_auth_override else {
+        return tls::TlsEndpoint { .. }, false, false;
+    }
+    let cfg .= w.tls_cfg_scratch;
+    reset_worker_tls_cfg_scratch(cfg);
+    cfg.kind = if listener_allows_openssl_server_ctx(w, lcfg) {
+        tls::TlsBackendKind.Auto
+    } else {
+        tls::TlsBackendKind.PureGoose
+    };
+    cfg.min_version = lcfg.tls_min_version;
+    cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem || lcfg.tls_require_mlkem;
+    cfg.is_server = true;
+    cfg.defer_sni_credentials = false;
+    cfg.require_alpn_match = true;
+    cfg.enable_session_tickets = true;
+    guard cfg.cert_pem_file.try_set(sc.cert_file[..]) &&
+        cfg.key_pem_file.try_set(sc.key_file[..]) &&
+        encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
+        return tls::TlsEndpoint { .. }, false, true;
+    }
+    if sc.client_auth == config::ClientAuthMode.Required {
+        let ca: const u8[:] = if sc.client_ca_file.len > 0 {
+            sc.client_ca_file[..]
+        } else {
+            lcfg.client_ca_file[..]
+        };
+        guard ca.len > 0 && cfg.ca_file.try_set(ca) else {
+            return tls::TlsEndpoint { .. }, false, true;
+        }
+        cfg.require_client_cert = true;
+    }
+    let ep, st = tls::tls_endpoint_open(cfg);
+    cfg.trust_store = tls::TrustStoreHandle { .. };
+    return ep, st == tls::TlsBackendStatus.Ok, true;
+}
+
 fn open_server_tls_for_slot(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
+    sni:          const u8[:] = "",
 ) -> tls::TlsEndpoint, bool {
     let li = listener_idx as i64;
     guard li >= 0 && li < snap.listeners.len else {
@@ -974,6 +1030,10 @@ fn open_server_tls_for_slot(
     let lcfg .= snap.listeners[li];
     guard !lcfg.tls_require_mlkem || lcfg.tls_enable_mlkem else {
         return tls::TlsEndpoint { .. }, false;
+    }
+    if sni.len > 0 {
+        let oep, ook, matched = open_sni_mtls_override_endpoint(w, lcfg, sni);
+        if matched { return oep, ook; }
     }
     let nep, nok = try_open_openssl_server_for_slot(w, snap, lcfg, listener_idx);
     if nok { return nep, true; }
@@ -988,6 +1048,12 @@ fn open_server_tls_for_slot(
     cfg.defer_sni_credentials = true;
     cfg.require_alpn_match = true;
     cfg.enable_session_tickets = true;
+    if lcfg.client_auth == config::ClientAuthMode.Required {
+        guard lcfg.client_ca_file.len > 0 && cfg.ca_file.try_set(lcfg.client_ca_file[..]) else {
+            return tls::TlsEndpoint { .. }, false;
+        }
+        cfg.require_client_cert = true;
+    }
     guard encode_listener_alpn_wire(lcfg, cfg.alpn_wire) else {
         return tls::TlsEndpoint { .. }, false;
     }

@@ -21,9 +21,14 @@
         {
           "domain": "api.example.com",
           "cert_file": "/etc/goose-edge/certs/api.example.com.crt",
-          "key_file": "/etc/goose-edge/certs/api.example.com.key"
+          "key_file": "/etc/goose-edge/certs/api.example.com.key",
+          "client_ca_file": "/etc/goose-edge/certs/client-ca.pem",
+          "client_auth": "required",
+          "client_cert_header": true
         }
       ],
+      "client_auth": "none",
+      "client_cert_header": false,
       "acme_enabled": false,
       "alpn_protocols": ["http/1.1"]
     }
@@ -63,6 +68,18 @@
         "healthy_threshold": 2,
         "unhealthy_threshold": 3,
         "expected_status": 200
+      },
+      "outlier_detection": {
+        "enabled": true,
+        "consecutive_5xx": 5,
+        "base_ejection_ms": 30000,
+        "max_ejection_percent": 50
+      },
+      "retry_budget": {
+        "enabled": true,
+        "max_retry_percent": 20,
+        "min_concurrency": 3,
+        "window_ms": 10000
       },
       "targets": [
         {

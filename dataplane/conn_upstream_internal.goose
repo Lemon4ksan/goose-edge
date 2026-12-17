@@ -40,6 +40,18 @@ fn listener_has_sni_passthrough(
     return false;
 }
 
+fn listener_has_sni_mtls_override(
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+) -> bool {
+    let li = listener_idx as i64;
+    guard li >= 0 && li < snap.listeners.len else { return false; }
+    for &sc in snap.listeners[li].sni_certs {
+        if sc.has_client_auth_override { return true; }
+    }
+    return false;
+}
+
 fn begin_server_tls_stage(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
@@ -47,6 +59,7 @@ fn begin_server_tls_stage(
     listener_idx: i32,
     is_acme_alpn: bool,
     now_ns:       u64,
+    sni:          const u8[:] = "",
 ) -> bool {
     var ep = tls::TlsEndpoint { .. };
     var ok_tls = false;
@@ -55,7 +68,7 @@ fn begin_server_tls_stage(
         ep = aep;
         ok_tls = aok;
     } else {
-        let sep, sok = open_server_tls_for_slot(w, snap, listener_idx);
+        let sep, sok = open_server_tls_for_slot(w, snap, listener_idx, sni);
         ep = sep;
         ok_tls = sok;
     }
@@ -121,7 +134,9 @@ fn begin_post_proxy_v2_stage(
     if lcfg.protocol == config::ListenerProtocol.Https {
         let need_acme_peek = snap.acme_alpn_certs.len > 0 &&
             !worker_has_openssl_server_ctx(w, listener_idx);
-        if listener_has_sni_passthrough(snap, lcfg.name[..]) || need_acme_peek {
+        if listener_has_sni_passthrough(snap, lcfg.name[..]) ||
+            need_acme_peek ||
+            listener_has_sni_mtls_override(snap, listener_idx) {
             let hs_ms = if snap.runtime.tls_handshake_timeout_ms > 0 {
                 snap.runtime.tls_handshake_timeout_ms
             } else {
@@ -212,8 +227,9 @@ fn enter_sni_passthrough_tunnel(
     let pi = p_idx as i64;
     guard pi >= 0 && pi < snap.pools.len else { return false; }
     let pool .= snap.pools[pi];
+    let now_ms = calc_eff_now_ms(now_ns);
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target_masked(pool.cluster, 0, worker_cap) else { return false; }
+    guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     let b4 = slot.head_4k_buf_idx as i64;
@@ -238,6 +254,7 @@ fn enter_sni_passthrough_tunnel(
     slot.allow_retry_connect = true;
     slot.max_retries = 2;
     slot.req_start_ns = now_ns;
+    retry_budget_record_request(w, snap, p_idx, now_ns);
     let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, dataplane::PoolTimeoutKind.Connect);
     slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
     slot.stage = dataplane::ConnStage.ConnectUpstream;
@@ -291,7 +308,9 @@ fn step_stage_sni_peek(
         }
         is_acme = alpn_ok;
     }
-    if !begin_server_tls_stage(w, snap, slot, slot.listener_idx, is_acme, now_ns) {
+    if !begin_server_tls_stage(
+        w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni } else { "" },
+    ) {
         enter_closing_stage(slot, now_ns);
     }
 }
@@ -394,6 +413,21 @@ fn pump_server_tls_handshake_io(
         pump_client_tls_handshake_rx(w, slot);
 }
 
+fn capture_slot_verified_client_cert(
+    w:    dataplane::WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+    slot: dataplane::ConnSlot&,
+) {
+    let li = slot.listener_idx as i64;
+    guard li >= 0 && li < snap.listeners.len else { return; }
+    let lcfg .= snap.listeners[li];
+    let sni = tls::tls_endpoint_client_sni(slot.client_tls);
+    guard resolve_effective_client_cert_header(lcfg, sni[..]) else { return; }
+    let der, ok_der = tls::tls_endpoint_peer_cert_der(slot.client_tls);
+    guard ok_der && der.len > 0 && der.len <= http::CLIENT_CERT_MAX_DER_LEN else { return; }
+    let _ = store_slot_client_cert_der(w, slot, der[..]);
+}
+
 fn step_stage_tls_handshake(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -409,6 +443,7 @@ fn step_stage_tls_handshake(
         if rc == 2 { continue; }
         if rc == 1 {
             slot.last_active_ns = now_ns;
+            capture_slot_verified_client_cert(w, snap, slot);
             if !maybe_enter_h2_multiplex(snap, slot, now_ns) {
                 slot.stage = dataplane::ConnStage.ReadClientHead;
                 slot.deadline_ns = calc_deadline_ns(now_ns, dataplane::CONN_DEFAULT_READ_MS);
@@ -577,6 +612,7 @@ fn dispatch_forward_upstream(
         return;
     }
     slot.allow_retry_connect = dec.allow_retry_connect;
+    retry_budget_record_request(w, snap, dec.pool_idx, now_ns);
     slot.max_retries = rcfg.retry_idempotent_on_connect_fail;
     slot.retry_count = 0;
     slot.interim_1xx_count = 0;
@@ -830,8 +866,10 @@ fn step_stage_read_client_head(
         entries: req_arena.spill_entries[..],
         raw:     req_arena.spill_raw[..],
     };
+    let client_cert_der = slot_client_cert_der_slice(w, slot);
     let _ = evaluate_request_core_slices(
-        snap, w.limiters, snap.listeners[li], w.h1_bufs[bi].req_head, spill, now_ns, dec,
+        snap, w.limiters, snap.listeners[li], w.h1_bufs[bi].req_head,
+        spill, now_ns, dec, client_cert_der,
     );
     if dec.action != dataplane::CoreAction.ForwardUpstream {
         handle_non_forward_decision(w, snap, dec, slot, now_ns);
@@ -856,8 +894,9 @@ fn init_tcp_stream_accept_slot(
     let pi = p_idx as i64;
     guard pi >= 0 && pi < snap.pools.len else { return false; }
     let pool .= snap.pools[pi];
+    let now_ms = calc_eff_now_ms(now_ns);
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target_masked(pool.cluster, 0, worker_cap) else { return false; }
+    guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
@@ -876,6 +915,7 @@ fn init_tcp_stream_accept_slot(
     slot.allow_retry_connect = true;
     slot.max_retries = 2;
     slot.req_start_ns = now_ns;
+    retry_budget_record_request(w, snap, p_idx, now_ns);
     let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, dataplane::PoolTimeoutKind.Connect);
     slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
     slot.stage = dataplane::ConnStage.ConnectUpstream;
@@ -899,8 +939,9 @@ fn select_tcp_stream_target(
         let key_in: const u8[:] = if slot.client_ip.len > 0 { slot.client_ip[..] } else { "unknown" };
         let _ = hash_key.try_set(key_in);
     }
+    let now_ms = calc_eff_now_ms(now_ns);
     let chosen, ok_sel = select_masked_cluster_target(
-        pool_cfg.cluster, slot.tried_target_mask, worker_cap, hash_key[..],
+        pool_cfg.cluster, slot.tried_target_mask, worker_cap, hash_key[..], now_ms,
     );
     let ti = chosen as i64;
     guard ok_sel && ti >= 0 && ti < pool_cfg.cluster.targets.len &&
@@ -970,6 +1011,7 @@ fn enter_tcp_stream_tunnel(
     if !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len &&
         ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
         proxy::record_upstream_success(snap.pools[pi].cluster, slot.target_idx);
+        record_pool_target_outlier_result(w, snap, slot.pool_idx, slot.target_idx, false, now_ns);
         let live = dataplane::worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
         emit_slot_telemetry(
             w, slot.pool_idx, slot.target_idx, slot.req_start_ns, 200,
@@ -979,6 +1021,18 @@ fn enter_tcp_stream_tunnel(
     slot.stage = dataplane::ConnStage.WsTunnel;
     let idle_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Idle);
     slot.deadline_ns = calc_deadline_ns(now_ns, idle_ms);
+}
+
+fn try_select_tcp_stream_retry(
+    w:      dataplane::WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    slot:   dataplane::ConnSlot&,
+    now_ns: u64,
+) -> bool {
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.clear(); }
+    slot.target_idx = -1;
+    return select_tcp_stream_target(w, snap, slot, now_ns);
 }
 
 fn handle_upstream_connect_failure(
@@ -996,7 +1050,7 @@ fn handle_upstream_connect_failure(
     let ti = failed_target as i64;
     if !was_orphaned && pi >= 0 && pi < snap.pools.len &&
         ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
-        proxy::record_upstream_failure(snap.pools[pi].cluster, failed_target);
+        record_upstream_passive_failure(w, snap, failed_pool, failed_target, now_ns);
     }
 
     let live_after = dataplane::worker_live_target_conns(w, failed_pool, failed_target);
@@ -1005,20 +1059,18 @@ fn handle_upstream_connect_failure(
         !slot.upstream_wrote_any &&
         slot.retry_count < slot.max_retries;
     if can_retry {
-        emit_slot_telemetry(
-            w, failed_pool, failed_target, slot.req_start_ns, 0,
-            dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
-        );
-        slot.retry_count = core::add_sat_u64(slot.retry_count, 1) as u8;
         let retry_ok = if slot.is_tcp_stream {
-            let bi = slot.h1_buf_idx as i64;
-            if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.clear(); }
-            slot.target_idx = -1;
-            select_tcp_stream_target(w, snap, slot, now_ns)
+            retry_budget_try_consume(w, snap, failed_pool, now_ns) &&
+                try_select_tcp_stream_retry(w, snap, slot, now_ns)
         } else {
             dataplane::select_retry_upstream_target(w, snap, slot, now_ns)
         };
         if retry_ok {
+            emit_slot_telemetry(
+                w, failed_pool, failed_target, slot.req_start_ns, 0,
+                dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
+            );
+            slot.retry_count = core::add_sat_u64(slot.retry_count, 1) as u8;
             let c_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Connect);
             slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
             slot.stage = dataplane::ConnStage.ConnectUpstream;
@@ -1273,7 +1325,7 @@ fn fail_exchange_with_502(
     let ti = t_idx as i64;
     if !orphaned && pi >= 0 && pi < snap.pools.len &&
         ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
-        proxy::record_upstream_failure(snap.pools[pi].cluster, t_idx);
+        record_upstream_passive_failure(w, snap, p_idx, t_idx, now_ns);
         let live_after = dataplane::worker_live_target_conns(w, p_idx, t_idx);
         emit_slot_telemetry(
             w, p_idx, t_idx, slot.req_start_ns, 502,

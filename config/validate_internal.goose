@@ -86,6 +86,23 @@ inline fn validate_listener_https_creds(
     return l.acme_enabled && cfg.acme.enabled && has_acme_doms;
 }
 
+inline fn validate_sni_mtls_fields(
+    listener_ca:              const u8[:],
+    ca_file:                  const u8[:],
+    client_auth:              config::ClientAuthMode,
+    has_client_auth_override: bool,
+) -> bool {
+    if ca_file.len > 0 {
+        guard has_client_auth_override && client_auth == config::ClientAuthMode.Required else {
+            return false;
+        }
+    }
+    if has_client_auth_override && client_auth == config::ClientAuthMode.Required {
+        guard ca_file.len > 0 || listener_ca.len > 0 else { return false; }
+    }
+    return true;
+}
+
 fn validate_extra_sni_certs(cfg: const config::EdgeConfig&, total_sni: i64) -> bool {
     guard total_sni <= config::MAX_SNI_CERTS else { return false; }
     for &ex in cfg.extra_sni_certs {
@@ -94,6 +111,28 @@ fn validate_extra_sni_certs(cfg: const config::EdgeConfig&, total_sni: i64) -> b
         guard ex.domain.len > 0 && ex.cert_file.len > 0 && ex.key_file.len > 0 else {
             return false;
         }
+        guard validate_sni_mtls_fields(
+            cfg.listeners[li].client_ca_file[..],
+            ex.client_ca_file[..],
+            ex.client_auth,
+            ex.has_client_auth_override,
+        ) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn validate_listener_mtls(l: const config::ListenerConfig&) -> bool {
+    if l.protocol != config::ListenerProtocol.Https {
+        return l.client_ca_file.len == 0 &&
+            l.client_auth == config::ClientAuthMode.None &&
+            !l.client_cert_header;
+    }
+    if l.client_auth == config::ClientAuthMode.Required {
+        guard l.client_ca_file.len > 0 else { return false; }
+    } else {
+        guard l.client_ca_file.len == 0 else { return false; }
     }
     return true;
 }
@@ -106,6 +145,7 @@ fn validate_listener(
     guard l.name.len > 0 && config::is_valid_bind_host(l.bind_host[..]) && l.bind_port > 0 else {
         return false;
     }
+    guard validate_listener_mtls(l) else { return false; }
     let has_cert = l.tls.cert_file.len > 0;
     let has_key = l.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }
@@ -124,6 +164,14 @@ fn validate_listener(
     guard validate_listener_https_creds(l, cfg, has_pt) else { return false; }
     for &sni in l.sni_certs {
         guard sni.domain.len > 0 && sni.cert_file.len > 0 && sni.key_file.len > 0 else {
+            return false;
+        }
+        guard validate_sni_mtls_fields(
+            l.client_ca_file[..],
+            sni.client_ca_file[..],
+            sni.client_auth,
+            sni.has_client_auth_override,
+        ) else {
             return false;
         }
     }
@@ -254,6 +302,33 @@ fn validate_dns_discovery(disc: const config::DnsDiscoveryConfig&) -> bool {
     return true;
 }
 
+inline fn validate_pool_outlier_and_retry(
+    od: const config::OutlierDetectionConfig&,
+    rb: const config::RetryBudgetConfig&,
+) -> bool {
+    guard od.consecutive_5xx >= 0 && od.max_ejection_percent >= 0 && od.max_ejection_percent <= 100 else {
+        return false;
+    }
+    if od.enabled {
+        guard od.consecutive_5xx >= 1 &&
+            od.consecutive_5xx <= 10000 &&
+            od.base_ejection_ms >= 100 &&
+            od.base_ejection_ms <= 86400000 &&
+            od.max_ejection_percent >= 1 else {
+            return false;
+        }
+    }
+    guard rb.max_retry_percent >= 0 && rb.max_retry_percent <= 100 && rb.min_concurrency >= 0 else {
+        return false;
+    }
+    if rb.enabled {
+        guard rb.min_concurrency <= 10000 && rb.window_ms >= 100 && rb.window_ms <= 3600000 else {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn validate_pool(pool: const config::PoolConfig&) -> bool {
     guard pool.name.len > 0 && pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else {
         return false;
@@ -272,6 +347,9 @@ fn validate_pool(pool: const config::PoolConfig&) -> bool {
         return false;
     }
     guard validate_pool_health_check(pool.health_check) else { return false; }
+    guard validate_pool_outlier_and_retry(pool.outlier_detection, pool.retry_budget) else {
+        return false;
+    }
     if pool.discovery.enabled {
         guard validate_dns_discovery(pool.discovery) else { return false; }
         return pool.targets.len == 0 || validate_pool_targets(pool.targets[..]);
