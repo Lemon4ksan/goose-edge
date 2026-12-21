@@ -31,7 +31,10 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Throughput (requests/sec)
 
-![Throughput comparison](chart_rps.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="chart_rps-dark.svg">
+  <img alt="Throughput comparison" src="chart_rps-light.svg" width="796">
+</picture>
 
 | Proxy | S1a H1 64B (c=128) | S1b H1 1KB (c=256) | S2 TLS 1.3 H1 (c=128) | S3 TLS 1.3 H2 (c=64,m=32) | S5 64-Route Strip (c=128) | Errors |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -43,7 +46,10 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Latency (ms)
 
-![Tail latency comparison](chart_p99.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="chart_p99-dark.svg">
+  <img alt="Tail latency comparison" src="chart_p99-light.svg" width="760">
+</picture>
 
 | Proxy | S1a p50 / p99 | S1b p50 / p99 | S2 TLS p50 / p99 | S3 H2 mean / max | S5 64-Route p50 / p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -55,7 +61,10 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Startup time and memory footprint
 
-![Memory footprint comparison](chart_rss.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="chart_rss-dark.svg">
+  <img alt="Memory footprint comparison" src="chart_rss-light.svg" width="760">
+</picture>
 
 | Proxy | Cold start (ms) | Idle RSS (MB) | Peak RSS under load (MB) | 2,000 idle conns RSS (MB) |
 | :--- | ---: | ---: | ---: | ---: |

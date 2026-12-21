@@ -1,120 +1,89 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1024" viewBox="0 0 900 1024">
-<style>
-  .bg { fill: #0f172a; }
-  .title { fill: #f8fafc; font: 700 18px ui-sans-serif, system-ui, -apple-system, sans-serif; }
-  .sub { fill: #94a3b8; font: 400 12px ui-sans-serif, system-ui, -apple-system, sans-serif; }
-  .grp { fill: #e2e8f0; font: 600 13px ui-sans-serif, system-ui, -apple-system, sans-serif; }
-  .lbl { fill: #cbd5e1; font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .val { fill: #f8fafc; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .track { fill: #1e293b; }
-</style>
-<rect class="bg" x="0" y="0" width="900" height="1024" rx="10"/>
-<text class="title" x="24" y="34">Throughput Comparison (Requests / sec)</text>
-<text class="sub" x="24" y="54">4 workers pinned to CPUs 2-5 | AMD Ryzen 5 5500U with Radeon Graphics | 15s per run</text>
-<text class="grp" x="24" y="92">S1a: HTTP/1.1 64B (c=128)</text>
-<rect class="track" x="155" y="102" width="625" height="20" rx="4"/>
-<rect fill="#10b981" x="155" y="102" width="625.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="116" text-anchor="end">goose-edge</text>
-<text class="val" x="790" y="116">63,970 req/s</text>
-<rect class="track" x="155" y="128" width="625" height="20" rx="4"/>
-<rect fill="#3b82f6" x="155" y="128" width="474.7" height="20" rx="4"/>
-<text class="lbl" x="145" y="142" text-anchor="end">nginx</text>
-<text class="val" x="790" y="142">48,582 req/s</text>
-<rect class="track" x="155" y="154" width="625" height="20" rx="4"/>
-<rect fill="#6366f1" x="155" y="154" width="557.6" height="20" rx="4"/>
-<text class="lbl" x="145" y="168" text-anchor="end">HAProxy</text>
-<text class="val" x="790" y="168">57,073 req/s</text>
-<rect class="track" x="155" y="180" width="625" height="20" rx="4"/>
-<rect fill="#8b5cf6" x="155" y="180" width="200.3" height="20" rx="4"/>
-<text class="lbl" x="145" y="194" text-anchor="end">Envoy</text>
-<text class="val" x="790" y="194">20,505 req/s</text>
-<rect class="track" x="155" y="206" width="625" height="20" rx="4"/>
-<rect fill="#f59e0b" x="155" y="206" width="124.7" height="20" rx="4"/>
-<text class="lbl" x="145" y="220" text-anchor="end">Caddy</text>
-<text class="val" x="790" y="220">12,759 req/s</text>
-<text class="grp" x="24" y="268">S1b: HTTP/1.1 1KB JSON (c=256)</text>
-<rect class="track" x="155" y="278" width="625" height="20" rx="4"/>
-<rect fill="#10b981" x="155" y="278" width="625.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="292" text-anchor="end">goose-edge</text>
-<text class="val" x="790" y="292">59,573 req/s</text>
-<rect class="track" x="155" y="304" width="625" height="20" rx="4"/>
-<rect fill="#3b82f6" x="155" y="304" width="554.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="318" text-anchor="end">nginx</text>
-<text class="val" x="790" y="318">52,805 req/s</text>
-<rect class="track" x="155" y="330" width="625" height="20" rx="4"/>
-<rect fill="#6366f1" x="155" y="330" width="532.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="344" text-anchor="end">HAProxy</text>
-<text class="val" x="790" y="344">50,704 req/s</text>
-<rect class="track" x="155" y="356" width="625" height="20" rx="4"/>
-<rect fill="#8b5cf6" x="155" y="356" width="207.9" height="20" rx="4"/>
-<text class="lbl" x="145" y="370" text-anchor="end">Envoy</text>
-<text class="val" x="790" y="370">19,819 req/s</text>
-<rect class="track" x="155" y="382" width="625" height="20" rx="4"/>
-<rect fill="#f59e0b" x="155" y="382" width="122.6" height="20" rx="4"/>
-<text class="lbl" x="145" y="396" text-anchor="end">Caddy</text>
-<text class="val" x="790" y="396">11,684 req/s</text>
-<text class="grp" x="24" y="444">S2: HTTPS TLS 1.3 HTTP/1.1 1KB (c=128)</text>
-<rect class="track" x="155" y="454" width="625" height="20" rx="4"/>
-<rect fill="#10b981" x="155" y="454" width="625.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="468" text-anchor="end">goose-edge</text>
-<text class="val" x="790" y="468">38,826 req/s</text>
-<rect class="track" x="155" y="480" width="625" height="20" rx="4"/>
-<rect fill="#3b82f6" x="155" y="480" width="605.6" height="20" rx="4"/>
-<text class="lbl" x="145" y="494" text-anchor="end">nginx</text>
-<text class="val" x="790" y="494">37,619 req/s</text>
-<rect class="track" x="155" y="506" width="625" height="20" rx="4"/>
-<rect fill="#6366f1" x="155" y="506" width="588.7" height="20" rx="4"/>
-<text class="lbl" x="145" y="520" text-anchor="end">HAProxy</text>
-<text class="val" x="790" y="520">36,573 req/s</text>
-<rect class="track" x="155" y="532" width="625" height="20" rx="4"/>
-<rect fill="#8b5cf6" x="155" y="532" width="256.2" height="20" rx="4"/>
-<text class="lbl" x="145" y="546" text-anchor="end">Envoy</text>
-<text class="val" x="790" y="546">15,912 req/s</text>
-<rect class="track" x="155" y="558" width="625" height="20" rx="4"/>
-<rect fill="#f59e0b" x="155" y="558" width="203.8" height="20" rx="4"/>
-<text class="lbl" x="145" y="572" text-anchor="end">Caddy</text>
-<text class="val" x="790" y="572">12,659 req/s</text>
-<text class="grp" x="24" y="620">S3: HTTPS TLS 1.3 HTTP/2 1KB (c=64, m=32)</text>
-<rect class="track" x="155" y="630" width="625" height="20" rx="4"/>
-<rect fill="#10b981" x="155" y="630" width="625.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="644" text-anchor="end">goose-edge</text>
-<text class="val" x="790" y="644">80,032 req/s</text>
-<rect class="track" x="155" y="656" width="625" height="20" rx="4"/>
-<rect fill="#3b82f6" x="155" y="656" width="464.3" height="20" rx="4"/>
-<text class="lbl" x="145" y="670" text-anchor="end">nginx</text>
-<text class="val" x="790" y="670">59,461 req/s</text>
-<rect class="track" x="155" y="682" width="625" height="20" rx="4"/>
-<rect fill="#6366f1" x="155" y="682" width="476.1" height="20" rx="4"/>
-<text class="lbl" x="145" y="696" text-anchor="end">HAProxy</text>
-<text class="val" x="790" y="696">60,971 req/s</text>
-<rect class="track" x="155" y="708" width="625" height="20" rx="4"/>
-<rect fill="#8b5cf6" x="155" y="708" width="192.8" height="20" rx="4"/>
-<text class="lbl" x="145" y="722" text-anchor="end">Envoy</text>
-<text class="val" x="790" y="722">24,685 req/s</text>
-<rect class="track" x="155" y="734" width="625" height="20" rx="4"/>
-<rect fill="#f59e0b" x="155" y="734" width="82.6" height="20" rx="4"/>
-<text class="lbl" x="145" y="748" text-anchor="end">Caddy</text>
-<text class="val" x="790" y="748">10,571 req/s</text>
-<text class="grp" x="24" y="796">S5: 64-Route Prefix Strip HTTP/1.1 1KB (c=128)</text>
-<rect class="track" x="155" y="806" width="625" height="20" rx="4"/>
-<rect fill="#10b981" x="155" y="806" width="625.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="820" text-anchor="end">goose-edge</text>
-<text class="val" x="790" y="820">59,716 req/s</text>
-<rect class="track" x="155" y="832" width="625" height="20" rx="4"/>
-<rect fill="#3b82f6" x="155" y="832" width="463.1" height="20" rx="4"/>
-<text class="lbl" x="145" y="846" text-anchor="end">nginx</text>
-<text class="val" x="790" y="846">44,244 req/s</text>
-<rect class="track" x="155" y="858" width="625" height="20" rx="4"/>
-<rect fill="#6366f1" x="155" y="858" width="404.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="872" text-anchor="end">HAProxy</text>
-<text class="val" x="790" y="872">38,598 req/s</text>
-<rect class="track" x="155" y="884" width="625" height="20" rx="4"/>
-<rect fill="#8b5cf6" x="155" y="884" width="169.2" height="20" rx="4"/>
-<text class="lbl" x="145" y="898" text-anchor="end">Envoy</text>
-<text class="val" x="790" y="898">16,166 req/s</text>
-<rect class="track" x="155" y="910" width="625" height="20" rx="4"/>
-<rect fill="#f59e0b" x="155" y="910" width="138.0" height="20" rx="4"/>
-<text class="lbl" x="145" y="924" text-anchor="end">Caddy</text>
-<text class="val" x="790" y="924">13,186 req/s</text>
-<text class="sub" x="876" y="1010" text-anchor="end">Higher is better</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 796 350" width="796" height="350" role="img" aria-label="goose-edge throughput comparison">
+<title>goose-edge throughput comparison</title>
+<text x="20" y="24" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700">Reverse proxy throughput (requests/sec, higher is better)</text>
+<text x="20" y="42" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">4 workers pinned to CPUs 2-5 · Ryzen 5 5500U (WSL2) · 3s warmup + 15s run · 0 errors</text>
+<text x="20" y="70" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600">S1a: HTTP/1.1 64B (c=128)</text>
+<text x="94" y="91.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">goose-edge</text>
+<rect x="102" y="80" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="80" width="175.5" height="15" rx="1" fill="#0f766e"/>
+<text x="334" y="91.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">63,970</text>
+<text x="94" y="111.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">HAProxy</text>
+<rect x="102" y="100" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="100" width="156.6" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="111.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">57,073</text>
+<text x="94" y="131.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">nginx</text>
+<rect x="102" y="120" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="120" width="133.3" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="131.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">48,582</text>
+<text x="94" y="151.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Envoy</text>
+<rect x="102" y="140" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="140" width="56.3" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="151.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">20,505</text>
+<text x="94" y="171.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Caddy</text>
+<rect x="102" y="160" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="160" width="35.0" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="171.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">12,759</text>
+<text x="411" y="70" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600">S2: TLS 1.3 HTTP/1.1 1KB (c=128)</text>
+<text x="485" y="91.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">goose-edge</text>
+<rect x="493" y="80" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="80" width="106.5" height="15" rx="1" fill="#0f766e"/>
+<text x="725" y="91.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">38,826</text>
+<text x="485" y="111.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">nginx</text>
+<rect x="493" y="100" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="100" width="103.2" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="111.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">37,619</text>
+<text x="485" y="131.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">HAProxy</text>
+<rect x="493" y="120" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="120" width="100.4" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="131.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">36,573</text>
+<text x="485" y="151.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Envoy</text>
+<rect x="493" y="140" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="140" width="43.7" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="151.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">15,912</text>
+<text x="485" y="171.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Caddy</text>
+<rect x="493" y="160" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="160" width="34.7" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="171.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">12,659</text>
+<text x="20" y="218" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600">S3: TLS 1.3 HTTP/2 (c=64, m=32)</text>
+<text x="94" y="239.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">goose-edge</text>
+<rect x="102" y="228" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="228" width="219.6" height="15" rx="1" fill="#0f766e"/>
+<text x="334" y="239.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">80,032</text>
+<text x="94" y="259.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">HAProxy</text>
+<rect x="102" y="248" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="248" width="167.3" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="259.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">60,971</text>
+<text x="94" y="279.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">nginx</text>
+<rect x="102" y="268" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="268" width="163.2" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="279.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">59,461</text>
+<text x="94" y="299.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Envoy</text>
+<rect x="102" y="288" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="288" width="67.7" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="299.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">24,685</text>
+<text x="94" y="319.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Caddy</text>
+<rect x="102" y="308" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="102" y="308" width="29.0" height="15" rx="1" fill="#8c959f"/>
+<text x="334" y="319.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">10,571</text>
+<text x="411" y="218" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600">S5: 64-Route Strip (c=128)</text>
+<text x="485" y="239.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">goose-edge</text>
+<rect x="493" y="228" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="228" width="163.9" height="15" rx="1" fill="#0f766e"/>
+<text x="725" y="239.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">59,716</text>
+<text x="485" y="259.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">nginx</text>
+<rect x="493" y="248" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="248" width="121.4" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="259.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">44,244</text>
+<text x="485" y="279.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">HAProxy</text>
+<rect x="493" y="268" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="268" width="105.9" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="279.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">38,598</text>
+<text x="485" y="299.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Envoy</text>
+<rect x="493" y="288" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="288" width="44.4" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="299.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">16,166</text>
+<text x="485" y="319.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">Caddy</text>
+<rect x="493" y="308" width="225" height="15" rx="1" fill="#eaeef2"/>
+<rect x="493" y="308" width="36.2" height="15" rx="1" fill="#8c959f"/>
+<text x="725" y="319.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">13,186</text>
 </svg>

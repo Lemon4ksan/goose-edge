@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 622 204" width="622" height="204" role="img" aria-label="goose-edge thread architecture">
+<title>goose-edge thread architecture</title>
+<defs><marker id="earr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L7,4 L0,7 z" fill="#57606a"/></marker></defs>
+<rect x="20" y="48" width="150" height="56" rx="2" fill="#f6f8fa" stroke="#1f2328" stroke-width="1"/>
+<text x="95.0" y="72.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Acceptors</text>
+<text x="95.0" y="89.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">tcp_listen + FNV1a hash</text>
+<line x1="170" y1="76" x2="210" y2="76" stroke="#57606a" stroke-width="1.2" marker-end="url(#earr)"/>
+<text x="190" y="68" text-anchor="middle" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">SPSC</text>
+<rect x="214" y="48" width="196" height="56" rx="2" fill="#e6f4f1" stroke="#0f766e" stroke-width="1.5"/>
+<text x="312.0" y="72.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Dataplane Workers</text>
+<text x="312.0" y="89.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">H1 / H2 / H3 / WS / SSE</text>
+<line x1="410" y1="76" x2="452" y2="76" stroke="#57606a" stroke-width="1.2" marker-end="url(#earr)"/>
+<rect x="456" y="48" width="146" height="56" rx="2" fill="#f6f8fa" stroke="#1f2328" stroke-width="1"/>
+<text x="529.0" y="72.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Upstreams</text>
+<text x="529.0" y="89.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">keep-alive pool</text>
+<rect x="214" y="134" width="196" height="50" rx="2" fill="#f6f8fa" stroke="#1f2328" stroke-width="1"/>
+<text x="312.0" y="155.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Coordinator</text>
+<text x="312.0" y="172.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">RuntimeSnapshot · SIGHUP</text>
+<line x1="312" y1="134" x2="312" y2="108" stroke="#0f766e" stroke-width="1.2" marker-end="url(#earr)"/>
+<text x="358" y="124" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9">snapshot</text>
+<rect x="20" y="134" width="150" height="50" rx="2" fill="#f6f8fa" stroke="#1f2328" stroke-width="1"/>
+<text x="95.0" y="155.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Control API</text>
+<text x="95.0" y="172.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">/healthz · /metrics</text>
+<line x1="170" y1="159" x2="210" y2="159" stroke="#57606a" stroke-width="1.2" marker-end="url(#earr)"/>
+<rect x="456" y="134" width="146" height="50" rx="2" fill="#f6f8fa" stroke="#1f2328" stroke-width="1"/>
+<text x="529.0" y="155.0" text-anchor="middle" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">ACME Manager</text>
+<text x="529.0" y="172.0" text-anchor="middle" fill="#59636e" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11">RFC 8555 HTTP-01</text>
+<line x1="456" y1="159" x2="414" y2="159" stroke="#57606a" stroke-width="1.2" marker-end="url(#earr)"/>
+<text x="20" y="26" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700">goose-edge thread architecture</text>
+</svg>

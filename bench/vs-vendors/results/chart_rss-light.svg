@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 441" width="760" height="441" role="img" aria-label="Memory footprint comparison (VmRSS MB, lower is better)">
+<title>Memory footprint comparison (VmRSS MB, lower is better)</title>
+<text x="24" y="26" fill="#1f2328" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="15" font-weight="700">Memory footprint comparison (VmRSS MB, lower is better)</text>
+<text x="24" y="44" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">Total process-tree VmRSS across master + 4 workers (RESULTS.md)</text>
+<text x="24" y="73" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600">Idle RSS (4 workers, MB, lower is better)</text>
+<text x="122" y="91.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">HAProxy</text>
+<rect x="132" y="80" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="80" width="118.0" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="91.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">20.9 MB</text>
+<text x="122" y="110.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">goose-edge</text>
+<rect x="132" y="99" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="99" width="151.3" height="15" rx="1" fill="#0f766e"/>
+<text x="650" y="110.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">26.8 MB</text>
+<text x="122" y="129.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">nginx</text>
+<rect x="132" y="118" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="118" width="193.0" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="129.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">34.2 MB</text>
+<text x="122" y="148.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Caddy</text>
+<rect x="132" y="137" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="137" width="225.2" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="148.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">39.9 MB</text>
+<text x="122" y="167.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Envoy</text>
+<rect x="132" y="156" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="156" width="297.5" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="167.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">52.7 MB</text>
+<text x="24" y="198" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600">2,000 idle connections RSS (MB)</text>
+<text x="122" y="216.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">HAProxy</text>
+<rect x="132" y="205" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="205" width="130.4" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="216.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">23.1 MB</text>
+<text x="122" y="235.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">goose-edge</text>
+<rect x="132" y="224" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="224" width="168.2" height="15" rx="1" fill="#0f766e"/>
+<text x="650" y="235.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">29.8 MB</text>
+<text x="122" y="254.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">nginx</text>
+<rect x="132" y="243" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="243" width="207.2" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="254.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">36.7 MB</text>
+<text x="122" y="273.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Envoy</text>
+<rect x="132" y="262" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="262" width="463.4" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="273.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">82.1 MB</text>
+<text x="122" y="292.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Caddy</text>
+<rect x="132" y="281" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="281" width="489.4" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="292.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">86.7 MB</text>
+<text x="24" y="323" fill="#424a53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600">Peak RSS under load (MB)</text>
+<text x="122" y="341.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">HAProxy</text>
+<rect x="132" y="330" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="330" width="120.2" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="341.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">61.5 MB</text>
+<text x="122" y="360.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">nginx</text>
+<rect x="132" y="349" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="349" width="135.0" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="360.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">69.1 MB</text>
+<text x="122" y="379.5" text-anchor="end" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">goose-edge</text>
+<rect x="132" y="368" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="368" width="245.6" height="15" rx="1" fill="#0f766e"/>
+<text x="650" y="379.5" fill="#1f2328" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">125.7 MB</text>
+<text x="122" y="398.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Envoy</text>
+<rect x="132" y="387" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="387" width="283.7" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="398.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">145.2 MB</text>
+<text x="122" y="417.5" text-anchor="end" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">Caddy</text>
+<rect x="132" y="406" width="508" height="15" rx="1" fill="#eaeef2"/>
+<rect x="132" y="406" width="497.3" height="15" rx="1" fill="#8c959f"/>
+<text x="650" y="417.5" fill="#59636e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400">254.5 MB</text>
+</svg>
