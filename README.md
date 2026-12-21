@@ -12,6 +12,7 @@ Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load bala
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="bench/vs-vendors/results/chart_rps-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="bench/vs-vendors/results/chart_rps-light.svg">
     <img alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" src="bench/vs-vendors/results/chart_rps-light.svg" width="796">
   </picture>
 </p>
@@ -55,6 +56,7 @@ Connection acceptance, dataplane I/O, control requests, and ACME renewals run on
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/arch-light.svg">
     <img alt="goose-edge thread architecture" src=".github/assets/arch-light.svg" width="622">
   </picture>
 </p>
@@ -113,4 +115,6 @@ just build
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
+Apache License 2.0. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).

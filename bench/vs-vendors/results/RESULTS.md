@@ -33,6 +33,7 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="chart_rps-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="chart_rps-light.svg">
   <img alt="Throughput comparison" src="chart_rps-light.svg" width="796">
 </picture>
 
@@ -48,6 +49,7 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="chart_p99-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="chart_p99-light.svg">
   <img alt="Tail latency comparison" src="chart_p99-light.svg" width="760">
 </picture>
 
@@ -63,6 +65,7 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="chart_rss-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="chart_rss-light.svg">
   <img alt="Memory footprint comparison" src="chart_rss-light.svg" width="760">
 </picture>
 
