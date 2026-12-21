@@ -10,11 +10,8 @@
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.4.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
 
 <p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="bench/vs-vendors/results/chart_rps-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="bench/vs-vendors/results/chart_rps-light.svg">
-    <img alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" src="bench/vs-vendors/results/chart_rps-light.svg" width="796">
-  </picture>
+  <img src="bench/vs-vendors/results/chart_rps-dark.svg#gh-dark-mode-only" alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" width="796">
+  <img src="bench/vs-vendors/results/chart_rps-light.svg#gh-light-mode-only" alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" width="796">
 </p>
 <p><em>4 workers pinned to CPUs 2-5, AMD Ryzen 5 5500U (WSL2), 3s warmup + 15s measured, 0 errors. <a href="bench/vs-vendors/results/RESULTS.md">Full charts, latency, RSS, and raw JSON.</a></em></p>
 
@@ -54,11 +51,8 @@ fn main() {
 Connection acceptance, dataplane I/O, control requests, and ACME renewals run on dedicated threads communicating over bounded lock-free `core::SpscRing` queues and immutable `RuntimeSnapshot` updates, with zero heap allocations on request paths.
 
 <p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/arch-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/arch-light.svg">
-    <img alt="goose-edge thread architecture" src=".github/assets/arch-light.svg" width="622">
-  </picture>
+  <img src=".github/assets/arch-dark.svg#gh-dark-mode-only" alt="goose-edge thread architecture" width="622">
+  <img src=".github/assets/arch-light.svg#gh-light-mode-only" alt="goose-edge thread architecture" width="622">
 </p>
 
 | Package | Role |

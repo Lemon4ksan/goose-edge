@@ -31,11 +31,8 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Throughput (requests/sec)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="chart_rps-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="chart_rps-light.svg">
-  <img alt="Throughput comparison" src="chart_rps-light.svg" width="796">
-</picture>
+<img src="chart_rps-dark.svg#gh-dark-mode-only" alt="Throughput comparison" width="796">
+<img src="chart_rps-light.svg#gh-light-mode-only" alt="Throughput comparison" width="796">
 
 | Proxy | S1a H1 64B (c=128) | S1b H1 1KB (c=256) | S2 TLS 1.3 H1 (c=128) | S3 TLS 1.3 H2 (c=64,m=32) | S5 64-Route Strip (c=128) | Errors |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -47,11 +44,8 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Latency (ms)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="chart_p99-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="chart_p99-light.svg">
-  <img alt="Tail latency comparison" src="chart_p99-light.svg" width="760">
-</picture>
+<img src="chart_p99-dark.svg#gh-dark-mode-only" alt="Tail latency comparison" width="760">
+<img src="chart_p99-light.svg#gh-light-mode-only" alt="Tail latency comparison" width="760">
 
 | Proxy | S1a p50 / p99 | S1b p50 / p99 | S2 TLS p50 / p99 | S3 H2 mean / max | S5 64-Route p50 / p99 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -63,11 +57,8 @@ server, TLS 1.3 certificate, and keep-alive settings.
 
 ## Startup time and memory footprint
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="chart_rss-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="chart_rss-light.svg">
-  <img alt="Memory footprint comparison" src="chart_rss-light.svg" width="760">
-</picture>
+<img src="chart_rss-dark.svg#gh-dark-mode-only" alt="Memory footprint comparison" width="760">
+<img src="chart_rss-light.svg#gh-light-mode-only" alt="Memory footprint comparison" width="760">
 
 | Proxy | Cold start (ms) | Idle RSS (MB) | Peak RSS under load (MB) | 2,000 idle conns RSS (MB) |
 | :--- | ---: | ---: | ---: | ---: |
