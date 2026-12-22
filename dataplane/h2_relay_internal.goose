@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -88,23 +88,6 @@ fn drain_h2_chunked_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2
     return true;
 }
 
-fn spill_one_h2_slab_to_tx_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
-    guard ensure_h2_stream_tx_buf(w, stream) else { return; }
-    let tbi = stream.upstream_tx_buf_idx as i64;
-    guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return; }
-    let utx .= w.io_16k_bufs[tbi].data;
-    let raw = h2_slab_peek(w, stream.req_body_head_slab);
-    let take = min(min(raw.len, stream.req_remaining), utx.cap - utx.len);
-    guard take > 0 && take <= raw.len && utx.try_append(raw[..take]) else { return; }
-    let had_body = stream.req_body_bytes > 0;
-    h2_slab_consume(
-        w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, take,
-    );
-    stream.req_remaining = core::sub_sat_i64(stream.req_remaining, take);
-    if stream.req_remaining == 0 { stream.req_done = true; }
-    note_h2_req_body_drained(w, stream, had_body);
-}
-
 fn drain_h2_fixed_req_body_plain_once(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
@@ -123,9 +106,6 @@ fn drain_h2_fixed_req_body_plain_once(
         note_h2_req_body_drained(w, stream, had_body);
         activity = true;
         return true;
-    }
-    if n == -2 {
-        spill_one_h2_slab_to_tx_buf(w, stream);
     }
     return false;
 }
@@ -157,13 +137,29 @@ fn drain_h2_fixed_req_body_tls_once(
 }
 
 // Drains fixed-length H2 request body slabs directly to the upstream socket/TLS endpoint,
-// bypassing StreamRelayState and intermediate TX copies on the hot path.
+// coalescing consecutive 4 KiB slabs in `w.tx_wire_scratch` to cut syscall and TLS record overhead.
 fn drain_h2_fixed_req_body_direct(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
 ) -> bool {
     while stream.req_body_bytes > 0 {
+        let cap_take: i64 = if !stream.has_upstream_tls { 65536 } else { 16384 };
+        let max_take = min(min(stream.req_remaining, cap_take), w.tx_wire_scratch.len);
+        let use_coal = stream.req_body_bytes > H2_SLAB_BYTES && max_take > H2_SLAB_BYTES;
+        if use_coal {
+            let n_coal = h2_slab_peek_into(
+                w, stream.req_body_head_slab, w.tx_wire_scratch[..], max_take,
+            );
+            guard n_coal > 0 && n_coal <= w.tx_wire_scratch.len else { break; }
+            let cont = if !stream.has_upstream_tls {
+                drain_h2_fixed_req_body_plain_once(w, stream, w.tx_wire_scratch[..n_coal], activity)
+            } else {
+                drain_h2_fixed_req_body_tls_once(w, stream, w.tx_wire_scratch[..n_coal], activity)
+            };
+            if !cont { break; }
+            continue;
+        }
         let raw = h2_slab_peek(w, stream.req_body_head_slab);
         guard raw.len > 0 else { break; }
         guard raw.len <= stream.req_remaining else { return false; }

@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 
 namespace auth = wing_auth;
@@ -16,7 +16,7 @@ const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;
 
 const SNAPSHOT_MAGIC:           u32 = 0x47455331; // "GES1"
-const SNAPSHOT_FORMAT_VERSION:  u16 = 3;
+const SNAPSHOT_FORMAT_VERSION:  u16 = 4;
 const MAX_ACME_CHALLENGES:      i64 = 32;
 const MAX_ACME_ALPN_CHALLENGES: i64 = 64;
 const MAX_SNI_CERT_ENTRIES:     i64 = 2048;

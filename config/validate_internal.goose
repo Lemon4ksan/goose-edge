@@ -4,7 +4,7 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
 
 namespace core = wing_core;
@@ -155,11 +155,26 @@ fn validate_listener(
         guard (l.tcp_pool.len > 0 || has_pt) && !l.redirect_to_https && !l.acme_enabled else {
             return false;
         }
+        for &tp in l.trusted_proxies {
+            let _, ok_cidr = core::parse_cidr(tp[..]);
+            let _, ok_ip = core::parse_ip_addr(tp[..]);
+            guard ok_cidr || ok_ip else { return false; }
+        }
         return !has_cert && l.sni_certs.len == 0 && !has_ex;
     }
     guard l.tcp_pool.len == 0 && !l.proxy_protocol_v2 else { return false; }
     if l.protocol == config::ListenerProtocol.Https && l.redirect_to_https {
         return false;
+    }
+    if l.protocol == config::ListenerProtocol.Https &&
+        l.tls_backend == config::TlsBackendPolicy.Pure &&
+        l.tls_min_version == tls::TlsMinVersion.Tls12 {
+        return false;
+    }
+    for &tp in l.trusted_proxies {
+        let _, ok_cidr = core::parse_cidr(tp[..]);
+        let _, ok_ip = core::parse_ip_addr(tp[..]);
+        guard ok_cidr || ok_ip else { return false; }
     }
     guard validate_listener_https_creds(l, cfg, has_pt) else { return false; }
     for &sni in l.sni_certs {

@@ -216,20 +216,88 @@ int64_t edge_cgroup_memory_max(void) {
 #endif
 }
 
+#ifdef __linux__
+static int edge_parse_stat_key_u64(const char *buf, const char *key, int64_t *out_val) {
+    size_t klen = strlen(key);
+    const char *line = buf;
+    while (line && *line) {
+        if (strncmp(line, key, klen) == 0 && (line[klen] == ' ' || line[klen] == '\t')) {
+            char *endp = NULL;
+            unsigned long long v = strtoull(line + klen, &endp, 10);
+            if (endp != line + klen) {
+                *out_val = (v >= ((unsigned long long)1 << 60)) ? 0 : (int64_t)v;
+                return 1;
+            }
+        }
+        const char *nl = strchr(line, '\n');
+        line = nl ? nl + 1 : NULL;
+    }
+    return 0;
+}
+
+static int64_t edge_read_cgroup_reclaimable_bytes(const char *stat_path, int is_v2) {
+    char buf[8192];
+    int fd = open(stat_path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    int64_t file_b = 0;
+    int64_t shmem_b = 0;
+    int64_t slab_rec_b = 0;
+    if (is_v2) {
+        (void)edge_parse_stat_key_u64(buf, "file", &file_b);
+        (void)edge_parse_stat_key_u64(buf, "shmem", &shmem_b);
+        (void)edge_parse_stat_key_u64(buf, "slab_reclaimable", &slab_rec_b);
+    } else {
+        if (!edge_parse_stat_key_u64(buf, "total_cache", &file_b)) {
+            (void)edge_parse_stat_key_u64(buf, "cache", &file_b);
+        }
+        if (!edge_parse_stat_key_u64(buf, "total_shmem", &shmem_b)) {
+            (void)edge_parse_stat_key_u64(buf, "shmem", &shmem_b);
+        }
+    }
+    // Exclude non-reclaimable tmpfs/shmem pages that Linux includes inside `file`/`cache`.
+    int64_t reclaimable = (file_b > shmem_b) ? (file_b - shmem_b) : 0;
+    if (slab_rec_b > 0) {
+        reclaimable += slab_rec_b;
+    }
+    return reclaimable;
+}
+
+static int64_t edge_working_set_bytes(int64_t cur, const char *stat_path, int is_v2) {
+    if (cur <= 0) {
+        return 0;
+    }
+    int64_t rec = edge_read_cgroup_reclaimable_bytes(stat_path, is_v2);
+    if (rec <= 0) {
+        return cur;
+    }
+    return (rec >= cur) ? 1 : (cur - rec);
+}
+#endif
+
 int64_t edge_cgroup_memory_current(void) {
 #ifdef __linux__
     pthread_once(&g_cgroup_path_once, edge_init_cgroup_v2_dir);
     int64_t val = 0;
     char path[560];
+    char stat_path[560];
     int w = snprintf(path, sizeof(path), "%s/memory.current", g_cgroup_v2_dir);
+    int sw = snprintf(stat_path, sizeof(stat_path), "%s/memory.stat", g_cgroup_v2_dir);
     if (w > 0 && (size_t)w < sizeof(path) && edge_read_u64_file(path, &val) && val > 0) {
-        return val;
+        return (sw > 0 && (size_t)sw < sizeof(stat_path)) ? edge_working_set_bytes(val, stat_path, 1) : val;
     }
     if (edge_read_u64_file("/sys/fs/cgroup/memory.current", &val) && val > 0) {
-        return val;
+        return edge_working_set_bytes(val, "/sys/fs/cgroup/memory.stat", 1);
     }
     if (edge_read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &val) && val > 0) {
-        return val;
+        return edge_working_set_bytes(val, "/sys/fs/cgroup/memory/memory.stat", 0);
     }
     return edge_read_proc_rss_bytes();
 #else

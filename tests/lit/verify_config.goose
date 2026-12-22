@@ -6,10 +6,11 @@
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.9";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import edge from "../..";
 
 namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
 fn append_minimal_valid_json(out: u8[>..]&) {
     out.clear();
@@ -637,6 +638,43 @@ fn test_mtls_outlier_retry_config(cfg: config::EdgeConfig&) {
     assert(config::validate_config(cfg));
 }
 
+fn test_trusted_proxies_and_pure_tls12(cfg: config::EdgeConfig&) {
+    var js: u8[>..] = [];
+    js.append("{\"listeners\":[{\"name\":\"h\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,");
+    js.append("\"protocol\":\"https\",\"accept_proxy_protocol_v2\":true,");
+    js.append("\"trusted_proxies\":[\"127.0.0.1/32\",\"10.0.0.0/8\",\"::1\"],");
+    js.append("\"tls_backend\":\"auto\",\"tls_min_version\":\"1.2\",");
+    js.append("\"tls\":{\"cert_file\":\"s.crt\",\"key_file\":\"s.key\"}}],");
+    js.append("\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,");
+    js.append("\"bearer_token\":\"0123456789abcdef\"},");
+    js.append("\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    js.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}");
+    assert(config::parse_config_json(js[..], cfg) && config::validate_config(cfg));
+    assert(cfg.listeners[0].trusted_proxies.len == 3);
+
+    // Reject invalid CIDR/IP entries in trusted_proxies.
+    assert(cfg.listeners[0].trusted_proxies[0].try_set("not-an-ip"));
+    assert(!config::validate_config(cfg));
+    assert(cfg.listeners[0].trusted_proxies[0].try_set("10.0.0.1/33"));
+    assert(!config::validate_config(cfg));
+    assert(cfg.listeners[0].trusted_proxies[0].try_set("127.0.0.1/32"));
+    assert(config::validate_config(cfg));
+
+    // Reject pure TLS with tls_min_version: "1.2", accept with "1.3".
+    cfg.listeners[0].tls_backend = config::TlsBackendPolicy.Pure;
+    assert(!config::validate_config(cfg));
+    cfg.listeners[0].tls_min_version = tls::TlsMinVersion.Tls13;
+    assert(config::validate_config(cfg));
+
+    // Reject GOOSE_EDGE_TLS_BACKEND=pure combined with tls_min_version: "1.2".
+    assert(config::parse_config_json(js[..], cfg));
+    assert(config::set_process_env("GOOSE_EDGE_TLS_BACKEND", "pure") == 0);
+    defer { let _ = config::set_process_env("GOOSE_EDGE_TLS_BACKEND", ""); };
+    assert(config::apply_env_overrides(cfg));
+    assert(cfg.listeners[0].tls_backend == config::TlsBackendPolicy.Pure);
+    assert(!config::validate_config(cfg));
+}
+
 fn main() {
     var cfg = config::EdgeConfig { .. };
     test_valid_configs(cfg);
@@ -650,5 +688,6 @@ fn main() {
     test_dns_discovery_config(cfg);
     test_edge_setenv_fail_closed();
     test_mtls_outlier_retry_config(cfg);
+    test_trusted_proxies_and_pure_tls12(cfg);
     print("EDGE_CONFIG_OK\n");
 }

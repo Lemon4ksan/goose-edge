@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import router.router;
 import state.state;
 import .types;
@@ -267,6 +267,71 @@ fn peek_client_hello_is_acme_alpn(raw: const u8[:]) -> bool, bool {
     return false, false;
 }
 
+enum ClientHelloPeekStatus {
+    Found,
+    NotFound,
+    NeedMore,
+    Invalid,
+}
+
+// Peeks the TLS ClientHello SNI hostname from `raw` into `out_sni`, reassembling fragmented
+// multi-record ClientHello handshakes into `reasm` when needed.
+//
+// Example:
+//   raw = <TLS ClientHello split across 2 records for "pass.example.com">
+//   returns: ClientHelloPeekStatus.Found, out_sni = "pass.example.com"
+fn peek_client_hello_sni_into(
+    raw:     const u8[:],
+    out_sni: u8[..255]&,
+    reasm:   u8[:],
+) -> ClientHelloPeekStatus {
+    out_sni.clear();
+    let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions_reasm(raw, reasm);
+    if need_more { return ClientHelloPeekStatus.NeedMore; }
+    // Defense(sni-fail-closed): Distinguish malformed/over-fragmented ClientHello from absent SNI.
+    guard ok_ch else { return ClientHelloPeekStatus.Invalid; }
+
+    var ec = core::cursor_from(exts);
+    while ec.buf.len > 0 {
+        let ext_type, ok_et = ec.read_u16();
+        let ext_data, ok_ed = ec.read_u16_prefixed();
+        guard ok_et && ok_ed else { return ClientHelloPeekStatus.Invalid; }
+        if ext_type == dataplane_internal::TLS_EXT_SERVER_NAME {
+            let sni, ok_sni = dataplane_internal::extract_sni_from_ext_payload(ext_data);
+            guard ok_sni && out_sni.try_set(sni) else { return ClientHelloPeekStatus.Invalid; }
+            return ClientHelloPeekStatus.Found;
+        }
+    }
+    return ClientHelloPeekStatus.NotFound;
+}
+
+// Peeks whether a TLS ClientHello offers the RFC 8737 `acme-tls/1` ALPN protocol, reassembling
+// fragmented multi-record ClientHello handshakes into `reasm` when needed.
+//
+// Example:
+//   raw = <TLS ClientHello record with ALPN "acme-tls/1">
+//   returns: ClientHelloPeekStatus.Found
+fn peek_client_hello_is_acme_alpn_reasm(raw: const u8[:], reasm: u8[:]) -> ClientHelloPeekStatus {
+    let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions_reasm(raw, reasm);
+    if need_more { return ClientHelloPeekStatus.NeedMore; }
+    guard ok_ch else { return ClientHelloPeekStatus.Invalid; }
+
+    var ec = core::cursor_from(exts);
+    while ec.buf.len > 0 {
+        let ext_type, ok_et = ec.read_u16();
+        let ext_data, ok_ed = ec.read_u16_prefixed();
+        guard ok_et && ok_ed else { return ClientHelloPeekStatus.Invalid; }
+        if ext_type == dataplane_internal::TLS_EXT_ALPN {
+            return if dataplane_internal::alpn_ext_contains_protocol(ext_data, "acme-tls/1") {
+                ClientHelloPeekStatus.Found
+            } else {
+                ClientHelloPeekStatus.NotFound
+            };
+        }
+    }
+    return ClientHelloPeekStatus.NotFound;
+}
+
 // Returns desired Poller interest mask for the client socket of `slot`.
 fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) -> core::PollInterest {
     let want_write = dataplane_internal::slot_has_client_tx_pending(w, slot);
@@ -274,6 +339,7 @@ fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) 
     let want_read = !slot.client_eof &&
         dataplane_internal::stage_pumps_client_rx(slot.stage) &&
         crx_room &&
+        !(slot.stage == ConnStage.TlsHandshake && slot.head_64k_buf_idx >= 0) &&
         (!slot.has_client_tls || dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx));
     if want_read && want_write { return core::PollInterest.ReadWrite; }
     if want_read { return core::PollInterest.Read; }
@@ -288,6 +354,16 @@ fn conn_slot_has_pending_local_work(w: const WorkerRuntime&, slot: const ConnSlo
     }
     if slot.stage == ConnStage.KeepAliveIdle && dataplane_internal::slot_client_rx_len(w, slot) > 0 {
         return true;
+    }
+    if slot.head_64k_buf_idx >= 0 {
+        let bi = slot.h1_buf_idx as i64;
+        if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap {
+            return true;
+        }
+        if slot.stage == ConnStage.TlsHandshake &&
+            dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx) {
+            return true;
+        }
     }
     let c_pending = dataplane_internal::slot_has_client_tx_pending(w, slot);
     if slot.stage == ConnStage.Closing {

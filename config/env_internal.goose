@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
 import .validate_internal;
 import .validate;
@@ -80,4 +80,12 @@ fn parse_strict_env_bool(raw: const u8[:], out_val: bool&) -> bool {
         return true;
     }
     return false;
+}
+
+fn apply_force_pure_tls_override(cfg: config::EdgeConfig&) {
+    for &l in cfg.listeners {
+        if l.protocol == config::ListenerProtocol.Https {
+            l.tls_backend = config::TlsBackendPolicy.Pure;
+        }
+    }
 }

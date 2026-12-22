@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import router.router;
 import state.state;
@@ -186,6 +186,42 @@ fn h2_slab_peek(w: const dataplane::WorkerRuntime&, head: i32) -> const u8[:] {
     let t: i64 = m.tail;
     guard h >= 0 && t > h && t <= H2_SLAB_BYTES else { return ""; }
     return w.h2_slab_data[head].bytes[h..t];
+}
+
+// Copies consecutive 4 KiB slabs starting at `head` into `dst` (up to `min(dst.len, max_len)`)
+// without consuming them so callers can coalesce small H2 DATA frames into larger sends.
+fn h2_slab_peek_into(
+    w:       const dataplane::WorkerRuntime&,
+    head:    i32,
+    dst:     u8[:],
+    max_len: i64,
+) -> i64 {
+    let limit = min(dst.len, max_len);
+    var out_len: i64 = 0;
+    var cur = head;
+    for _ in 32 {
+        guard out_len < limit && cur >= 0 &&
+            cur < w.h2_slab_meta.len && cur < w.h2_slab_data.len else {
+            break;
+        }
+        let m .= w.h2_slab_meta[cur];
+        let h: i64 = m.head;
+        let t: i64 = m.tail;
+        guard h >= 0 && t > h && t <= H2_SLAB_BYTES else { break; }
+        let take = min(t - h, limit - out_len);
+        guard out_len >= 0 && out_len <= dst.len &&
+            take > 0 && take <= dst.len - out_len && take <= H2_SLAB_BYTES - h else {
+            break;
+        }
+        let dst_end = out_len + take;
+        let src_end = h + take;
+        guard dst_end >= out_len && dst_end <= dst.len &&
+            src_end >= h && src_end <= H2_SLAB_BYTES && cur < w.h2_slab_data.len else { break; }
+        dst[out_len..dst_end].copy_from(w.h2_slab_data[cur].bytes[h..src_end]);
+        out_len += take;
+        cur = m.next;
+    }
+    return out_len;
 }
 
 fn h2_slab_consume(

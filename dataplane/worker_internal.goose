@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -16,6 +16,7 @@ import .h3_loop_internal;
 
 namespace core = wing_core;
 namespace net = wing_net;
+namespace proxy = wing_proxy;
 namespace tls = wing_tls;
 
 fn abort_connecting_tcp_slot_for_reselect(
@@ -66,18 +67,26 @@ fn remap_slot_snapshot_indices(
     }
     guard slot.pool_name.len > 0 else { return; };
 
-    if slot.is_tcp_stream && slot.stage == dataplane::ConnStage.ConnectUpstream &&
-       !slot.upstream_wrote_any {
-        let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
-        let pi = new_pi as i64;
-        if pi >= 0 && pi < snap.pools.len {
-            let new_ti = find_snapshot_pool_target_idx(snap.pools[pi], slot.target_id[..]);
-            let cl .= snap.pools[pi].cluster;
-            let ti = new_ti as i64;
-            if ti < 0 || ti >= cl.targets.len || !cl.targets[ti].is_healthy {
-                abort_connecting_tcp_slot_for_reselect(w, slot, new_pi, new_ti);
-                return;
-            }
+    guard slot.is_tcp_stream && slot.stage == dataplane::ConnStage.ConnectUpstream &&
+       !slot.upstream_wrote_any else {
+        remap_slot_pool_target_indices(w, snap, slot, slot.is_tcp_stream);
+        return;
+    }
+    let new_pi = state::find_snapshot_pool_index(snap, slot.pool_name[..]);
+    let pi = new_pi as i64;
+    if pi >= 0 && pi < snap.pools.len {
+        let new_ti = find_snapshot_pool_target_idx(snap.pools[pi], slot.target_id[..]);
+        let cl .= snap.pools[pi].cluster;
+        let ti = new_ti as i64;
+        let ok_hp = if ti >= 0 && ti < cl.targets.len {
+            cl.targets[ti].is_healthy ||
+                cl.targets[ti].health_state == proxy::UpstreamHealthState.Probing
+        } else {
+            false
+        };
+        if !ok_hp {
+            abort_connecting_tcp_slot_for_reselect(w, slot, new_pi, new_ti);
+            return;
         }
     }
     remap_slot_pool_target_indices(w, snap, slot, slot.is_tcp_stream);

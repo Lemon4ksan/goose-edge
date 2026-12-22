@@ -4,7 +4,7 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -14,6 +14,7 @@ const MAX_LISTENERS:                  i64 = 16;
 const MAX_INLINE_SNI_CERTS:           i64 = 32;
 const MAX_SNI_CERTS:                  i64 = 2048;
 const MAX_ALPN_PROTOCOLS:             i64 = 4;
+const MAX_TRUSTED_PROXIES:            i64 = 16;
 const MAX_INLINE_ACME_DOMAINS:        i64 = 32;
 const MAX_ACME_DOMAINS:               i64 = 2048;
 const MAX_SNI_PASSTHROUGH_ROUTES:     i64 = 1024;
@@ -144,6 +145,7 @@ struct ListenerConfig {
     tcp_pool:                 u8[..64]            = [],
     proxy_protocol_v2:        bool                = false,
     accept_proxy_protocol_v2: bool                = false,
+    trusted_proxies:          u8[..64][..16]      = [],
     strict_sni_host:          bool                = true,
     tls_min_version:          tls::TlsMinVersion  = tls::TlsMinVersion.Tls13,
     tls_enable_mlkem:         bool                = true,
@@ -268,7 +270,7 @@ struct RuntimeConfig {
     max_header_bytes:           i64               = 32768,
     max_uri_bytes:              i64               = 8192,
     max_header_value_bytes:     i64               = 32768,
-    tls_handshake_timeout_ms:   u64               = 5000,
+    tls_handshake_timeout_ms:   u64               = 15000,
     min_body_rate_bps:          u64               = 512,
     body_rate_window_ms:        u64               = 10000,
     max_body_timeout_ms:        u64               = 20000,

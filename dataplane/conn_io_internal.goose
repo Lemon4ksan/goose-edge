@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import state.state;
 import .types;
@@ -671,18 +671,56 @@ fn pump_tls_side_rx<B, R, W>(
     );
 }
 
+fn drain_tls_spill_from_head_64k(
+    w:           dataplane::WorkerRuntime&,
+    slot:        dataplane::ConnSlot&,
+    out_stalled: bool&,
+) -> bool {
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    for _ in 4 {
+        guard slot.head_64k_buf_idx >= 0 else { return true; }
+        guard ti < w.tls_bufs.len else { return false; }
+        drain_head_64k_spill_into_buf(w, slot, w.tls_bufs[ti].rx);
+        guard slot.head_64k_buf_idx >= 0 else { return true; }
+        guard ti < w.tls_bufs.len else { return false; }
+        let rx .= w.tls_bufs[ti].rx;
+        if rx.len == 0 {
+            out_stalled = true;
+            return true;
+        }
+        let fed, fst = tls::tls_endpoint_feed_wire(slot.client_tls, rx[..]);
+        if fed > 0 {
+            rx.compact_wire_buffer(fed);
+            slot.client_tls_wire_pending = true;
+        }
+        guard is_tls_rx_recoverable(fst) else { return false; }
+        if fed == 0 {
+            out_stalled = true;
+            return true;
+        }
+    }
+    return true;
+}
+
 fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.has_client_tls else { return true; }
     guard ensure_conn_client_tls_buf(w, slot) else { return false; }
+    var feed_stalled = false;
+    if slot.head_64k_buf_idx >= 0 {
+        guard drain_tls_spill_from_head_64k(w, slot, feed_stalled) else { return false; };
+    }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     let tbuf .= w.tls_bufs[ti];
-    var feed_stalled = false;
-    guard pump_tls_feed_loop(
-        slot.client_fd, slot.client_tls, tbuf.rx,
-        slot.client_eof, feed_stalled, slot.client_tls_wire_pending, w.io_scratch[..],
-    ) else {
-        return false;
+    // Defense(spill-order): Only read from the client socket once head_64k_buf is empty.
+    if slot.head_64k_buf_idx < 0 {
+        guard pump_tls_feed_loop(
+            slot.client_fd, slot.client_tls, tbuf.rx,
+            slot.client_eof, feed_stalled, slot.client_tls_wire_pending, w.io_scratch[..],
+        ) else {
+            return false;
+        }
     }
     if slot.client_tls_wire_pending {
         guard drain_tls_to_wire_buf(
@@ -691,7 +729,7 @@ fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::C
             return false;
         }
     }
-    slot.client_tls_more_in = tbuf.rx.len > 0 && !feed_stalled;
+    slot.client_tls_more_in = (tbuf.rx.len > 0 || slot.head_64k_buf_idx >= 0) && !feed_stalled;
     return true;
 }
 
@@ -732,6 +770,13 @@ fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> b
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    if slot.head_64k_buf_idx >= 0 {
+        drain_head_64k_spill_into_buf(w, slot, w.h1_bufs[bi].client_rx);
+        if slot.head_64k_buf_idx >= 0 {
+            return true;
+        }
+    }
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
     return pump_client_into_buf(w, slot, w.h1_bufs[bi].client_rx);
 }
 
@@ -760,6 +805,7 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     cfg.server_name.clear();
     cfg.alpn_wire.clear();
     cfg.require_alpn_match = false;
+    cfg.allow_missing_alpn = false;
     cfg.insecure_skip_verify = false;
     cfg.use_system_roots = false;
     cfg.cert_pem_file.clear();
@@ -995,6 +1041,7 @@ fn open_sni_mtls_override_endpoint(
     cfg.is_server = true;
     cfg.defer_sni_credentials = false;
     cfg.require_alpn_match = true;
+    cfg.allow_missing_alpn = true;
     cfg.enable_session_tickets = true;
     guard cfg.cert_pem_file.try_set(sc.cert_file[..]) &&
         cfg.key_pem_file.try_set(sc.key_file[..]) &&
@@ -1040,6 +1087,10 @@ fn open_server_tls_for_slot(
     if !w.force_pure_tls && lcfg.tls_backend == config::TlsBackendPolicy.OpenSsl {
         return tls::TlsEndpoint { .. }, false;
     }
+    if (w.force_pure_tls || lcfg.tls_backend == config::TlsBackendPolicy.Pure) &&
+        lcfg.tls_min_version == tls::TlsMinVersion.Tls12 {
+        return tls::TlsEndpoint { .. }, false;
+    }
     let cfg .= w.tls_cfg_scratch;
     reset_worker_tls_cfg_scratch(cfg);
     cfg.min_version = lcfg.tls_min_version;
@@ -1047,6 +1098,7 @@ fn open_server_tls_for_slot(
     cfg.is_server = true;
     cfg.defer_sni_credentials = true;
     cfg.require_alpn_match = true;
+    cfg.allow_missing_alpn = true;
     cfg.enable_session_tickets = true;
     if lcfg.client_auth == config::ClientAuthMode.Required {
         guard lcfg.client_ca_file.len > 0 && cfg.ca_file.try_set(lcfg.client_ca_file[..]) else {

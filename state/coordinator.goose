@@ -4,7 +4,7 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import .types;
 import .snapshot;
@@ -551,13 +551,22 @@ fn apply_telemetry_batch(
         state_internal::recompute_pool_active_conns(pool);
     }
 
-    if batch.passive_failure {
+    let skip_hard_down = pool.outlier_detection.enabled && !pool.health_check_enabled;
+    if batch.passive_failure && !skip_hard_down {
         let prev_healthy = tgt.is_healthy;
         let prev_state = tgt.health_state;
         proxy::record_upstream_failure(pool.cluster, batch.target_idx);
         if tgt.is_healthy != prev_healthy || tgt.health_state != prev_state {
+            if !pool.health_check_enabled && !tgt.is_healthy {
+                // Armed on the next `step_coordinator_health` tick so clocks stay consistent.
+                tgt.ejected_until_ms = 0;
+            }
             st.config_version = core::add_sat_u64(st.config_version, 1);
         }
+    } else if batch.status_2xx_delta > 0 && tgt.health_state == proxy::UpstreamHealthState.Probing {
+        proxy::record_upstream_success(pool.cluster, batch.target_idx);
+        tgt.ejected_until_ms = 0;
+        st.config_version = core::add_sat_u64(st.config_version, 1);
     } else if batch.status_2xx_delta > 0 && tgt.is_healthy && tgt.fails > 0 {
         tgt.fails = 0;
     }
@@ -568,7 +577,11 @@ fn apply_telemetry_batch(
 fn step_coordinator_health(st: CoordinatorState&, now_ms: u64) -> bool {
     var any_changed = false;
     for &pool in st.pools {
-        if state_internal::step_single_pool_health(pool, now_ms) {
+        if pool.health_check_enabled {
+            if state_internal::step_single_pool_health(pool, now_ms) {
+                any_changed = true;
+            }
+        } else if state_internal::step_passive_target_recovery(pool, now_ms) {
             any_changed = true;
         }
     }

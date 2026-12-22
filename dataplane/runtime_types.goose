@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import state.state;
 import .types;
 
@@ -24,7 +24,7 @@ const WORKER_IDLE_UPSTREAM_CAP:      i64 = 1024;
 const WORKER_IDLE_UPSTREAM_PEEK_NS:  u64 = 50000000;
 const WORKER_UPSTREAM_IDLE_NS:       i64 = 60000000000;
 const CONN_WIRE_IO_CHUNK:            i64 = 65536;
-const CONN_DEFAULT_TLS_HANDSHAKE_MS: u64 = 5000;
+const CONN_DEFAULT_TLS_HANDSHAKE_MS: u64 = 15000;
 const CONN_DEFAULT_READ_MS:          u64 = 15000;
 const CONN_DEFAULT_WRITE_MS:         u64 = 15000;
 const CONN_DEFAULT_CONNECT_MS:       u64 = 3000;
@@ -45,7 +45,7 @@ const POLL_TAG_H3:                   u64 = 3;
 const POLL_TAG_POOLED_UPSTREAM:      u64 = 4;
 const POLL_TAG_H3_UPSTREAM_SUB:      u64 = 4;
 const H2_EDGE_MAX_STREAMS_CAP:       u32 = 128;
-const H2_EDGE_INIT_WINDOW_BYTES:     u32 = 262144;
+const H2_EDGE_INIT_WINDOW_BYTES:     u32 = 1048576;
 const MAX_WORKER_ACCESS_LOG_QUEUE:   i64 = 1024;
 const PROXY_V2_SIG: const u8[12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
@@ -155,10 +155,10 @@ struct Head64kBuf {
 
 // Lazily allocated HTTP/1.x connection I/O and request-head buffers (allocated after head complete).
 struct H1ConnBufs {
-    client_rx:   u8[..16384]      = [],
+    client_rx:   u8[..65536]      = [],
     client_tx:   u8[..16384]      = [],
     upstream_rx: u8[..16384]      = [],
-    upstream_tx: u8[..16384]      = [],
+    upstream_tx: u8[..69632]      = [],
     req_head:    ProxyRequestHead = ProxyRequestHead { .. },
 }
 

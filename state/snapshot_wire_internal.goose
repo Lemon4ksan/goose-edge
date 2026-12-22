@@ -4,7 +4,7 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import .types;
 
@@ -146,15 +146,19 @@ inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConf
 }
 
 inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
-    let hdr: u8[4] = [
+    let hdr: u8[5] = [
         if l.acme_enabled { 1 } else { 0 },
         if l.enable_h2 { 1 } else { 0 },
         if l.enable_h3 { 1 } else { 0 },
         l.alpn_protocols.len as! u8,
+        l.trusted_proxies.len as! u8,
     ];
     out.append(hdr[..]);
     for &alpn in l.alpn_protocols {
         guard put_str_u8(out, alpn[..]) else { return false; }
+    }
+    for &tp in l.trusted_proxies {
+        guard put_str_u8(out, tp[..]) else { return false; }
     }
     return true;
 }
@@ -432,14 +436,25 @@ inline fn decode_listener_sni_certs(c: core::ByteCursor&, l: config::ListenerCon
 //   c.buf = [0, 1, 1, 0] -> returns true, l.enable_h2 = true, c.buf = []
 inline fn decode_listener_caps_and_alpn(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool {
     l.alpn_protocols.clear();
-    let h, ok_h = core::read_bytes(c, 4);
-    guard ok_h && h.len == 4 && h[3] <= config::MAX_ALPN_PROTOCOLS else { return false; }
+    l.trusted_proxies.clear();
+    let h, ok_h = core::read_bytes(c, 5);
+    guard ok_h && h.len == 5 &&
+        h[3] <= config::MAX_ALPN_PROTOCOLS &&
+        h[4] <= config::MAX_TRUSTED_PROXIES else {
+        return false;
+    }
     l.acme_enabled = h[0] != 0;
     l.enable_h2 = h[1] != 0;
     l.enable_h3 = h[2] != 0;
     for _ in (h[3] as i64) {
         var alpn: u8[..16] = [];
         guard read_str_u8_into(c, alpn) && l.alpn_protocols.try_push(alpn) else {
+            return false;
+        }
+    }
+    for _ in (h[4] as i64) {
+        var tp: u8[..64] = [];
+        guard read_str_u8_into(c, tp) && l.trusted_proxies.try_push(tp) else {
             return false;
         }
     }

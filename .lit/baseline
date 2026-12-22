@@ -68,7 +68,7 @@ bench/edge_hotpath_bench.goose 31 securitywing_security::bench_setup_routes 1.00
 bench/edge_hotpath_bench.goose 41 securitywing_security::bench_build_sample_config 1.00 0 0.00
 bench/edge_hotpath_bench.goose 47 securitywing_security::main 324.00 0 0.00
 config/config.goose 29 corewing_core::load_config_file 4.00 0 0.00
-config/config.goose 41 corewing_core::apply_env_overrides 529.00 0 0.00
+config/config.goose 41 corewing_core::apply_env_overrides 676.00 0 0.00
 config/env_internal.goose 21 config_internal::read_checked_acme_env 49.00 0 0.00
 config/env_internal.goose 53 config_internal::commit_acme_env_overrides 25.00 0 0.00
 config/env_internal.goose 72 config_internal::parse_strict_env_bool 16.00 0 0.00
@@ -89,7 +89,7 @@ config/parse_json_internal.goose 272 tlswing_tls::parse_alpn_arr 9.00 0 0.00
 config/parse_json_internal.goose 291 tlswing_tls::parse_client_auth_mode 4.00 0 0.00
 config/parse_json_internal.goose 302 tlswing_tls::parse_tls_backend_policy 9.00 0 0.00
 config/parse_json_internal.goose 313 tlswing_tls::parse_listener_tls_member 529.00 0 0.00
-config/parse_json_internal.goose 388 tlswing_tls::parse_listener_member 384.00 0 0.00
+config/parse_json_internal.goose 388 tlswing_tls::parse_listener_member 421.00 0 0.00
 config/parse_json_internal.goose 438 tlswing_tls::parse_listener_item 64.00 0 0.00
 config/parse_json_internal.goose 474 tlswing_tls::parse_listeners_arr 1.00 0 0.00
 config/parse_json_internal.goose 492 tlswing_tls::parse_control_obj 234.00 0 0.00
@@ -141,7 +141,7 @@ config/validate_internal.goose 75 tlswing_tls::validate_listener_https_creds 36.
 config/validate_internal.goose 89 tlswing_tls::validate_sni_mtls_fields 49.00 0 0.00
 config/validate_internal.goose 106 tlswing_tls::validate_extra_sni_certs 49.00 0 0.00
 config/validate_internal.goose 126 tlswing_tls::validate_listener_mtls 36.00 0 0.00
-config/validate_internal.goose 140 tlswing_tls::validate_listener 400.00 0 0.00
+config/validate_internal.goose 140 tlswing_tls::validate_listener 841.00 0 0.00
 config/validate_internal.goose 184 tlswing_tls::validate_listeners 169.00 0 0.00
 config/validate_internal.goose 204 tlswing_tls::validate_control 64.00 0 0.00
 config/validate_internal.goose 218 tlswing_tls::validate_acme_domain_slice 4.00 0 0.00
@@ -221,7 +221,7 @@ dataplane/conn_fsm.goose 157 rfcwing_rfc::parse_proxy_protocol_v2 471.00 0 0.00
 dataplane/conn_fsm.goose 229 rfcwing_rfc::peek_client_hello_sni 49.00 0 0.00
 dataplane/conn_fsm.goose 253 rfcwing_rfc::peek_client_hello_is_acme_alpn 49.00 0 0.00
 dataplane/conn_fsm.goose 271 rfcwing_rfc::desired_client_poll_interest 36.00 0 0.00
-dataplane/conn_fsm.goose 285 rfcwing_rfc::conn_slot_has_pending_local_work 36.00 0 0.00
+dataplane/conn_fsm.goose 285 rfcwing_rfc::conn_slot_has_pending_local_work 169.00 0 0.00
 dataplane/conn_io_internal.goose 23 tlswing_tls::resolve_slot_altsvc_val 4.00 0 0.00
 dataplane/conn_io_internal.goose 34 tlswing_tls::queue_slot_local_error 64.00 0 0.00
 dataplane/conn_io_internal.goose 72 tlswing_tls::encode_listener_alpn_wire 144.00 0 0.00
@@ -249,10 +249,10 @@ dataplane/conn_io_internal.goose 534 tlswing_tls::read_tls_app_into_rx 286.00 0 
 dataplane/conn_io_internal.goose 572 tlswing_tls::pump_tls_feed_loop 241.00 0 0.00
 dataplane/conn_io_internal.goose 606 tlswing_tls::pump_tls_established_rx 324.00 0 0.00
 dataplane/conn_io_internal.goose 647 tlswing_tls::pump_tls_side_rx 25.00 0 0.00
-dataplane/conn_io_internal.goose 674 tlswing_tls::pump_client_tls_handshake_rx 64.00 0 0.00
+dataplane/conn_io_internal.goose 674 tlswing_tls::pump_client_tls_handshake_rx 144.00 0 0.00
 dataplane/conn_io_internal.goose 698 tlswing_tls::pump_client_into_buf 16.00 0 0.00
 dataplane/conn_io_internal.goose 716 tlswing_tls::pump_client_head_or_rx 49.00 0 0.00
-dataplane/conn_io_internal.goose 731 tlswing_tls::pump_client_rx 9.00 0 0.00
+dataplane/conn_io_internal.goose 731 tlswing_tls::pump_client_rx 64.00 0 0.00
 dataplane/conn_io_internal.goose 738 tlswing_tls::pump_upstream_rx 49.00 0 0.00
 dataplane/conn_io_internal.goose 755 tlswing_tls::reset_worker_tls_cfg_scratch 1.00 0 0.00
 dataplane/conn_io_internal.goose 775 tlswing_tls::release_worker_tls_ctxs 25.00 0 0.00
@@ -264,7 +264,7 @@ dataplane/conn_io_internal.goose 934 tlswing_tls::worker_has_openssl_server_ctx 
 dataplane/conn_io_internal.goose 943 tlswing_tls::listener_allows_openssl_server_ctx 16.00 0 0.00
 dataplane/conn_io_internal.goose 952 tlswing_tls::try_open_openssl_server_for_slot 25.00 0 0.00
 dataplane/conn_io_internal.goose 973 tlswing_tls::open_sni_mtls_override_endpoint 196.00 0 0.00
-dataplane/conn_io_internal.goose 1020 tlswing_tls::open_server_tls_for_slot 225.00 0 0.00
+dataplane/conn_io_internal.goose 1020 tlswing_tls::open_server_tls_for_slot 324.00 0 0.00
 dataplane/conn_io_internal.goose 1065 tlswing_tls::open_acme_alpn_tls_for_slot 1.00 0 0.00
 dataplane/conn_io_internal.goose 1079 tlswing_tls::try_open_openssl_client_for_target 4.00 0 0.00
 dataplane/conn_io_internal.goose 1092 tlswing_tls::configure_pure_client_tls_trust 9.00 0 0.00
@@ -282,7 +282,7 @@ dataplane/conn_io_internal.goose 1289 tlswing_tls::commit_retry_upstream_target 
 dataplane/conn_relay_internal.goose 26 tlswing_tls::drain_relay_to_upstream_tx 151.00 0 0.00
 dataplane/conn_relay_internal.goose 46 tlswing_tls::drain_relay_to_client_tx 219.00 0 0.00
 dataplane/conn_relay_internal.goose 71 tlswing_tls::abort_client_body_with_local_status 121.00 0 0.00
-dataplane/conn_relay_internal.goose 114 tlswing_tls::try_direct_fixed_client_body 1119.00 0 0.00
+dataplane/conn_relay_internal.goose 114 tlswing_tls::try_direct_fixed_client_body 1794.00 0 0.00
 dataplane/conn_relay_internal.goose 179 tlswing_tls::accept_fed_client_body 100.00 0 0.00
 dataplane/conn_relay_internal.goose 207 tlswing_tls::relay_client_body_slice 2401.00 0 0.00
 dataplane/conn_relay_internal.goose 287 tlswing_tls::finish_relay_upstream_accounting 100.00 0 0.00
@@ -322,7 +322,7 @@ dataplane/conn_upstream_internal.goose 55 tlswing_tls::begin_server_tls_stage 31
 dataplane/conn_upstream_internal.goose 112 tlswing_tls::begin_post_proxy_v2_stage 364.00 1 0.00
 dataplane/conn_upstream_internal.goose 156 tlswing_tls::apply_proxy_v2_client_ip 156.00 0 0.00
 dataplane/conn_upstream_internal.goose 179 tlswing_tls::step_stage_read_proxy_v2 344.00 3 0.00
-dataplane/conn_upstream_internal.goose 217 tlswing_tls::enter_sni_passthrough_tunnel 269.00 2 0.00
+dataplane/conn_upstream_internal.goose 217 tlswing_tls::enter_sni_passthrough_tunnel 325.00 2 0.00
 dataplane/conn_upstream_internal.goose 264 tlswing_tls::step_stage_sni_peek 884.00 2 0.00
 dataplane/conn_upstream_internal.goose 318 tlswing_tls::resolve_server_sni_creds 16.00 0 0.00
 dataplane/conn_upstream_internal.goose 335 tlswing_tls::apply_server_sni_credentials 1.00 0 0.00
@@ -336,7 +336,7 @@ dataplane/conn_upstream_internal.goose 524 tlswing_tls::dispatch_forward_upstrea
 dataplane/conn_upstream_internal.goose 653 tlswing_tls::reject_client_head_error 16.00 0 0.00
 dataplane/conn_upstream_internal.goose 678 tlswing_tls::handle_incomplete_client_head 25.00 0 0.00
 dataplane/conn_upstream_internal.goose 702 tlswing_tls::peek_client_head_raw_slice 186.00 3 0.00
-dataplane/conn_upstream_internal.goose 721 tlswing_tls::consume_parsed_head_bytes_into_h1 456.00 2 0.00
+dataplane/conn_upstream_internal.goose 721 tlswing_tls::consume_parsed_head_bytes_into_h1 815.00 2 0.00
 dataplane/conn_upstream_internal.goose 757 tlswing_tls::active_client_head_source 4.00 0 0.00
 dataplane/conn_upstream_internal.goose 763 tlswing_tls::select_client_head_slice 300.00 3 0.00
 dataplane/conn_upstream_internal.goose 789 tlswing_tls::step_stage_read_client_head 474.00 3 0.00
@@ -399,7 +399,7 @@ dataplane/h2_relay_internal.goose 70 tlswing_tls::drain_h2_chunked_req_body 196.
 dataplane/h2_relay_internal.goose 91 tlswing_tls::spill_one_h2_slab_to_tx_buf 66.00 0 0.00
 dataplane/h2_relay_internal.goose 108 tlswing_tls::drain_h2_fixed_req_body_plain_once 16.00 0 0.00
 dataplane/h2_relay_internal.goose 133 tlswing_tls::drain_h2_fixed_req_body_tls_once 25.00 0 0.00
-dataplane/h2_relay_internal.goose 161 tlswing_tls::drain_h2_fixed_req_body_direct 144.00 0 0.00
+dataplane/h2_relay_internal.goose 161 tlswing_tls::drain_h2_fixed_req_body_direct 900.00 0 0.00
 dataplane/h2_relay_internal.goose 183 tlswing_tls::drain_h2_fixed_req_body_relay 81.00 0 0.00
 dataplane/h2_relay_internal.goose 209 tlswing_tls::drain_h2_fixed_req_body 81.00 0 0.00
 dataplane/h2_relay_internal.goose 227 tlswing_tls::drain_h2_req_body_slabs_to_relay 9.00 0 0.00
@@ -647,7 +647,7 @@ dataplane/proxy_core_internal.goose 219 wirewing_wire::resolve_snapshot_pool_idx
 dataplane/proxy_core_internal.goose 234 wirewing_wire::ensure_route_rate_limiter 64.00 0 0.00
 dataplane/proxy_core_internal.goose 258 wirewing_wire::calc_ceil_div_u64 124.00 0 0.00
 dataplane/proxy_core_internal.goose 263 wirewing_wire::calc_worker_target_cap 4.00 0 0.00
-dataplane/proxy_core_internal.goose 269 wirewing_wire::has_selectable_target_masked 220.00 0 0.00
+dataplane/proxy_core_internal.goose 269 wirewing_wire::has_selectable_target_masked 241.00 0 0.00
 dataplane/proxy_core_internal.goose 292 wirewing_wire::select_masked_cluster_target 561.00 0 0.00
 dataplane/proxy_core_internal.goose 340 wirewing_wire::fill_route_proxy_config 36.00 0 0.00
 dataplane/proxy_core_internal.goose 361 wirewing_wire::find_matching_listener_sni_idx 49.00 0 0.00
@@ -717,8 +717,8 @@ dataplane/runtime_internal.goose 361 tlswing_tls::store_slot_client_cert_der 49.
 dataplane/runtime_internal.goose 377 tlswing_tls::ensure_conn_client_tls_buf 9.00 0 0.00
 dataplane/runtime_internal.goose 387 tlswing_tls::ensure_slot_upstream_tls_buf 9.00 0 0.00
 dataplane/runtime_internal.goose 397 tlswing_tls::release_idle_client_tls_buf_if_empty 36.00 0 0.00
-dataplane/runtime_internal.goose 407 tlswing_tls::slot_client_rx_len 36.00 0 0.00
-dataplane/runtime_internal.goose 426 tlswing_tls::slot_client_rx_has_room 36.00 0 0.00
+dataplane/runtime_internal.goose 407 tlswing_tls::slot_client_rx_len 100.00 0 0.00
+dataplane/runtime_internal.goose 426 tlswing_tls::slot_client_rx_has_room 81.00 0 0.00
 dataplane/runtime_internal.goose 445 tlswing_tls::slot_client_rx_full 1.00 0 0.00
 dataplane/runtime_internal.goose 452 tlswing_tls::init_relay_buf_in_place 36.00 0 0.00
 dataplane/runtime_internal.goose 475 tlswing_tls::alloc_relay_buf 39.00 0 0.00
@@ -779,9 +779,9 @@ dataplane/runtime_internal.goose 1466 tlswing_tls::record_stream_upstream_succes
 dataplane/runtime_internal.goose 1492 tlswing_tls::alloc_conn_slot 39.00 0 0.00
 dataplane/runtime_internal.goose 1511 tlswing_tls::refresh_worker_mem_usage 55.00 0 0.00
 dataplane/runtime_internal.goose 1524 tlswing_tls::worker_mem_pressure_level 16.00 0 0.00
-dataplane/runtime_internal.goose 1537 tlswing_tls::evict_tier_for_slot 400.00 0 0.00
+dataplane/runtime_internal.goose 1537 tlswing_tls::evict_tier_for_slot 576.00 0 0.00
 dataplane/runtime_internal.goose 1559 tlswing_tls::calc_evict_score_bits 111.00 0 0.00
-dataplane/runtime_internal.goose 1576 tlswing_tls::score_evict_candidate 9.00 0 0.00
+dataplane/runtime_internal.goose 1576 tlswing_tls::score_evict_candidate 100.00 0 0.00
 dataplane/runtime_internal.goose 1593 tlswing_tls::score_evict_h3_candidate 36.00 0 0.00
 dataplane/runtime_internal.goose 1610 tlswing_tls::evict_one_idle_conn_slot 49.00 0 0.00
 dataplane/runtime_internal.goose 1635 tlswing_tls::evict_one_idle_h3_conn_slot 49.00 0 0.00
@@ -809,7 +809,7 @@ dataplane/runtime_internal.goose 2111 tlswing_tls::reconcile_worker_outlier_and_
 dataplane/runtime_internal.goose 2130 tlswing_tls::sweep_pool_expired_outliers 49.00 0 0.00
 dataplane/runtime_internal.goose 2152 tlswing_tls::count_active_pool_ejections 54.00 0 0.00
 dataplane/runtime_internal.goose 2167 tlswing_tls::record_pool_target_outlier_result 171.00 0 0.00
-dataplane/runtime_internal.goose 2209 tlswing_tls::record_upstream_passive_failure 16.00 0 0.00
+dataplane/runtime_internal.goose 2209 tlswing_tls::record_upstream_passive_failure 81.00 0 0.00
 dataplane/runtime_internal.goose 2229 tlswing_tls::retry_budget_bucket_slot 91.00 0 0.00
 dataplane/runtime_internal.goose 2236 tlswing_tls::retry_budget_record_request 115.00 0 0.00
 dataplane/runtime_internal.goose 2257 tlswing_tls::retry_budget_try_consume 376.00 0 0.00
@@ -836,6 +836,7 @@ dataplane/stream_shared_internal.goose 615 tlswing_tls::validate_proxy_v2_tlvs 9
 dataplane/stream_shared_internal.goose 630 tlswing_tls::parse_proxy_v2_ipv4_addrs 106.00 0 0.00
 dataplane/stream_shared_internal.goose 655 tlswing_tls::parse_proxy_v2_ipv6_addrs 106.00 0 0.00
 dataplane/stream_shared_internal.goose 676 tlswing_tls::is_valid_proxy_v2_fam_proto 16.00 0 0.00
+dataplane/stream_shared_internal.goose 722 tlswing_tls::locate_client_hello_extensions_reasm 2245.00 0 0.00
 dataplane/stream_shared_internal.goose 691 tlswing_tls::locate_client_hello_extensions 376.00 0 0.00
 dataplane/stream_shared_internal.goose 737 tlswing_tls::extract_sni_from_ext_payload 81.00 0 0.00
 dataplane/stream_shared_internal.goose 757 tlswing_tls::alpn_ext_contains_protocol 49.00 0 0.00
@@ -847,7 +848,7 @@ dataplane/worker.goose 107 tlswing_tls::hash_route_limiters_sig 151.00 0 0.00
 dataplane/worker.goose 123 tlswing_tls::worker_reconcile_snapshot 144.00 0 0.00
 dataplane/worker.goose 158 tlswing_tls::worker_close_with_snap 256.00 0 0.00
 dataplane/worker.goose 198 tlswing_tls::worker_close 1.00 0 0.00
-dataplane/worker.goose 203 tlswing_tls::init_accepted_conn_stage 36.00 0 0.00
+dataplane/worker.goose 203 tlswing_tls::init_accepted_conn_stage 49.00 0 0.00
 dataplane/worker.goose 227 tlswing_tls::worker_accept_conn 114.00 1 0.00
 dataplane/worker.goose 270 tlswing_tls::calc_effective_poll_timeout_ms 25.00 0 0.00
 dataplane/worker.goose 286 tlswing_tls::slot_client_rx_is_empty 1.00 0 0.00
@@ -858,7 +859,7 @@ dataplane/worker.goose 340 tlswing_tls::worker_step_once 219.00 0 0.00
 dataplane/worker.goose 390 tlswing_tls::worker_drain_telemetry 4.00 0 0.00
 dataplane/worker.goose 404 tlswing_tls::worker_drain_access_logs 4.00 0 0.00
 dataplane/worker_internal.goose 21 tlswing_tls::abort_connecting_tcp_slot_for_reselect 36.00 0 0.00
-dataplane/worker_internal.goose 59 tlswing_tls::remap_slot_snapshot_indices 121.00 0 0.00
+dataplane/worker_internal.goose 59 tlswing_tls::remap_slot_snapshot_indices 169.00 0 0.00
 dataplane/worker_internal.goose 86 tlswing_tls::remap_one_h2_stream 9.00 0 0.00
 dataplane/worker_internal.goose 100 tlswing_tls::h2_remap_streams_on_snapshot 9.00 0 0.00
 dataplane/worker_internal.goose 107 tlswing_tls::sync_snapshot_pool_active_conns 49.00 0 0.00
@@ -1000,8 +1001,8 @@ state/coordinator.goose 378 tlswing_tls::load_reload_target_config 81.00 0 0.00
 state/coordinator.goose 399 tlswing_tls::is_reload_topology_compatible 225.00 0 0.00
 state/coordinator.goose 439 tlswing_tls::handle_reload_config 64.00 0 0.00
 state/coordinator.goose 481 tlswing_tls::apply_control_cmd 1.00 0 0.00
-state/coordinator.goose 513 tlswing_tls::apply_telemetry_batch 361.00 0 0.00
-state/coordinator.goose 568 tlswing_tls::step_coordinator_health 16.00 0 0.00
+state/coordinator.goose 513 tlswing_tls::apply_telemetry_batch 681.00 0 0.00
+state/coordinator.goose 568 tlswing_tls::step_coordinator_health 64.00 0 0.00
 state/coordinator.goose 581 tlswing_tls::handle_publish_http01 124.00 0 0.00
 state/coordinator.goose 600 tlswing_tls::handle_clear_http01 220.00 0 0.00
 state/coordinator.goose 626 tlswing_tls::handle_publish_tls_alpn01 49.00 0 0.00
@@ -1070,7 +1071,7 @@ state/snapshot_wire_internal.goose 90 tlswing_tls::read_str_u16_into 46.00 0 0.0
 state/snapshot_wire_internal.goose 102 tlswing_tls::enum_to_wire 19.00 0 0.00
 state/snapshot_wire_internal.goose 116 tlswing_tls::wire_to_enum 19.00 0 0.00
 state/snapshot_wire_internal.goose 128 tlswing_tls::encode_listener_sni_certs 174.00 0 0.00
-state/snapshot_wire_internal.goose 148 tlswing_tls::encode_listener_caps_and_alpn 94.00 0 0.00
+state/snapshot_wire_internal.goose 148 tlswing_tls::encode_listener_caps_and_alpn 160.00 0 0.00
 state/snapshot_wire_internal.goose 162 tlswing_tls::encode_listener_cfg 400.00 0 0.00
 state/snapshot_wire_internal.goose 190 tlswing_tls::encode_snapshot_target 400.00 0 0.00
 state/snapshot_wire_internal.goose 213 tlswing_tls::encode_snapshot_pool 804.00 0 0.00
@@ -1081,7 +1082,7 @@ state/snapshot_wire_internal.goose 348 tlswing_tls::encode_snapshot_sni_passthro
 state/snapshot_wire_internal.goose 364 tlswing_tls::encode_snapshot_acme_alpn_certs 55.00 0 0.00
 state/snapshot_wire_internal.goose 383 tlswing_tls::encode_snapshot_routes_and_acme 124.00 0 0.00
 state/snapshot_wire_internal.goose 403 tlswing_tls::decode_listener_sni_certs 81.00 0 0.00
-state/snapshot_wire_internal.goose 433 tlswing_tls::decode_listener_caps_and_alpn 25.00 0 0.00
+state/snapshot_wire_internal.goose 433 tlswing_tls::decode_listener_caps_and_alpn 64.00 0 0.00
 state/snapshot_wire_internal.goose 454 tlswing_tls::decode_listener_cfg 169.00 0 0.00
 state/snapshot_wire_internal.goose 495 tlswing_tls::decode_snapshot_target 349.00 0 0.00
 state/snapshot_wire_internal.goose 525 tlswing_tls::decode_pool_timeouts_and_hc 520.00 0 0.00
