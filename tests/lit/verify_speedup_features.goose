@@ -440,20 +440,101 @@ fn test_trusted_proxy_and_client_hello_reasm() {
     push_test_tls_record(ch[mid..], split_wire);
     var reasm:   u8[8192]  = [0; 8192];
     var sni_out: u8[..255] = [];
-    let ok1, more1 = dataplane::peek_client_hello_sni_into(split_wire[..], sni_out, reasm[..]);
-    assert(ok1 && !more1 && sni_out[..] == "pass.example.com");
+    let st1 = dataplane::peek_client_hello_sni_into(split_wire[..], sni_out, reasm[..]);
+    assert(st1 == dataplane::ClientHelloPeekStatus.Found && sni_out[..] == "pass.example.com");
 
     // Truncated multi-record ClientHello requests more bytes.
-    let ok_t, more_t = dataplane::peek_client_hello_sni_into(split_wire[..(mid + 5)], sni_out, reasm[..]);
-    assert(!ok_t && more_t);
+    let st_t = dataplane::peek_client_hello_sni_into(split_wire[..(mid + 5)], sni_out, reasm[..]);
+    assert(st_t == dataplane::ClientHelloPeekStatus.NeedMore);
+
+    // 65+ tiny TLS records exceed the 64-record reassembly cap and must fail closed (Invalid).
+    var frag65: u8[>..] = [];
+    var foff:   i64     = 0;
+    var recs:   i64     = 0;
+    while foff < ch.len {
+        let step = if recs < 64 && ch.len - foff > 1 { 1 } else { ch.len - foff };
+        push_test_tls_record(ch[foff..(foff + step)], frag65);
+        foff += step;
+        recs += 1;
+    }
+    assert(recs >= 65);
+    let st_frag = dataplane::peek_client_hello_sni_into(frag65[..], sni_out, reasm[..]);
+    assert(st_frag == dataplane::ClientHelloPeekStatus.Invalid);
+
+    // ClientHello with zero extensions returns NotFound (distinct from Invalid).
+    var no_ext_ch: u8[>..] = [];
+    no_ext_ch.push(0x01);
+    no_ext_ch.push(0x00);
+    no_ext_ch.push(0x00);
+    no_ext_ch.push(41);
+    no_ext_ch.push(0x03);
+    no_ext_ch.push(0x03);
+    for _ in 32 { no_ext_ch.push(0x22); }
+    no_ext_ch.push(0x00);
+    no_ext_ch.push(0x00);
+    no_ext_ch.push(0x02);
+    no_ext_ch.push(0x13);
+    no_ext_ch.push(0x01);
+    no_ext_ch.push(0x01);
+    no_ext_ch.push(0x00);
+    var no_ext_wire: u8[>..] = [];
+    push_test_tls_record(no_ext_ch[..], no_ext_wire);
+    let st_none = dataplane::peek_client_hello_sni_into(no_ext_wire[..], sni_out, reasm[..]);
+    assert(st_none == dataplane::ClientHelloPeekStatus.NotFound);
 
     // ClientHello > 4 KiB (5000+ bytes with RFC 7685 padding) parses cleanly.
     build_test_ch_msg("big.example.com", 4950, ch);
     var big_wire: u8[>..] = [];
     push_test_tls_record(ch[..], big_wire);
     assert(big_wire.len > 4096);
-    let ok2, more2 = dataplane::peek_client_hello_sni_into(big_wire[..], sni_out, reasm[..]);
-    assert(ok2 && !more2 && sni_out[..] == "big.example.com");
+    let st2 = dataplane::peek_client_hello_sni_into(big_wire[..], sni_out, reasm[..]);
+    assert(st2 == dataplane::ClientHelloPeekStatus.Found && sni_out[..] == "big.example.com");
+
+    // >32 KiB ClientHello spilled across tls_bufs.rx and head_64k_buf must drain without livelock.
+    var w = dataplane::WorkerRuntime { .. };
+    defer dataplane_internal::release_worker_tls_ctxs(w);
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    var l = config::ListenerConfig {
+        name:        "big-ch",
+        bind_host:   "127.0.0.1",
+        bind_port:   8443,
+        protocol:    config::ListenerProtocol.Https,
+        tls_backend: config::TlsBackendPolicy.Pure,
+        ..
+    };
+    assert(l.alpn_protocols.try_push("http/1.1"));
+    snap.listeners.push(l);
+    var srv, ok_srv = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_srv);
+    defer tls::tls_endpoint_close(srv);
+    var big36: u8[>..] = [];
+    build_test_ch_msg("huge.example.com", 35000, ch);
+    var p_off: i64 = 0;
+    while p_off < ch.len {
+        let take = min(ch.len - p_off, 16000);
+        push_test_tls_record(ch[p_off..(p_off + take)], big36);
+        p_off += take;
+    }
+    assert(big36.len > 32768 && big36.len <= 65536);
+    var hslot = dataplane::ConnSlot {
+        in_use:         true,
+        stage:          dataplane::ConnStage.TlsHandshake,
+        client_fd:      -1,
+        has_client_tls: true,
+        client_tls:     srv,
+        client_eof:     true,
+        ..
+    };
+    assert(dataplane_internal::ensure_conn_head_64k_buf(w, hslot));
+    assert(w.head_64k_bufs[hslot.head_64k_buf_idx as i64].data.try_append(big36[..]));
+    let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
+    assert(ok_tb);
+    hslot.client_tls_buf_idx = tbi;
+    assert(dataplane_internal::seed_tls_rx_from_head_bufs(w, hslot, tbi));
+    assert(hslot.head_64k_buf_idx >= 0);
+    let _ = dataplane_internal::pump_client_tls_handshake_rx(w, hslot);
+    assert(hslot.head_64k_buf_idx < 0 || !hslot.client_tls_more_in);
 
     let drain_slot = dataplane::ConnSlot {
         in_use:            true,

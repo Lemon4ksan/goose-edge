@@ -249,7 +249,7 @@ dataplane/conn_io_internal.goose 534 tlswing_tls::read_tls_app_into_rx 286.00 0 
 dataplane/conn_io_internal.goose 572 tlswing_tls::pump_tls_feed_loop 241.00 0 0.00
 dataplane/conn_io_internal.goose 606 tlswing_tls::pump_tls_established_rx 324.00 0 0.00
 dataplane/conn_io_internal.goose 647 tlswing_tls::pump_tls_side_rx 25.00 0 0.00
-dataplane/conn_io_internal.goose 674 tlswing_tls::pump_client_tls_handshake_rx 121.00 0 0.00
+dataplane/conn_io_internal.goose 674 tlswing_tls::pump_client_tls_handshake_rx 144.00 0 0.00
 dataplane/conn_io_internal.goose 698 tlswing_tls::pump_client_into_buf 16.00 0 0.00
 dataplane/conn_io_internal.goose 716 tlswing_tls::pump_client_head_or_rx 49.00 0 0.00
 dataplane/conn_io_internal.goose 731 tlswing_tls::pump_client_rx 64.00 0 0.00

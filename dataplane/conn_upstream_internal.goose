@@ -340,13 +340,18 @@ fn step_stage_sni_peek(
         return;
     }
     var sni_buf: u8[..255] = [];
-    let ok_sni, need_more = dataplane::peek_client_hello_sni_into(
-        raw, sni_buf, w.tx_wire_scratch[..],
-    );
-    if need_more {
+    let sni_st = dataplane::peek_client_hello_sni_into(raw, sni_buf, w.tx_wire_scratch[..]);
+    if sni_st == dataplane::ClientHelloPeekStatus.NeedMore {
         handle_sni_peek_need_more(w, slot, raw_len, now_ns);
         return;
     }
+    // Defense(sni-mtls-bypass): Fail closed on malformed or over-fragmented ClientHello so
+    // callers cannot skip per-SNI mTLS overrides or sni_passthrough routing via empty SNI.
+    if sni_st == dataplane::ClientHelloPeekStatus.Invalid {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    let ok_sni = sni_st == dataplane::ClientHelloPeekStatus.Found;
     let li = slot.listener_idx as i64;
     if ok_sni && snap.sni_passthrough.len > 0 && li >= 0 && li < snap.listeners.len {
         let pt_i = router::match_sni_passthrough_route(
@@ -361,14 +366,16 @@ fn step_stage_sni_peek(
     }
     var is_acme = false;
     if snap.acme_alpn_certs.len > 0 && !worker_has_openssl_server_ctx(w, slot.listener_idx) {
-        let alpn_ok, alpn_more = dataplane::peek_client_hello_is_acme_alpn_reasm(
-            raw, w.tx_wire_scratch[..],
-        );
-        if alpn_more {
+        let alpn_st = dataplane::peek_client_hello_is_acme_alpn_reasm(raw, w.tx_wire_scratch[..]);
+        if alpn_st == dataplane::ClientHelloPeekStatus.NeedMore {
             handle_sni_peek_need_more(w, slot, raw_len, now_ns);
             return;
         }
-        is_acme = alpn_ok;
+        if alpn_st == dataplane::ClientHelloPeekStatus.Invalid {
+            enter_closing_stage(slot, now_ns);
+            return;
+        }
+        is_acme = alpn_st == dataplane::ClientHelloPeekStatus.Found;
     }
     if !begin_server_tls_stage(
         w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni_buf[..] } else { "" },

@@ -267,34 +267,42 @@ fn peek_client_hello_is_acme_alpn(raw: const u8[:]) -> bool, bool {
     return false, false;
 }
 
+enum ClientHelloPeekStatus {
+    Found,
+    NotFound,
+    NeedMore,
+    Invalid,
+}
+
 // Peeks the TLS ClientHello SNI hostname from `raw` into `out_sni`, reassembling fragmented
-// multi-record ClientHello handshakes into `reasm` when needed. Returns `(ok, need_more)`.
+// multi-record ClientHello handshakes into `reasm` when needed.
 //
 // Example:
 //   raw = <TLS ClientHello split across 2 records for "pass.example.com">
-//   returns: (true, false), out_sni = "pass.example.com"
+//   returns: ClientHelloPeekStatus.Found, out_sni = "pass.example.com"
 fn peek_client_hello_sni_into(
     raw:     const u8[:],
     out_sni: u8[..255]&,
     reasm:   u8[:],
-) -> bool, bool {
+) -> ClientHelloPeekStatus {
     out_sni.clear();
     let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions_reasm(raw, reasm);
-    if need_more { return false, true; }
-    guard ok_ch else { return false, false; }
+    if need_more { return ClientHelloPeekStatus.NeedMore; }
+    // Defense(sni-fail-closed): Distinguish malformed/over-fragmented ClientHello from absent SNI.
+    guard ok_ch else { return ClientHelloPeekStatus.Invalid; }
 
     var ec = core::cursor_from(exts);
     while ec.buf.len > 0 {
         let ext_type, ok_et = ec.read_u16();
         let ext_data, ok_ed = ec.read_u16_prefixed();
-        guard ok_et && ok_ed else { return false, false; }
+        guard ok_et && ok_ed else { return ClientHelloPeekStatus.Invalid; }
         if ext_type == dataplane_internal::TLS_EXT_SERVER_NAME {
             let sni, ok_sni = dataplane_internal::extract_sni_from_ext_payload(ext_data);
-            guard ok_sni && out_sni.try_set(sni) else { return false, false; }
-            return true, false;
+            guard ok_sni && out_sni.try_set(sni) else { return ClientHelloPeekStatus.Invalid; }
+            return ClientHelloPeekStatus.Found;
         }
     }
-    return false, false;
+    return ClientHelloPeekStatus.NotFound;
 }
 
 // Peeks whether a TLS ClientHello offers the RFC 8737 `acme-tls/1` ALPN protocol, reassembling
@@ -302,22 +310,26 @@ fn peek_client_hello_sni_into(
 //
 // Example:
 //   raw = <TLS ClientHello record with ALPN "acme-tls/1">
-//   returns: (true, false)
-fn peek_client_hello_is_acme_alpn_reasm(raw: const u8[:], reasm: u8[:]) -> bool, bool {
+//   returns: ClientHelloPeekStatus.Found
+fn peek_client_hello_is_acme_alpn_reasm(raw: const u8[:], reasm: u8[:]) -> ClientHelloPeekStatus {
     let exts, ok_ch, need_more = dataplane_internal::locate_client_hello_extensions_reasm(raw, reasm);
-    if need_more { return false, true; }
-    guard ok_ch else { return false, false; }
+    if need_more { return ClientHelloPeekStatus.NeedMore; }
+    guard ok_ch else { return ClientHelloPeekStatus.Invalid; }
 
     var ec = core::cursor_from(exts);
     while ec.buf.len > 0 {
         let ext_type, ok_et = ec.read_u16();
         let ext_data, ok_ed = ec.read_u16_prefixed();
-        guard ok_et && ok_ed else { return false, false; }
+        guard ok_et && ok_ed else { return ClientHelloPeekStatus.Invalid; }
         if ext_type == dataplane_internal::TLS_EXT_ALPN {
-            return dataplane_internal::alpn_ext_contains_protocol(ext_data, "acme-tls/1"), false;
+            return if dataplane_internal::alpn_ext_contains_protocol(ext_data, "acme-tls/1") {
+                ClientHelloPeekStatus.Found
+            } else {
+                ClientHelloPeekStatus.NotFound
+            };
         }
     }
-    return false, false;
+    return ClientHelloPeekStatus.NotFound;
 }
 
 // Returns desired Poller interest mask for the client socket of `slot`.

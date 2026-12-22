@@ -671,25 +671,56 @@ fn pump_tls_side_rx<B, R, W>(
     );
 }
 
-fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
-    guard slot.has_client_tls else { return true; }
-    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
+fn drain_tls_spill_from_head_64k(
+    w:           dataplane::WorkerRuntime&,
+    slot:        dataplane::ConnSlot&,
+    out_stalled: bool&,
+) -> bool {
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    let tbuf .= w.tls_bufs[ti];
-    if slot.head_64k_buf_idx >= 0 {
-        drain_head_64k_spill_into_buf(w, slot, tbuf.rx);
-        if slot.head_64k_buf_idx >= 0 {
-            slot.client_tls_more_in = tbuf.rx.len > 0;
+    for _ in 4 {
+        guard slot.head_64k_buf_idx >= 0 else { return true; }
+        guard ti < w.tls_bufs.len else { return false; }
+        drain_head_64k_spill_into_buf(w, slot, w.tls_bufs[ti].rx);
+        guard slot.head_64k_buf_idx >= 0 else { return true; }
+        guard ti < w.tls_bufs.len else { return false; }
+        let rx .= w.tls_bufs[ti].rx;
+        if rx.len == 0 {
+            out_stalled = true;
+            return true;
+        }
+        let fed, fst = tls::tls_endpoint_feed_wire(slot.client_tls, rx[..]);
+        if fed > 0 {
+            rx.compact_wire_buffer(fed);
+            slot.client_tls_wire_pending = true;
+        }
+        guard is_tls_rx_recoverable(fst) else { return false; }
+        if fed == 0 {
+            out_stalled = true;
             return true;
         }
     }
+    return true;
+}
+
+fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard slot.has_client_tls else { return true; }
+    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
     var feed_stalled = false;
-    guard pump_tls_feed_loop(
-        slot.client_fd, slot.client_tls, tbuf.rx,
-        slot.client_eof, feed_stalled, slot.client_tls_wire_pending, w.io_scratch[..],
-    ) else {
-        return false;
+    if slot.head_64k_buf_idx >= 0 {
+        guard drain_tls_spill_from_head_64k(w, slot, feed_stalled) else { return false; };
+    }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let tbuf .= w.tls_bufs[ti];
+    // Defense(spill-order): Only read from the client socket once head_64k_buf is empty.
+    if slot.head_64k_buf_idx < 0 {
+        guard pump_tls_feed_loop(
+            slot.client_fd, slot.client_tls, tbuf.rx,
+            slot.client_eof, feed_stalled, slot.client_tls_wire_pending, w.io_scratch[..],
+        ) else {
+            return false;
+        }
     }
     if slot.client_tls_wire_pending {
         guard drain_tls_to_wire_buf(
@@ -698,7 +729,7 @@ fn pump_client_tls_handshake_rx(w: dataplane::WorkerRuntime&, slot: dataplane::C
             return false;
         }
     }
-    slot.client_tls_more_in = tbuf.rx.len > 0 && !feed_stalled;
+    slot.client_tls_more_in = (tbuf.rx.len > 0 || slot.head_64k_buf_idx >= 0) && !feed_stalled;
     return true;
 }
 

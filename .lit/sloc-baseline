@@ -1,11 +1,11 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 74 28460 19355 218422 1136 -1 9
+TOTAL 74 28504 19392 218727 1140 -1 9
 DIR . 2 17 17 77 4 0
 DIR acme_mgr 7 1631 1201 13137 130 2
 DIR bench 1 182 142 1556 4 0
 DIR config 8 2068 1495 15556 263 1
 DIR control 4 1220 928 8965 81 0
-DIR dataplane 28 18005 11732 136626 359 5
+DIR dataplane 28 18049 11769 136931 363 5
 DIR gateway 10 1824 1303 12901 60 0
 DIR router 3 332 258 2783 44 0
 DIR state 10 3169 2269 26756 190 1
@@ -32,10 +32,10 @@ FILE control/control.goose 250 192 1900 12 77 -1 0
 FILE control/handler.goose 81 54 489 4 67 -1 0
 FILE control/handler_parse_internal.goose 417 310 3047 57 74 -1 0
 FILE control/wire_internal.goose 472 372 3529 8 79 -1 0
-FILE dataplane/conn_fsm.goose 299 234 2482 41 78 -1 0
-FILE dataplane/conn_io_internal.goose 1249 833 9364 17 67 -1 0
+FILE dataplane/conn_fsm.goose 309 236 2500 42 76 -1 0
+FILE dataplane/conn_io_internal.goose 1278 861 9590 18 67 -1 0
 FILE dataplane/conn_relay_internal.goose 1330 924 10637 11 69 -1 1
-FILE dataplane/conn_upstream_internal.goose 1888 1277 14529 18 68 -1 0
+FILE dataplane/conn_upstream_internal.goose 1893 1284 14590 20 68 -1 0
 FILE dataplane/dataplane.goose 34 34 139 2 100 -1 0
 FILE dataplane/h2_loop_internal.goose 884 547 6668 7 62 -1 0
 FILE dataplane/h2_relay_internal.goose 1395 869 10244 16 62 -1 0
@@ -90,6 +90,6 @@ SCOPE ProxyCore_Evaluate_Forward bench 1782 1106 0 0 0
 SCOPE ProxyCore_Evaluate_Error bench 1450 848 0 0 0
 SCOPE Snapshot_Encode_Decode bench 1200 865 0 0 0
 SCOPE Spsc_Send_Recv_Frame bench 328 263 0 0 0
-SCOPE ProxyV2_Encode_IPv4 bench 1548 1067 0 0 0
+SCOPE ProxyV2_Encode_IPv4 bench 1587 1097 0 0 0
 SCOPE Metrics_Render_Prom_Status bench 391 248 0 0 0
 SCOPE AccessLog_Format_NDJSON bench 90 55 0 0 0
