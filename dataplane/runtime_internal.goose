@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -404,15 +404,43 @@ fn release_idle_client_tls_buf_if_empty(w: dataplane::WorkerRuntime&, slot: data
     }
 }
 
-inline fn slot_client_rx_len(
+inline fn drain_head_64k_spill_into_buf<B>(
+    w:    dataplane::WorkerRuntime&,
+    slot: dataplane::ConnSlot&,
+    dst:  B&,
+) {
+    let b64 = slot.head_64k_buf_idx as i64;
+    guard b64 >= 0 && b64 < w.head_64k_bufs.len else { return; }
+    let src .= w.head_64k_bufs[b64].data;
+    if src.len == 0 {
+        free_head_64k_buf(w, slot.head_64k_buf_idx);
+        return;
+    }
+    let space = dst.cap - dst.len;
+    guard space > 0 else { return; }
+    let take = min(src.len, space);
+    guard take > 0 && take <= src.len && dst.try_append(src[..take]) else { return; }
+    src.compact_wire_buffer(take);
+    if src.len == 0 {
+        free_head_64k_buf(w, slot.head_64k_buf_idx);
+    }
+}
+
+fn slot_client_rx_len(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> i64 {
     let bi = slot.h1_buf_idx as i64;
-    if bi >= 0 && bi < w.h1_bufs.len {
-        return w.h1_bufs[bi].client_rx.len;
-    }
     let b64 = slot.head_64k_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len {
+        let h1_len = w.h1_bufs[bi].client_rx.len;
+        let spill = if b64 >= 0 && b64 < w.head_64k_bufs.len {
+            w.head_64k_bufs[b64].data.len
+        } else {
+            0
+        };
+        return core::add_sat_i64(h1_len, spill);
+    }
     if b64 >= 0 && b64 < w.head_64k_bufs.len {
         return w.head_64k_bufs[b64].data.len;
     }
@@ -429,6 +457,10 @@ inline fn slot_client_rx_has_room(
 ) -> bool {
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
+        let b64 = slot.head_64k_buf_idx as i64;
+        if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
+            return false;
+        }
         return w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
     }
     let b64 = slot.head_64k_buf_idx as i64;
@@ -1536,6 +1568,12 @@ fn worker_mem_pressure_level(w: const dataplane::WorkerRuntime&) -> i32 {
 
 fn evict_tier_for_slot(slot: const dataplane::ConnSlot&) -> i64 {
     guard slot.in_use && slot.upstream_fd < 0 && !slot.counted_target_active else { return -1; }
+    if slot.stage == dataplane::ConnStage.RelayBody && slot.req_body_draining {
+        return 6;
+    }
+    if slot.stage == dataplane::ConnStage.Closing && slot.client_linger_closing && slot.tcp_client_shutwr {
+        return 6;
+    }
     if slot.stage == dataplane::ConnStage.KeepAliveIdle {
         return if slot.completed_reqs == 0 { 5 } else { 4 };
     }
@@ -1583,6 +1621,13 @@ fn score_evict_candidate(
     guard tier > 0 else { return -1; }
     if prefer_ip_hash != 0 && slot.client_ip_hash != prefer_ip_hash {
         return -1;
+    }
+    if prefer_ip_hash != 0 && tier <= 3 {
+        let ts = if slot.last_active_ns > 0 { slot.last_active_ns } else { slot.accepted_ns };
+        // Defense(burst): avoid cannibalizing fresh handshakes/SNI peeks during per-IP bursts.
+        if core::sub_sat_u64(now_ns, ts) < 2000000000 {
+            return -1;
+        }
     }
     return calc_evict_score_bits(
         w, tier, slot.ip_counted, slot.client_ip[..], slot.client_ip_hash,
@@ -2221,7 +2266,17 @@ fn record_upstream_passive_failure(
     }
     let pool .= snap.pools[pi];
     if !(pool.outlier_detection.enabled && !pool.health_check.enabled) {
+        guard ti >= 0 && ti < pool.cluster.targets.len else {
+            record_pool_target_outlier_result(w, snap, pool_idx, target_idx, true, now_ns);
+            return;
+        }
+        let prev_healthy = pool.cluster.targets[ti].is_healthy;
         proxy::record_upstream_failure(pool.cluster, target_idx);
+        if !pool.health_check.enabled && prev_healthy &&
+            ti < pool.cluster.targets.len && !pool.cluster.targets[ti].is_healthy {
+            let now_ms = calc_eff_now_ms(now_ns);
+            pool.cluster.targets[ti].ejected_until_ms = core::add_sat_i64(now_ms, 10000);
+        }
     }
     record_pool_target_outlier_result(w, snap, pool_idx, target_idx, true, now_ns);
 }

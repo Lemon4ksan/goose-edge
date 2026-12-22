@@ -6,7 +6,7 @@ namespace config;
 import std;
 import os;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 
 import .types;
 import .parse_json_internal;
@@ -36,8 +36,8 @@ fn load_config_file(path: const u8[:], out: EdgeConfig&) -> bool {
 }
 
 // Applies `EDGE_CONTROL_TOKEN`, `EDGE_CONTROL_ALLOW_INSECURE_HTTP`, `EDGE_LOG_LEVEL`,
-// `EDGE_NODE_ID`, `EDGE_ACME_EMAIL`, and `EDGE_ACME_DOMAINS` environment overrides onto `cfg`.
-// Validates all present environment overrides before mutating `cfg` (transactional).
+// `EDGE_NODE_ID`, `EDGE_ACME_EMAIL`, `EDGE_ACME_DOMAINS`, and `GOOSE_EDGE_TLS_BACKEND`
+// environment overrides onto `cfg`. Validates overrides before mutating `cfg` (transactional).
 fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     var scratch: u8[>..]   = [];
     var tok_buf: u8[..256] = [];
@@ -80,6 +80,10 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
             return false;
         }
 
+    scratch.clear();
+    let force_pure_tls = env("GOOSE_EDGE_TLS_BACKEND", scratch) &&
+        scratch[..].eq_ascii_fold("pure");
+
     var acme_env = config_internal::CheckedAcmeEnv { .. };
     guard config_internal::read_checked_acme_env(
         cfg.acme.contact_email.cap, scratch, acme_env,
@@ -98,5 +102,9 @@ fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     if has_node_id {
         guard cfg.runtime.node_id.try_set(nid_buf[..]) else { return false; }
     }
-    return config_internal::commit_acme_env_overrides(cfg, acme_env);
+    guard config_internal::commit_acme_env_overrides(cfg, acme_env) else { return false; }
+    if force_pure_tls {
+        config_internal::apply_force_pure_tls_override(cfg);
+    }
+    return true;
 }

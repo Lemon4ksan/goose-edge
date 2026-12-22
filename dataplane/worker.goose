@@ -5,7 +5,7 @@ namespace dataplane;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import router.router;
 import state.state;
@@ -205,12 +205,14 @@ fn init_accepted_conn_stage(
     snap:         const state::RuntimeSnapshot&,
     slot:         ConnSlot&,
     listener_idx: i32,
+    client_ip:    const u8[:],
     now_ns:       u64,
 ) -> bool {
     let li: i64 = listener_idx;
     guard li >= 0 && li < snap.listeners.len else { return false; }
     let lcfg .= snap.listeners[li];
-    if lcfg.accept_proxy_protocol_v2 {
+    if lcfg.accept_proxy_protocol_v2 &&
+        dataplane_internal::is_trusted_proxy_peer(lcfg.trusted_proxies[..], client_ip) {
         let hs_ms = if snap.runtime.tls_handshake_timeout_ms > 0 {
             snap.runtime.tls_handshake_timeout_ms
         } else {
@@ -252,7 +254,7 @@ fn worker_accept_conn(
     let _ = net::tcp_set_nodelay(fd, true);
     dataplane_internal::slot_set_tracked_ip(w, slot, client_ip);
 
-    if !init_accepted_conn_stage(w, snap, slot, listener_idx, now_ns) {
+    if !init_accepted_conn_stage(w, snap, slot, listener_idx, client_ip, now_ns) {
         dataplane_internal::release_aborted_accept_slot(w, conn_idx);
         return false;
     }

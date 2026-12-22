@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import router.router;
 import state.state;
@@ -28,6 +28,22 @@ namespace rfc = wing_rfc;
 namespace server = wing_server;
 namespace tls = wing_tls;
 
+fn is_trusted_proxy_peer(trusted: const u8[..64][:], peer_ip: const u8[:]) -> bool {
+    guard trusted.len > 0 && peer_ip.len > 0 else { return false; }
+    let peer, ok_peer = core::parse_ip_addr(peer_ip);
+    guard ok_peer else { return false; }
+    for &entry in trusted {
+        let cidr, ok_cidr = core::parse_cidr(entry[..]);
+        if ok_cidr {
+            if core::cidr_contains_ip(cidr, peer) { return true; }
+            continue;
+        }
+        let ip, ok_ip = core::parse_ip_addr(entry[..]);
+        if ok_ip && core::ip_addr_equals(ip, peer) { return true; }
+    }
+    return false;
+}
+
 fn listener_has_sni_passthrough(
     snap:          const state::RuntimeSnapshot&,
     listener_name: const u8[:],
@@ -50,6 +66,35 @@ fn listener_has_sni_mtls_override(
         if sc.has_client_auth_override { return true; }
     }
     return false;
+}
+
+fn seed_tls_rx_from_head_bufs(
+    w:    dataplane::WorkerRuntime&,
+    slot: dataplane::ConnSlot&,
+    tbi:  i32,
+) -> bool {
+    let b4 = slot.head_4k_buf_idx as i64;
+    let b64 = slot.head_64k_buf_idx as i64;
+    let ti = tbi as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
+        let src .= w.head_64k_bufs[b64].data;
+        let take = min(src.len, w.tls_bufs[ti].rx.cap);
+        guard take > 0 && take <= src.len && w.tls_bufs[ti].rx.try_append(src[..take]) else {
+            return false;
+        }
+        src.compact_wire_buffer(take);
+        if src.len == 0 {
+            free_head_64k_buf(w, slot.head_64k_buf_idx);
+        }
+        return true;
+    }
+    guard b4 >= 0 && b4 < w.head_4k_bufs.len else { return true; }
+    let src .= w.head_4k_bufs[b4].data;
+    guard src.len > 0 else { return true; }
+    guard w.tls_bufs[ti].rx.try_append(src[..]) else { return false; }
+    free_head_4k_buf(w, slot.head_4k_buf_idx);
+    return true;
 }
 
 fn begin_server_tls_stage(
@@ -78,21 +123,11 @@ fn begin_server_tls_stage(
         tls::tls_endpoint_close(ep);
         return false;
     }
-    let b4 = slot.head_4k_buf_idx as i64;
-    if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len > 0 {
-        let ti = tbi as i64;
-        var appended = false;
-        if ti >= 0 && ti < w.tls_bufs.len {
-            let src = w.head_4k_bufs[b4].data[..];
-            appended = w.tls_bufs[ti].rx.try_append(src);
-        }
-        if !appended {
-            var tmp_tb = tbi;
-            free_tls_side_buf(w, tmp_tb);
-            tls::tls_endpoint_close(ep);
-            return false;
-        }
-        free_head_4k_buf(w, slot.head_4k_buf_idx);
+    if !seed_tls_rx_from_head_bufs(w, slot, tbi) {
+        var tmp_tb = tbi;
+        free_tls_side_buf(w, tmp_tb);
+        tls::tls_endpoint_close(ep);
+        return false;
     }
     let hs_ms = if snap.runtime.tls_handshake_timeout_ms > 0 {
         snap.runtime.tls_handshake_timeout_ms
@@ -233,8 +268,11 @@ fn enter_sni_passthrough_tunnel(
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     let b4 = slot.head_4k_buf_idx as i64;
+    let b64 = slot.head_64k_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
-    if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len > 0 {
+    if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
+        drain_head_64k_spill_into_buf(w, slot, w.h1_bufs[bi].client_rx);
+    } else if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len > 0 {
         let src = w.head_4k_bufs[b4].data[..];
         guard w.h1_bufs[bi].client_rx.try_append(src) else { return false; }
         free_head_4k_buf(w, slot.head_4k_buf_idx);
@@ -261,6 +299,30 @@ fn enter_sni_passthrough_tunnel(
     return true;
 }
 
+fn handle_sni_peek_need_more(
+    w:       dataplane::WorkerRuntime&,
+    slot:    dataplane::ConnSlot&,
+    raw_len: i64,
+    now_ns:  u64,
+) {
+    if slot.client_eof {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    let b4 = slot.head_4k_buf_idx as i64;
+    if slot.head_64k_buf_idx < 0 && b4 >= 0 && b4 < w.head_4k_bufs.len &&
+        raw_len >= w.head_4k_bufs[b4].data.cap {
+        if !promote_conn_head_4k_to_64k(w, slot) {
+            enter_closing_stage(slot, now_ns);
+        }
+        return;
+    }
+    let b64 = slot.head_64k_buf_idx as i64;
+    if b64 >= 0 && b64 < w.head_64k_bufs.len && raw_len >= w.head_64k_bufs[b64].data.cap {
+        enter_closing_stage(slot, now_ns);
+    }
+}
+
 fn step_stage_sni_peek(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -271,24 +333,24 @@ fn step_stage_sni_peek(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    let b4 = slot.head_4k_buf_idx as i64;
-    guard b4 >= 0 && b4 < w.head_4k_bufs.len else {
+    let raw = peek_client_head_raw_slice(w, slot);
+    let raw_len = raw.len;
+    if raw_len == 0 {
         if slot.client_eof { enter_closing_stage(slot, now_ns); }
         return;
     }
-    let head_cap = w.head_4k_bufs[b4].data.cap;
-    let raw = w.head_4k_bufs[b4].data[..];
-    let sni, ok_sni, need_more = dataplane::peek_client_hello_sni(raw);
+    var sni_buf: u8[..255] = [];
+    let ok_sni, need_more = dataplane::peek_client_hello_sni_into(
+        raw, sni_buf, w.tx_wire_scratch[..],
+    );
     if need_more {
-        if slot.client_eof || raw.len >= head_cap {
-            enter_closing_stage(slot, now_ns);
-        }
+        handle_sni_peek_need_more(w, slot, raw_len, now_ns);
         return;
     }
     let li = slot.listener_idx as i64;
     if ok_sni && snap.sni_passthrough.len > 0 && li >= 0 && li < snap.listeners.len {
         let pt_i = router::match_sni_passthrough_route(
-            snap.sni_passthrough[..], snap.listeners[li].name[..], sni,
+            snap.sni_passthrough[..], snap.listeners[li].name[..], sni_buf[..],
         );
         if pt_i >= 0 && pt_i < snap.sni_passthrough.len {
             if !enter_sni_passthrough_tunnel(w, snap, slot, snap.sni_passthrough[pt_i], now_ns) {
@@ -299,17 +361,17 @@ fn step_stage_sni_peek(
     }
     var is_acme = false;
     if snap.acme_alpn_certs.len > 0 && !worker_has_openssl_server_ctx(w, slot.listener_idx) {
-        let alpn_ok, alpn_more = dataplane::peek_client_hello_is_acme_alpn(raw);
+        let alpn_ok, alpn_more = dataplane::peek_client_hello_is_acme_alpn_reasm(
+            raw, w.tx_wire_scratch[..],
+        );
         if alpn_more {
-            if slot.client_eof || raw.len >= head_cap {
-                enter_closing_stage(slot, now_ns);
-            }
+            handle_sni_peek_need_more(w, slot, raw_len, now_ns);
             return;
         }
         is_acme = alpn_ok;
     }
     if !begin_server_tls_stage(
-        w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni } else { "" },
+        w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni_buf[..] } else { "" },
     ) {
         enter_closing_stage(slot, now_ns);
     }
@@ -610,7 +672,14 @@ fn dispatch_forward_upstream(
 
     guard w.h1_bufs[bi].upstream_tx.try_append(dec.upstream_head[..]) else {
         release_slot_target_active(w, snap, slot);
+        let live_after = dataplane::worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
+        let _ = queue_slot_local_error(w, snap, dec, slot, 502, "Bad Gateway");
         emit_h1_slot_access_log(w, snap, slot, 502, "upstream_tx_full", now_ns);
+        emit_slot_telemetry(
+            w, slot.pool_idx, slot.target_idx, slot.req_start_ns, 502,
+            dataplane::TelemetryOutcomeFlag.Normal, live_after, now_ns,
+        );
+        slot.close_after_client_tx = true;
         enter_closing_stage(slot, now_ns);
         return;
     }
@@ -729,10 +798,20 @@ fn consume_parsed_head_bytes_into_h1(
     if src == HeadBufSource.Head64k {
         let b64 = slot.head_64k_buf_idx as i64;
         guard b64 >= 0 && b64 < w.head_64k_bufs.len else { return false; }
-        let rem = w.head_64k_bufs[b64].data.len;
+        let b64_buf .= w.head_64k_bufs[b64].data;
+        let rem = b64_buf.len;
         if body_off >= 0 && body_off < rem {
-            guard w.h1_bufs[bi].client_rx.try_set(w.head_64k_bufs[b64].data[body_off..rem]) else {
+            let tail_len = rem - body_off;
+            let take = min(tail_len, w.h1_bufs[bi].client_rx.cap);
+            guard take > 0 && w.h1_bufs[bi].client_rx.try_set(
+                b64_buf[body_off..(body_off + take)],
+            ) else {
                 return false;
+            }
+            if take < tail_len {
+                // Keep unread body tail in head_64k_buf so `pump_client_rx` drains it before socket reads.
+                b64_buf.compact_wire_buffer(body_off + take);
+                return true;
             }
         }
         free_head_64k_buf(w, slot.head_64k_buf_idx);

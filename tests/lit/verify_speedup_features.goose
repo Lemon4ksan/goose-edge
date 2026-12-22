@@ -6,7 +6,7 @@
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.9";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import edge from "../..";
 
 namespace client = wing_client;
@@ -369,6 +369,102 @@ fn test_pq_hybrid_dataplane_endpoints() {
     assert(tls::tls_endpoint_selected_group(srv) == rfc::GROUP_X25519_MLKEM768);
 }
 
+fn build_test_ch_msg(sni: const u8[:], pad_len: i64, out: u8[>..]&) {
+    out.clear();
+    let sni_list_len = 3 + sni.len;
+    let ext_sni_len = 2 + sni_list_len;
+    let pad_ext_total = if pad_len > 0 { 4 + pad_len } else { 0 };
+    let exts_len = 4 + ext_sni_len + pad_ext_total;
+    let body_len = 2 + 32 + 1 + 4 + 2 + 2 + exts_len;
+    out.push(0x01);
+    out.push(((body_len >> 16) & 0xFF) as u8);
+    out.push(((body_len >> 8) & 0xFF) as u8);
+    out.push((body_len & 0xFF) as u8);
+    out.push(0x03);
+    out.push(0x03);
+    for _ in 32 { out.push(0x11); }
+    out.push(0x00);
+    out.push(0x00);
+    out.push(0x02);
+    out.push(0x13);
+    out.push(0x01);
+    out.push(0x01);
+    out.push(0x00);
+    out.push(((exts_len >> 8) & 0xFF) as u8);
+    out.push((exts_len & 0xFF) as u8);
+    out.push(0x00);
+    out.push(0x00);
+    out.push(((ext_sni_len >> 8) & 0xFF) as u8);
+    out.push((ext_sni_len & 0xFF) as u8);
+    out.push(((sni_list_len >> 8) & 0xFF) as u8);
+    out.push((sni_list_len & 0xFF) as u8);
+    out.push(0x00);
+    out.push(((sni.len >> 8) & 0xFF) as u8);
+    out.push((sni.len & 0xFF) as u8);
+    out.append(sni);
+    if pad_len > 0 {
+        out.push(0x00);
+        out.push(0x15);
+        out.push(((pad_len >> 8) & 0xFF) as u8);
+        out.push((pad_len & 0xFF) as u8);
+        for _ in pad_len { out.push(0x00); }
+    }
+}
+
+fn push_test_tls_record(frag: const u8[:], out: u8[>..]&) {
+    out.push(0x16);
+    out.push(0x03);
+    out.push(0x01);
+    out.push(((frag.len >> 8) & 0xFF) as u8);
+    out.push((frag.len & 0xFF) as u8);
+    out.append(frag);
+}
+
+fn test_trusted_proxy_and_client_hello_reasm() {
+    var empty_tp: u8[..64][..4] = [];
+    assert(!dataplane_internal::is_trusted_proxy_peer(empty_tp[..], "127.0.0.1"));
+    var tp: u8[..64][..4] = [];
+    assert(tp.try_push("127.0.0.1/32"));
+    assert(tp.try_push("::1/128"));
+    assert(dataplane_internal::is_trusted_proxy_peer(tp[..], "127.0.0.1"));
+    assert(!dataplane_internal::is_trusted_proxy_peer(tp[..], "127.0.0.2"));
+    assert(dataplane_internal::is_trusted_proxy_peer(tp[..], "::1"));
+    assert(dataplane_internal::is_trusted_proxy_peer(tp[..], "::ffff:127.0.0.1"));
+    assert(!dataplane_internal::is_trusted_proxy_peer(tp[..], "2001:db8::1"));
+
+    var ch: u8[>..] = [];
+    build_test_ch_msg("pass.example.com", 0, ch);
+    let mid = ch.len / 2;
+    var split_wire: u8[>..] = [];
+    push_test_tls_record(ch[..mid], split_wire);
+    push_test_tls_record(ch[mid..], split_wire);
+    var reasm:   u8[8192]  = [0; 8192];
+    var sni_out: u8[..255] = [];
+    let ok1, more1 = dataplane::peek_client_hello_sni_into(split_wire[..], sni_out, reasm[..]);
+    assert(ok1 && !more1 && sni_out[..] == "pass.example.com");
+
+    // Truncated multi-record ClientHello requests more bytes.
+    let ok_t, more_t = dataplane::peek_client_hello_sni_into(split_wire[..(mid + 5)], sni_out, reasm[..]);
+    assert(!ok_t && more_t);
+
+    // ClientHello > 4 KiB (5000+ bytes with RFC 7685 padding) parses cleanly.
+    build_test_ch_msg("big.example.com", 4950, ch);
+    var big_wire: u8[>..] = [];
+    push_test_tls_record(ch[..], big_wire);
+    assert(big_wire.len > 4096);
+    let ok2, more2 = dataplane::peek_client_hello_sni_into(big_wire[..], sni_out, reasm[..]);
+    assert(ok2 && !more2 && sni_out[..] == "big.example.com");
+
+    let drain_slot = dataplane::ConnSlot {
+        in_use:            true,
+        stage:             dataplane::ConnStage.RelayBody,
+        upstream_fd:       -1,
+        req_body_draining: true,
+        ..
+    };
+    assert(dataplane_internal::evict_tier_for_slot(drain_slot) == 6);
+}
+
 fn main() {
     test_proxy_v2_roundtrip_and_errors();
     test_large_http1_limits_spill();
@@ -378,5 +474,6 @@ fn main() {
     test_config_40_sni_and_speedup_knobs();
     test_pq_hybrid_config_and_snapshot();
     test_pq_hybrid_dataplane_endpoints();
+    test_trusted_proxy_and_client_hello_reasm();
     print("SPEEDUP_FEATURES_OK\n");
 }

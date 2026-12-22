@@ -631,7 +631,8 @@ def main() -> int:
             raw_cfg["listeners"].append({
                 "name": "https-ppv2", "bind_host": "127.0.0.1", "bind_port": 18445, "protocol": "https",
                 "tls": {"cert_file": str(CERTS / "dev.example.com.crt"), "key_file": str(CERTS / "dev.example.com.key")},
-                "accept_proxy_protocol_v2": True, "strict_sni_host": True, "acme_enabled": False,
+                "accept_proxy_protocol_v2": True, "trusted_proxies": ["127.0.0.1/32", "::1/128"],
+                "strict_sni_host": True, "acme_enabled": False,
                 "enable_h2": False, "enable_h3": False, "alpn_protocols": ["http/1.1"],
             })
             raw_cfg["sni_passthrough"] = [{

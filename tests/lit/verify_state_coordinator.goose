@@ -6,7 +6,7 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v0.9.9";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -1341,6 +1341,64 @@ fn test_dns_discovery_hostname_guard() {
     assert(st.pools[0].cluster.targets[0].host[..] == "10.7.0.2");
 }
 
+fn test_passive_fail_recovery_and_outlier_guard() {
+    var js: u8[>..] = [];
+    js.append("{\"listeners\":[{\"name\":\"http-in\",\"bind_host\":\"127.0.0.1\",");
+    js.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
+    js.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    js.append("\"pools\":[{\"name\":\"p-plain\",\"max_fails\":3,\"health_check\":{\"enabled\":false},");
+    js.append("\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":18081}]},");
+    js.append("{\"name\":\"p-out\",\"max_fails\":3,\"health_check\":{\"enabled\":false},");
+    js.append("\"outlier_detection\":{\"enabled\":true,\"consecutive_5xx\":3},");
+    js.append("\"targets\":[{\"id\":\"t2\",\"host\":\"127.0.0.1\",\"port\":18082}]}],");
+    js.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p-plain\"}]}");
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(js[..], cfg) && config::validate_config(cfg));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 9000, st));
+
+    let fail_out = state::TelemetryBatch {
+        worker_id: 0, pool_idx: 1, target_idx: 0, passive_failure: true, ..
+    };
+    for _ in 3 {
+        state::apply_telemetry_batch(st, fail_out, 9001);
+    }
+    assert(st.pools[1].cluster.targets[0].is_healthy);
+
+    let fail_plain = state::TelemetryBatch {
+        worker_id: 0, pool_idx: 0, target_idx: 0, passive_failure: true, ..
+    };
+    for _ in 3 {
+        state::apply_telemetry_batch(st, fail_plain, 9002);
+    }
+    assert(!st.pools[0].cluster.targets[0].is_healthy);
+    assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Down);
+    assert(st.pools[0].cluster.targets[0].ejected_until_ms == 0);
+
+    // First tick arms the 10s passive recovery window; remains Down until 11000ms.
+    assert(!state::step_coordinator_health(st, 1000));
+    assert(st.pools[0].cluster.targets[0].ejected_until_ms == 11000);
+    assert(!state::step_coordinator_health(st, 10999));
+    assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Down);
+
+    // At 11000ms transitions Down -> Probing and bumps config_version.
+    let ver_before = st.config_version;
+    assert(state::step_coordinator_health(st, 11000));
+    assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Probing);
+    assert(st.config_version == ver_before + 1);
+
+    // A 2xx telemetry delta while Probing promotes target back to Up.
+    let ok_batch = state::TelemetryBatch {
+        worker_id: 0, pool_idx: 0, target_idx: 0, status_2xx_delta: 1, ..
+    };
+    state::apply_telemetry_batch(st, ok_batch, 9012);
+    assert(st.pools[0].cluster.targets[0].is_healthy);
+    assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Up);
+    assert(st.config_version == ver_before + 2);
+}
+
 fn main() {
     test_spsc_framed_messaging();
     test_spsc_slab_pool_discard_and_capacity();
@@ -1351,5 +1409,6 @@ fn main() {
     test_access_log_filtering_and_ndjson();
     test_dns_discovery_sync();
     test_dns_discovery_hostname_guard();
+    test_passive_fail_recovery_and_outlier_guard();
     print("EDGE_STATE_OK\n");
 }

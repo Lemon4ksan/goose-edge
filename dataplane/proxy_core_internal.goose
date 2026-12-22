@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import router.router;
 import state.state;
@@ -280,8 +280,9 @@ inline fn has_selectable_target_masked(
     };
     for &t, i in cluster.targets {
         let bit = core::shl_sat_u64(1, i as u32) as u16;
+        let routable = t.is_healthy || t.health_state == proxy::UpstreamHealthState.Probing;
         let ejected = t.ejected_until_ms > 0 && eff_ms < t.ejected_until_ms;
-        if (tried_mask & bit) == 0 && t.is_healthy && !t.draining && !ejected &&
+        if (tried_mask & bit) == 0 && routable && !t.draining && !ejected &&
             (worker_cap <= 0 || t.active_conns < worker_cap) {
             return true;
         }
@@ -304,7 +305,7 @@ fn select_masked_cluster_target(
     };
     var masked: u16 = 0;
     for &t, i in cluster.targets {
-        if t.ejected_until_ms > 0 && eff_ms >= t.ejected_until_ms {
+        if t.is_healthy && t.ejected_until_ms > 0 && eff_ms >= t.ejected_until_ms {
             t.ejected_until_ms = 0;
         }
         let bit = core::shl_sat_u64(1, i as u32) as u16;

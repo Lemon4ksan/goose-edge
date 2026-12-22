@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
 
 namespace core = wing_core;
@@ -380,6 +380,29 @@ inline fn parse_listener_tls_member(
     return false;
 }
 
+// Parses a `trusted_proxies` JSON array of IP/CIDR strings into `l.trusted_proxies`.
+//
+// Example:
+//   r = `["127.0.0.1/32", "::1"]`
+//   returns: had_err = false, l.trusted_proxies.len = 2
+inline fn parse_trusted_proxies_arr(
+    r:       json::Reader&,
+    l:       config::ListenerConfig&,
+    had_err: bool&,
+) {
+    guard json::peek(r) == '[' else {
+        json::skip(r);
+        had_err = true;
+        return;
+    }
+    l.trusted_proxies.clear();
+    json::each_element(r) {
+        var entry: u8[..64] = [];
+        read_json_str(r, entry, had_err);
+        if entry.len == 0 || !l.trusted_proxies.try_push(entry) { had_err = true; }
+    };
+}
+
 // Parses a single listener JSON object member `key` into `out.listeners[l_idx]`.
 //
 // Example:
@@ -425,6 +448,8 @@ inline fn parse_listener_member(
         l.proxy_protocol_v2 = read_json_bool_val(r, had_err);
     } else if key == "accept_proxy_protocol_v2" {
         l.accept_proxy_protocol_v2 = read_json_bool_val(r, had_err);
+    } else if key == "trusted_proxies" {
+        parse_trusted_proxies_arr(r, l, had_err);
     } else {
         json::skip(r);
     }

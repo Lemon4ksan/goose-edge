@@ -4,7 +4,7 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import .types;
 
@@ -318,6 +318,31 @@ fn step_due_tcp_health_probes(pool: state::CoordinatorPool&, now_ms: u64) -> i32
         executed += 1;
     }
     return executed;
+}
+
+const PASSIVE_FAIL_RECOVERY_MS: i64 = 10000;
+
+fn step_passive_target_recovery(pool: state::CoordinatorPool&, now_ms: u64) -> bool {
+    let eff_ms = max(1, now_ms as! i64);
+    let eject_until = core::add_sat_i64(eff_ms, PASSIVE_FAIL_RECOVERY_MS);
+    var changed = false;
+    for ti in pool.cluster.targets.len {
+        guard ti < pool.cluster.targets.len else { break; }
+        let tgt .= pool.cluster.targets[ti];
+        if tgt.is_healthy || tgt.health_state != proxy::UpstreamHealthState.Down {
+            continue;
+        }
+        if tgt.ejected_until_ms <= 0 {
+            tgt.ejected_until_ms = eject_until;
+            continue;
+        }
+        if eff_ms >= tgt.ejected_until_ms && proxy::set_upstream_probing(pool.cluster, ti as i32) {
+            tgt.ejected_until_ms = 0;
+            tgt.fails = 0;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 fn step_single_pool_health(pool: state::CoordinatorPool&, now_ms: u64) -> bool {

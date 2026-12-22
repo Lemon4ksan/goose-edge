@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import config.config;
 import state.state;
 import .types;
@@ -682,6 +682,108 @@ inline fn is_valid_proxy_v2_fam_proto(fam: u8, proto: u8) -> bool {
     return valid_fam && valid_proto;
 }
 
+// Parses the extensions block out of a reassembled ClientHello handshake message (`type=1 || u24 len || body`).
+//
+// Example:
+//   ch_msg = <ClientHello handshake message bytes>
+//   returns: (extensions_bytes, true)
+fn parse_client_hello_msg_extensions(ch_msg: const u8[:]) -> const u8[:], bool {
+    var rec_c = core::cursor_from(ch_msg);
+    let hs_type, ok_t = rec_c.read_u8();
+    let hs_len_u, ok_l = rec_c.read_u24();
+    let hs_len = hs_len_u as i64;
+    guard ok_t && ok_l && hs_type == TLS_HANDSHAKE_CH && hs_len <= rec_c.buf.len else {
+        return ch_msg[..0], false;
+    }
+    var ch = core::cursor_from(rec_c.buf[..hs_len]);
+    let _, ok_ver = ch.read_u16();
+    let _, ok_rnd = ch.read_bytes(32);
+    let sid, ok_sid = ch.read_u8_prefixed();
+    let cs, ok_cs = ch.read_u16_prefixed();
+    let comp, ok_comp = ch.read_u8_prefixed();
+    guard ok_ver && ok_rnd && ok_sid && sid.len <= 32 &&
+        ok_cs && cs.len >= 2 && (cs.len & 1) == 0 && ok_comp && comp.len >= 1 else {
+        return ch_msg[..0], false;
+    }
+    if ch.buf.len == 0 {
+        return ch_msg[..0], true;
+    }
+    let exts, ok_ext = ch.read_u16_prefixed();
+    guard ok_ext && ch.buf.len == 0 else { return ch_msg[..0], false; }
+    return exts, true;
+}
+
+// Locates TLS ClientHello extensions across one or more consecutive Handshake (0x16) records,
+// copying fragmented records into `reasm` only when `hs_len` spans multiple TLS records.
+//
+// Example:
+//   raw = <ClientHello fragmented across 2 TLS records>
+//   returns: (extensions_bytes, true, false)
+fn locate_client_hello_extensions_reasm(
+    raw:   const u8[:],
+    reasm: u8[:],
+) -> const u8[:], bool, bool {
+    guard raw.len >= TLS_RECORD_HDR_LEN else { return raw[..0], false, true; }
+    let ok_hdr = raw[0] == TLS_CONTENT_HANDSHAKE && raw[1] == 0x03 && raw[2] <= 0x04;
+    guard ok_hdr else { return raw[..0], false, false; }
+    let first_len = core::read_be_u16(raw, 3) as i64;
+    guard first_len >= 1 && first_len <= TLS_MAX_PLAINTEXT_REC else { return raw[..0], false, false; }
+    if raw.len > TLS_RECORD_HDR_LEN && raw[TLS_RECORD_HDR_LEN] != TLS_HANDSHAKE_CH {
+        return raw[..0], false, false;
+    }
+    if raw.len < TLS_RECORD_HDR_LEN + first_len { return raw[..0], false, true; }
+    if first_len >= 4 {
+        let hs_len = core::read_be_u24(raw, TLS_RECORD_HDR_LEN + 1) as i64;
+        guard hs_len >= 4 && 4 + hs_len <= reasm.len else { return raw[..0], false, false; }
+        if 4 + hs_len <= first_len {
+            let msg = raw[TLS_RECORD_HDR_LEN..(TLS_RECORD_HDR_LEN + first_len)];
+            let exts, ok = parse_client_hello_msg_extensions(msg);
+            return exts, ok, false;
+        }
+    }
+    var off:    i64 = 0;
+    var acc:    i64 = 0;
+    var target: i64 = -1;
+    for _ in 64 {
+        if off < 0 || off >= raw.len {
+            return raw[..0], false, true;
+        }
+        let rem = raw[off..];
+        guard rem.len >= TLS_RECORD_HDR_LEN else { return raw[..0], false, true; }
+        let ok_rec = rem[0] == TLS_CONTENT_HANDSHAKE && rem[1] == 0x03 && rem[2] <= 0x04;
+        guard ok_rec else { return raw[..0], false, false; }
+        let rec_len = core::read_be_u16(rem, 3) as i64;
+        guard rec_len >= 1 && rec_len <= TLS_MAX_PLAINTEXT_REC else { return raw[..0], false, false; }
+        let rec_end = TLS_RECORD_HDR_LEN + rec_len;
+        guard rec_end <= rem.len else { return raw[..0], false, true; }
+        let copy_n = if target > 0 { min(rec_len, target - acc) } else { rec_len };
+        guard copy_n > 0 && acc >= 0 && acc <= reasm.len &&
+            copy_n <= reasm.len - acc && copy_n <= rem.len - TLS_RECORD_HDR_LEN else {
+            return raw[..0], false, false;
+        }
+        let acc_end = acc + copy_n;
+        let src_end = TLS_RECORD_HDR_LEN + copy_n;
+        guard acc_end >= acc && acc_end <= reasm.len &&
+            src_end >= TLS_RECORD_HDR_LEN && src_end <= rem.len else {
+            return raw[..0], false, false;
+        }
+        reasm[acc..acc_end].copy_from(rem[TLS_RECORD_HDR_LEN..src_end]);
+        acc = acc_end;
+        if target < 0 && acc >= 4 {
+            guard reasm.len >= 4 && reasm[0] == TLS_HANDSHAKE_CH else { return raw[..0], false, false; }
+            let hs_len = core::read_be_u24(reasm, 1) as i64;
+            target = 4 + hs_len;
+            guard hs_len >= 4 && target <= reasm.len else { return raw[..0], false, false; }
+        }
+        if target > 0 && target <= reasm.len && acc >= target {
+            let exts, ok = parse_client_hello_msg_extensions(reasm[..target]);
+            return exts, ok, false;
+        }
+        off += rec_end;
+    }
+    return raw[..0], false, false;
+}
+
 // Locates the TLS ClientHello extensions slice inside a raw TLS record without copying.
 // Returns `(exts_slice, ok, need_more)`.
 //
@@ -703,31 +805,10 @@ fn locate_client_hello_extensions(raw: const u8[:]) -> const u8[:], bool, bool {
         }
         return raw[..0], false, true;
     }
-
-    var rec_c = core::cursor_from(raw[TLS_RECORD_HDR_LEN..(TLS_RECORD_HDR_LEN + rec_len)]);
-    let hs_type, ok_t = rec_c.read_u8();
-    let hs_len_u, ok_l = rec_c.read_u24();
-    let hs_len = hs_len_u as i64;
-    guard ok_t && ok_l && hs_type == TLS_HANDSHAKE_CH && hs_len <= rec_c.buf.len else {
-        return raw[..0], false, false;
-    }
-
-    var ch = core::cursor_from(rec_c.buf[..hs_len]);
-    let _, ok_ver = ch.read_u16();
-    let _, ok_rnd = ch.read_bytes(32);
-    let sid, ok_sid = ch.read_u8_prefixed();
-    let cs, ok_cs = ch.read_u16_prefixed();
-    let comp, ok_comp = ch.read_u8_prefixed();
-    guard ok_ver && ok_rnd && ok_sid && sid.len <= 32 &&
-        ok_cs && cs.len >= 2 && (cs.len & 1) == 0 && ok_comp && comp.len >= 1 else {
-        return raw[..0], false, false;
-    }
-    if ch.buf.len == 0 {
-        return raw[..0], true, false;
-    }
-    let exts, ok_ext = ch.read_u16_prefixed();
-    guard ok_ext && ch.buf.len == 0 else { return raw[..0], false, false; }
-    return exts, true, false;
+    let exts, ok = parse_client_hello_msg_extensions(
+        raw[TLS_RECORD_HDR_LEN..(TLS_RECORD_HDR_LEN + rec_len)],
+    );
+    return exts, ok, false;
 }
 
 // Extracts and validates the first RFC 6066 `host_name` (type 0) entry from an SNI extension body.

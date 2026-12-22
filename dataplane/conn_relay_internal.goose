@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -13,6 +13,7 @@ import .runtime_internal;
 import .conn_io_internal;
 import .conn_fsm;
 import .conn_upstream_internal;
+import .stream_shared_internal;
 import .h2_slot_internal;
 
 namespace core = wing_core;
@@ -108,8 +109,29 @@ fn abort_client_body_with_local_status(
     enter_closing_stage(slot, now_ns);
 }
 
+fn try_direct_fixed_tls_body(
+    w:     dataplane::WorkerRuntime&,
+    slot:  dataplane::ConnSlot&,
+    chunk: const u8[:],
+) -> i64, bool {
+    let wn, st = tls::tls_endpoint_write_app(slot.upstream_tls, chunk);
+    if wn > 0 {
+        slot.upstream_wrote_any = true;
+        slot.upstream_tls_wire_pending = true;
+        let _ = flush_stream_upstream_tls_tx(w, slot);
+        return wn, true;
+    }
+    let ok = st == tls::TlsBackendStatus.Ok ||
+        st == tls::TlsBackendStatus.WantWrite ||
+        st == tls::TlsBackendStatus.WantRead;
+    if !ok {
+        slot.upstream_write_closed = true;
+    }
+    return 0, ok;
+}
+
 // Streams fixed-length H1 request body bytes directly from `client_rx` to the upstream socket
-// or `upstream_tx`, bypassing `StreamRelayState.c2u` copies on 1 MiB POST uploads.
+// or TLS endpoint, bypassing `StreamRelayState.c2u` and `upstream_tx` copies on 1 MiB uploads.
 // Returns `1` (ok), `0` (not applicable), or `-1` (413 body too large).
 fn try_direct_fixed_client_body(
     w:     dataplane::WorkerRuntime&,
@@ -152,6 +174,18 @@ fn try_direct_fixed_client_body(
         } else {
             slot.upstream_write_closed = true;
             return 1;
+        }
+    } else if slot.has_upstream_tls && h1.upstream_tx.len == 0 &&
+        slot.upstream_fd >= 0 && !slot.upstream_write_closed {
+        let wn, ok_tls = try_direct_fixed_tls_body(w, slot, h1.client_rx[..take]);
+        guard ok_tls else { return 1; }
+        sent = wn;
+        if sent == 0 {
+            let copy_n = min(take, h1.upstream_tx.cap);
+            if copy_n > 0 && copy_n <= h1.client_rx.len &&
+                h1.upstream_tx.try_append(h1.client_rx[..copy_n]) {
+                sent = copy_n;
+            }
         }
     } else if !slot.upstream_write_closed {
         let space = h1.upstream_tx.cap - h1.upstream_tx.len;
@@ -774,9 +808,7 @@ fn step_early_resp_client_body_drain(
         }
         moved = true;
     }
-    if moved {
-        slot.deadline_ns = calc_relay_activity_deadline(snap, slot, now_ns);
-    }
+    // Defense(slow-drain): do not refresh deadline on trickled bytes after early origin response.
 }
 
 fn begin_or_complete_relay_done(
