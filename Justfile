@@ -26,35 +26,36 @@ check:
 [unix]
 test:
     mkdir -p build
-    goose build --offline -O0 --cc gcc tests/lit/verify_config.goose -o build/verify_config{{ ext }}
+    cc="${GOOSE_CC:-}"; if [ -z "$cc" ]; then if [ "${GOOSE_NO_CLUTCH:-0}" != "1" ] && command -v clutch >/dev/null 2>&1; then cc=clutch; else cc=gcc; fi; fi
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_config.goose -o build/verify_config{{ ext }}
     ./build/verify_config{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_router.goose -o build/verify_router{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_router.goose -o build/verify_router{{ ext }}
     ./build/verify_router{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_state_coordinator.goose -o build/verify_state_coordinator{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_state_coordinator.goose -o build/verify_state_coordinator{{ ext }}
     ./build/verify_state_coordinator{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_control_api.goose -o build/verify_control_api{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_control_api.goose -o build/verify_control_api{{ ext }}
     ./build/verify_control_api{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_proxy_core.goose -o build/verify_proxy_core{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_proxy_core.goose -o build/verify_proxy_core{{ ext }}
     ./build/verify_proxy_core{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_control_tls_live.goose -o build/verify_control_tls_live{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_control_tls_live.goose -o build/verify_control_tls_live{{ ext }}
     ./build/verify_control_tls_live{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_dataplane_live.goose -o build/verify_dataplane_live{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_dataplane_live.goose -o build/verify_dataplane_live{{ ext }}
     ./build/verify_dataplane_live{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_dataplane_h2_live.goose -o build/verify_dataplane_h2_live{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_dataplane_h2_live.goose -o build/verify_dataplane_h2_live{{ ext }}
     ./build/verify_dataplane_h2_live{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_dataplane_h3_live.goose -o build/verify_dataplane_h3_live{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_dataplane_h3_live.goose -o build/verify_dataplane_h3_live{{ ext }}
     ./build/verify_dataplane_h3_live{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_acme_mgr.goose -o build/verify_acme_mgr{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_acme_mgr.goose -o build/verify_acme_mgr{{ ext }}
     ./build/verify_acme_mgr{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_cluster_acme_and_node_id.goose -o build/verify_cluster_acme_and_node_id{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_cluster_acme_and_node_id.goose -o build/verify_cluster_acme_and_node_id{{ ext }}
     ./build/verify_cluster_acme_and_node_id{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_goose_edge_e2e.goose -o build/verify_goose_edge_e2e{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_goose_edge_e2e.goose -o build/verify_goose_edge_e2e{{ ext }}
     ./build/verify_goose_edge_e2e{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_tcp_stream_live.goose -o build/verify_tcp_stream_live{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_tcp_stream_live.goose -o build/verify_tcp_stream_live{{ ext }}
     ./build/verify_tcp_stream_live{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_speedup_features.goose -o build/verify_speedup_features{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_speedup_features.goose -o build/verify_speedup_features{{ ext }}
     ./build/verify_speedup_features{{ ext }}
-    goose build --offline -O0 --cc gcc tests/lit/verify_mtls_outlier_retry.goose -o build/verify_mtls_outlier_retry{{ ext }}
+    goose build --offline -O0 --cc "$cc" tests/lit/verify_mtls_outlier_retry.goose -o build/verify_mtls_outlier_retry{{ ext }}
     ./build/verify_mtls_outlier_retry{{ ext }}
 
 [windows]
@@ -66,7 +67,8 @@ test:
 [unix]
 build:
     mkdir -p build
-    goose build --offline -O2 --cc gcc cmd/goose-edge/main.goose -o build/goose-edge{{ ext }}
+    cc="${GOOSE_CC:-}"; if [ -z "$cc" ]; then if [ "${GOOSE_NO_CLUTCH:-0}" != "1" ] && command -v clutch >/dev/null 2>&1; then cc=clutch; else cc=gcc; fi; fi
+    goose build --offline -O2 --cc "$cc" cmd/goose-edge/main.goose -o build/goose-edge{{ ext }}
 
 [windows]
 build:
@@ -112,7 +114,8 @@ sloc-ratchet:
 # Run live RDTSC cycle correlation against .lit/sloc-map and .lit/sloc-baseline
 [unix]
 sloc-profile target="." benchtime="15":
-    goose-lit sloc "{{ target }}" --map .lit/sloc-map --run-profile --benchtime {{ benchtime }} --baseline .lit/sloc-baseline --check-packing
+    cc="${GOOSE_CC:-}"; if [ -z "$cc" ]; then if [ "${GOOSE_NO_CLUTCH:-0}" != "1" ] && command -v clutch >/dev/null 2>&1; then cc=clutch; else cc=gcc; fi; fi
+    goose-lit sloc "{{ target }}" --map .lit/sloc-map --run-profile --cc "$cc" --benchtime {{ benchtime }} --baseline .lit/sloc-baseline --check-packing
 
 [windows]
 sloc-profile target="." benchtime="15":
@@ -125,7 +128,8 @@ sloc-save:
 # Capture live RDTSC cycles and save full .lit/sloc-baseline
 [unix]
 sloc-save-profile benchtime="15":
-    goose-lit sloc . --map .lit/sloc-map --run-profile --benchtime {{ benchtime }} --check-packing --save-baseline .lit/sloc-baseline
+    cc="${GOOSE_CC:-}"; if [ -z "$cc" ]; then if [ "${GOOSE_NO_CLUTCH:-0}" != "1" ] && command -v clutch >/dev/null 2>&1; then cc=clutch; else cc=gcc; fi; fi
+    goose-lit sloc . --map .lit/sloc-map --run-profile --cc "$cc" --benchtime {{ benchtime }} --check-packing --save-baseline .lit/sloc-baseline
 
 [windows]
 sloc-save-profile benchtime="15":

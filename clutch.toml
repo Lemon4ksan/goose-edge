@@ -1,0 +1,25 @@
+# Optional modular C-backend configuration for goose-edge (clutch 0.1.0).
+# Automatically loaded by clutch when present on PATH (set GOOSE_NO_CLUTCH=1 to bypass).
+
+[build]
+max_shard_mb = 4
+coalesce_kb = 96
+jobs = 0          # 0 = auto (capped dynamically by CPU count and free RAM)
+lto = "none"      # "none" or "thin" (requires clang/mingw-clang/clang-cl + lld)
+keep_shards = false
+
+[toolchain]
+cc = "auto"       # "auto" selects mingw-clang on Windows, gcc/clang on Unix
+cc_flags = []
+ld_flags = []
+
+[profile.dev]
+"*" = { opt = "O0", debug = true }
+"wing_core*" = { opt = "O2" }
+"wing_rfc*" = { opt = "O2" }
+"*internal*" = { opt = "O2" }
+"crypto*" = { opt = "O2" }
+
+[profile.asan]
+"*" = { opt = "O1" }
+"wing_*" = { opt = "O0", debug = true, sanitize = ["address", "undefined"] }
