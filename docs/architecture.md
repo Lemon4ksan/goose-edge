@@ -53,6 +53,11 @@ worker over SPSC.
 11. `Closing` flushes the final client bytes, lingers for orderly shutdown, and frees
     all buffers and pool references.
 
+H1/H2/H3 upstream exchanges share pooled-socket attach, non-blocking TCP dial, and TLS
+endpoint/buffer setup from `dataplane/upstream_lifecycle_internal.goose`. L4 tunnel
+entry, TCP target selection, tunnel relay step, EOF shutdown, and closing hooks live in
+`dataplane/tunnel_internal.goose`.
+
 HTTP/2 connections enter `H2Multiplex` after TLS or plaintext preface handling and use
 `WorkerRuntime.h2_streams` for per-stream upstream exchanges. HTTP/3 connections use
 `WorkerRuntime.h3_conns` and `WorkerRuntime.h3_streams` over UDP/QUIC.

@@ -20,23 +20,24 @@ Completed:
   changes; health-only updates skip remap/TLS/limiter rebuild.
 - Stage 4: shared `ExchangeFailureKind`, `ExchangeRetryState`, target SNI helper, and
   `PollPlan` contracts in `exchange_internal.goose`; applied to H1/H2/H3 poll
-  interest and retry decisions, alongside existing `stream_shared_internal` dial/TLS
-  helpers for H2/H3.
+  interest and retry decisions. Shared pooled-socket, TCP dial, and TLS attach
+  lifecycle helpers live in `upstream_lifecycle_internal.goose` and are used by both
+  H1 and the generic H2/H3 stream layer.
 - Stage 5: dedicated `tunnel_buf_internal.goose` buffer pool helpers, 16 KiB tunnel
-  buffers, and `tunnel_internal.goose` entry state machine for TCP/SNI passthrough.
-  Tunnel buffer helpers are separated from HTTP/1.
+  buffers, and `tunnel_internal.goose` owning TCP accept/target selection, SNI
+  passthrough entry, tunnel relay step, EOF shutdown, and closing hooks. Generic relay
+  drain helpers moved to `relay_io_internal.goose`; HTTP/1 relay no longer branches on
+  `is_tcp_stream`.
 - Stage 6: split buffer pools out of `runtime_internal.goose` into
-  `runtime_buffers_internal.goose`; added focused `verify_architecture_contracts`
-  suite and kept architecture tests for topology/health versions, diagnostics,
-  exchange taxonomy, PollPlan, tunnel buffers, and last-live-target guard.
+  `runtime_buffers_internal.goose`; split architecture contracts out of
+  `verify_speedup_features` into `verify_architecture_contracts` and registered it in
+  `just test` and CI. Kept tests for topology/health versions, diagnostics, exchange
+  taxonomy, PollPlan, tunnel buffers, and last-live-target guard.
 
 Remaining follow-ups:
 
-- Move the remaining HTTP/1 connection-specific dial/TLS helpers under the same
-  exchange-lifecycle abstraction as H2/H3.
-- Move the tunnel relay step and closing hooks into `tunnel_internal.goose` and remove
-  remaining `is_tcp_stream` branches from HTTP/1 relay code.
-- Continue splitting large files and LIT suites per subsystem.
+- Further split `runtime_internal.goose` and large protocol LIT suites by subsystem as
+  the runtime grows; the architecture gates and baselines stay current per stage.
 
 ## Gates for every stage
 

@@ -57,9 +57,13 @@ Runtime and types:
   client-certificate buffer pools.
 - `exchange_internal.goose`: `ExchangeFailureKind`, `ExchangeRetryState`, shared target
   SNI helper, exchange status/code mapping, `PollPlan` readiness contract.
+- `upstream_lifecycle_internal.goose`: shared pooled-socket attach, non-blocking TCP dial,
+  and upstream TLS endpoint/buffer setup for H1, H2, and H3.
+- `relay_io_internal.goose`: generic relay-buffer drain helpers shared by HTTP/1 relay
+  and L4 tunnel stages.
 - `tunnel_buf_internal.goose`: dedicated L4 tunnel buffer allocation, reuse, and release.
-- `tunnel_internal.goose`: L4 tunnel entry state machine for TCP streams and SNI
-  passthrough.
+- `tunnel_internal.goose`: L4 tunnel state machine for TCP stream accept/target
+  selection, SNI passthrough entry, tunnel relay step, EOF shutdown, and closing hooks.
 - `worker.goose`: worker init/close, snapshot reconcile, accept path, event loop step.
 - `worker_internal.goose`: epoll dispatch, deadline sweep, ready queues, snapshot
   active-connection sync.
@@ -72,9 +76,9 @@ Connection runtime:
 - `conn_io_internal.goose`: HTTP/1 wire serialization, plain/TLS receive and send pumps,
   TLS context creation and signature reconcile.
 - `conn_upstream_internal.goose`: HTTP/1 dial, upstream TLS handshake, request head
-  forwarding, upstream response head handling, L4 tunnel entry.
+  forwarding, upstream response head handling.
 - `conn_relay_internal.goose`: stage dispatch, HTTP/1 body relay, early-response drain,
-  WebSocket and L4 tunnel relay, deadline handling.
+  WebSocket relay, deadline handling.
 - `http1_frontend.goose`, `http1_parse_internal.goose`: HTTP/1 request frontend and
   parser entry points.
 - `proxy_core.goose`, `proxy_core_internal.goose`: request evaluation, routing, header

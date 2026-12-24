@@ -293,7 +293,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.lit == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -312,7 +312,7 @@ jobs:
           goose check --offline cmd/goose-edge/main.goose
           goose check --offline bench/edge_hotpath_bench.goose
 
-      - name: Build and run all 14 LIT suites
+      - name: Build and run all 16 LIT suites
         run: |
           mkdir -p build
           for t in \
@@ -330,7 +330,8 @@ jobs:
             verify_goose_edge_e2e \
             verify_tcp_stream_live \
             verify_speedup_features \
-            verify_mtls_outlier_retry; do
+            verify_mtls_outlier_retry \
+            verify_architecture_contracts; do
             echo "=== Building and running tests/lit/${t}.goose ==="
             goose build --offline -O0 --cc gcc "tests/lit/${t}.goose" -o "build/${t}"
             "./build/${t}"
