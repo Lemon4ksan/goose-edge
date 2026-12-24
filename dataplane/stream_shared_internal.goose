@@ -13,6 +13,7 @@ import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
 import .h2_slab_internal;
+import .upstream_lifecycle_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;
@@ -311,19 +312,15 @@ fn finish_stream_tcp_connect_common<S>(
 ) -> bool {
     stream.upstream_writable = false;
     stream.upstream_use_tls = target.use_tls;
-    let eff_ms = if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS };
-    stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, eff_ms);
+    stream.deadline_ns = dataplane_internal::calc_deadline_ns(
+        now_ns, dataplane_internal::upstream_effective_write_ms(write_ms),
+    );
     if target.use_tls {
-        let ep, ok_tls = dataplane_internal::open_client_tls_for_target(w, target);
-        guard ok_tls else { return false; }
-        let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
-        if !ok_tb {
-            tls::tls_endpoint_close(ep);
-            return false;
-        }
+        let tls_attach = dataplane_internal::upstream_open_tls_attach(w, target);
+        guard tls_attach.ok else { return false; }
         stream.has_upstream_tls = true;
-        stream.upstream_tls = ep;
-        stream.upstream_tls_buf_idx = tbi;
+        stream.upstream_tls = tls_attach.endpoint;
+        stream.upstream_tls_buf_idx = tls_attach.buf_idx;
         stream.upstream_tls_wire_pending = false;
         stream.stage = dataplane::H2StreamStage.UpstreamTlsHandshake;
     } else {
@@ -355,23 +352,16 @@ fn begin_fresh_stream_dial_common<S>(
     let conn_ms = dataplane_internal::resolve_pool_timeout_ms(
         snap, stream, dataplane::PoolTimeoutKind.Connect,
     );
-    let pooled_fd, pooled_cid, pool_hit = dataplane_internal::try_acquire_pooled_upstream(
-        w, target, owner_kind, owner_idx, now_ns,
-    );
-    if pool_hit {
-        if dataplane_internal::attach_pooled_upstream_to_slot(w, stream, pooled_fd, pooled_cid) {
-            stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
-            stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, write_ms);
-            return StreamDialOutcome.PoolHit;
-        }
+    if dataplane_internal::upstream_try_attach_pooled(
+        w, stream, target, owner_kind, owner_idx, write_ms, now_ns,
+    ) {
+        stream.stage = dataplane::H2StreamStage.SendUpstreamHead;
+        return StreamDialOutcome.PoolHit;
     }
-    var cstate: i32 = 0;
-    let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
+    let fd, cstate = dataplane_internal::upstream_begin_tcp_connect(target);
     if fd <= 0 || cstate < 0 {
         return StreamDialOutcome.ConnectFail;
     }
-    let _ = net::tcp_set_nonblocking(fd, true);
-    let _ = net::tcp_set_nodelay(fd, true);
     stream.upstream_fd = fd;
     stream.upstream_pool_conn_id = -1;
     stream.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, conn_ms);

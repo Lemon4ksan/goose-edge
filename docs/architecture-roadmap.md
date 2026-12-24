@@ -5,57 +5,39 @@ large files and keeps duplicate health state in workers and the coordinator. The
 is a codebase where each state has one owner, each protocol has its own narrow state
 machine, and every contract is documented and tested.
 
-## Stage 1: Contracts and documentation
+## Stage status
 
-- `docs/architecture.md` and `docs/module-map.md` are the reference.
-- `scripts/lint_architecture.py` enforces package dependency direction and namespace
-  placement.
-- Keep behavior unchanged.
+Completed:
 
-## Stage 2: Config and snapshot consolidation
+- Stage 1: architecture and module-map documents plus `scripts/lint_architecture.py`.
+- Stage 2: config parsing and validation split by section: primitives, listeners,
+  control/ACME, pools, routes/runtime; validation split into core helpers, listeners,
+  control/ACME, pools, routes/runtime. Added `ConfigError` and
+  `validate_config_detailed` with field paths and CLI error detail. Snapshot wire
+  format is versioned (`SNAPSHOT_FORMAT_VERSION = 5`) and round-trip tested.
+- Stage 3: `topology_version` and `health_version` are encoded in snapshots;
+  coordinator bumps them by change kind; worker full reconcile is gated on topology
+  changes; health-only updates skip remap/TLS/limiter rebuild.
+- Stage 4: shared `ExchangeFailureKind`, `ExchangeRetryState`, target SNI helper, and
+  `PollPlan` contracts in `exchange_internal.goose`; applied to H1/H2/H3 poll
+  interest and retry decisions. Shared pooled-socket, TCP dial, and TLS attach
+  lifecycle helpers live in `upstream_lifecycle_internal.goose` and are used by both
+  H1 and the generic H2/H3 stream layer.
+- Stage 5: dedicated `tunnel_buf_internal.goose` buffer pool helpers, 16 KiB tunnel
+  buffers, and `tunnel_internal.goose` owning TCP accept/target selection, SNI
+  passthrough entry, tunnel relay step, EOF shutdown, and closing hooks. Generic relay
+  drain helpers moved to `relay_io_internal.goose`; HTTP/1 relay no longer branches on
+  `is_tcp_stream`.
+- Stage 6: split buffer pools out of `runtime_internal.goose` into
+  `runtime_buffers_internal.goose`; split architecture contracts out of
+  `verify_speedup_features` into `verify_architecture_contracts` and registered it in
+  `just test` and CI. Kept tests for topology/health versions, diagnostics, exchange
+  taxonomy, PollPlan, tunnel buffers, and last-live-target guard.
 
-- Split config parsing and validation by section: listeners, pools, routes, runtime,
-  control, ACME.
-- Return structured validation errors with field paths.
-- Keep snapshot wire codec next to snapshot types with an explicit format version and
-  round-trip tests.
-- One schema definition per field, no duplicate defaults or checks between config and
-  dataplane startup.
+Remaining follow-ups:
 
-## Stage 3: Split topology and runtime health
-
-- Add separate topology and health versions to snapshots.
-- Make the coordinator the only owner of health, ejection, and weights.
-- Workers receive a compact health view and report outcomes only.
-- Health changes must not rebuild TLS contexts, remap connection slots, or reset
-  outlier state.
-- Preserve retry budget as a worker-local limiter or move it to the coordinator, but
-  keep one owner.
-
-## Stage 4: Shared upstream lifecycle and readiness contract
-
-- Extract protocol-neutral upstream lifecycle helpers: dial, TLS client, retry
-  decision, timeout policy, failure classification, telemetry.
-- Move connection readiness into one documented `PollPlan` contract.
-- Apply to H1, then H2, then H3. Remove duplicate local-work logic.
-- Add regression tests for early-response drain, H2 plain-TCP EAGAIN spill, and TLS
-  spill ordering.
-
-## Stage 5: Separate L4 tunnel engine
-
-- Give TCP streams and SNI passthrough their own slot state and 16 KiB buffers.
-- Remove `is_tcp_stream` branches from HTTP/1 relay and upstream code.
-- Test memory per 1000 connections, half-close behavior, PROXY v2 forwarding, and
-  config validation for missing `tcp_pool`.
-
-## Stage 6: Grouping, cleanup, and tests
-
-- Move protocol files into subpackages if Goose import rules allow, otherwise keep the
-  documented prefix groups and enforce them with lint.
-- Remove dead helpers, duplicate structs, and unused fields.
-- Split large LIT suites by subsystem and add focused tests for each documented
-  contract.
-- Document limits and failure statuses in README and `config.example.json`.
+- Further split `runtime_internal.goose` and large protocol LIT suites by subsystem as
+  the runtime grows; the architecture gates and baselines stay current per stage.
 
 ## Gates for every stage
 

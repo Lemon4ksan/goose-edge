@@ -13,6 +13,7 @@ import .runtime_types;
 import .runtime_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace http3 = wing_http3;
@@ -97,10 +98,12 @@ fn h3_handshake_poll_interest(
     );
     let want_rd = !stream.upstream_eof &&
         (!stream.has_upstream_tls || dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx));
-    if want_rd && want_wr { return core::PollInterest.ReadWrite; }
-    if want_wr { return core::PollInterest.Write; }
-    if want_rd { return core::PollInterest.Read; }
-    return core::PollInterest.None;
+    return dataplane_internal::poll_interest_from_plan(dataplane_internal::PollPlan {
+        want_read:   want_rd,
+        want_write:  want_wr,
+        local_work:  false,
+        deadline_ns: stream.deadline_ns,
+    });
 }
 
 fn h3_relay_poll_interest(
@@ -109,10 +112,12 @@ fn h3_relay_poll_interest(
 ) -> core::PollInterest {
     let want_rd = h3_stream_wants_upstream_read(w, stream);
     let want_wr = h3_stream_wants_upstream_write(w, stream);
-    if want_rd && want_wr { return core::PollInterest.ReadWrite; }
-    if want_wr { return core::PollInterest.Write; }
-    if want_rd { return core::PollInterest.Read; }
-    return core::PollInterest.None;
+    return dataplane_internal::poll_interest_from_plan(dataplane_internal::PollPlan {
+        want_read:   want_rd,
+        want_write:  want_wr,
+        local_work:  false,
+        deadline_ns: stream.deadline_ns,
+    });
 }
 
 fn h3_desired_stream_upstream_interest(

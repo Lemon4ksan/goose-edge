@@ -17,6 +17,7 @@ import .stream_shared_internal;
 import .h2_slot_internal;
 import .h2_upstream_internal;
 import .h2_relay_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;
@@ -634,10 +635,12 @@ fn h2_stream_poll_interest(
     let want_read = !stream.upstream_eof && !tx_pressured &&
         (stream.stage == dataplane::H2StreamStage.UpstreamTlsHandshake ||
          (stream.stage == dataplane::H2StreamStage.RelayBody && rx_room));
-    if want_read && want_write { return core::PollInterest.ReadWrite; }
-    if want_read { return core::PollInterest.Read; }
-    if want_write { return core::PollInterest.Write; }
-    return core::PollInterest.None;
+    return dataplane_internal::poll_interest_from_plan(dataplane_internal::PollPlan {
+        want_read:   want_read,
+        want_write:  want_write,
+        local_work:  false,
+        deadline_ns: stream.deadline_ns,
+    });
 }
 
 fn sync_h2_stream_upstream_poll(

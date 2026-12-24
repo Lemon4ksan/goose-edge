@@ -15,8 +15,12 @@ import .proxy_core_internal;
 import .proxy_core;
 import .runtime_types;
 import .runtime_internal;
+import .tunnel_buf_internal;
+import .tunnel_internal;
+import .exchange_internal;
 import .conn_io_internal;
 import .conn_fsm;
+import .upstream_lifecycle_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;
@@ -247,56 +251,6 @@ fn step_stage_read_proxy_v2(
         enter_closing_stage(slot, now_ns);
         return;
     }
-}
-
-fn enter_sni_passthrough_tunnel(
-    w:      dataplane::WorkerRuntime&,
-    snap:   const state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
-    route:  const config::SniPassthroughRoute&,
-    now_ns: u64,
-) -> bool {
-    let li = slot.listener_idx as i64;
-    guard !snap.is_draining && li >= 0 && li < snap.listeners.len else { return false; }
-    let p_idx = state::find_snapshot_pool_index(snap, route.pool[..]);
-    let pi = p_idx as i64;
-    guard pi >= 0 && pi < snap.pools.len else { return false; }
-    let pool .= snap.pools[pi];
-    let now_ms = calc_eff_now_ms(now_ns);
-    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
-    guard ensure_conn_tunnel_buf(w, slot) else { return false; }
-    let tbi = slot.tunnel_buf_idx as i64;
-    let b4 = slot.head_4k_buf_idx as i64;
-    let b64 = slot.head_64k_buf_idx as i64;
-    guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
-    if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
-        drain_head_64k_spill_into_buf(w, slot, w.tunnel_bufs[tbi].client_rx);
-    } else if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len > 0 {
-        let src = w.head_4k_bufs[b4].data[..];
-        guard w.tunnel_bufs[tbi].client_rx.try_append(src) else { return false; }
-        free_head_4k_buf(w, slot.head_4k_buf_idx);
-    }
-    guard li < snap.listeners.len && pi < snap.pools.len && tbi < w.tunnel_bufs.len else { return false; }
-    slot.is_tcp_stream = true;
-    slot.send_proxy_v2 = route.proxy_protocol_v2;
-    slot.tcp_dst_port = snap.listeners[li].bind_port;
-    slot.pool_idx = p_idx;
-    slot.target_idx = -1;
-    slot.route_idx = -1;
-    slot.indices_orphaned = false;
-    let _ = slot.pool_name.try_set(snap.pools[pi].name[..]);
-    let _ = w.tunnel_bufs[tbi].req_head.method.try_set("TCP");
-    slot.upstream_keep_alive = false;
-    slot.client_keep_alive = false;
-    slot.allow_retry_connect = true;
-    slot.max_retries = 2;
-    slot.req_start_ns = now_ns;
-    retry_budget_record_request(w, snap, p_idx, now_ns);
-    let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, dataplane::PoolTimeoutKind.Connect);
-    slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
-    slot.stage = dataplane::ConnStage.ConnectUpstream;
-    return true;
 }
 
 fn handle_sni_peek_need_more(
@@ -966,165 +920,6 @@ fn step_stage_read_client_head(
     dispatch_forward_upstream(w, snap, dec, slot, now_ns);
 }
 
-fn init_tcp_stream_accept_slot(
-    w:            dataplane::WorkerRuntime&,
-    snap:         const state::RuntimeSnapshot&,
-    slot:         dataplane::ConnSlot&,
-    listener_idx: i32,
-    now_ns:       u64,
-) -> bool {
-    let li = listener_idx as i64;
-    guard !snap.is_draining && li >= 0 && li < snap.listeners.len else {
-        return false;
-    }
-    let lcfg .= snap.listeners[li];
-    let p_idx = state::find_snapshot_pool_index(snap, lcfg.tcp_pool[..]);
-    let pi = p_idx as i64;
-    guard pi >= 0 && pi < snap.pools.len else { return false; }
-    let pool .= snap.pools[pi];
-    let now_ms = calc_eff_now_ms(now_ns);
-    let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
-    guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
-    guard ensure_conn_tunnel_buf(w, slot) else { return false; }
-    let tbi = slot.tunnel_buf_idx as i64;
-    guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
-
-    slot.is_tcp_stream = true;
-    slot.send_proxy_v2 = lcfg.proxy_protocol_v2;
-    slot.tcp_dst_port = lcfg.bind_port;
-    slot.pool_idx = p_idx;
-    slot.target_idx = -1;
-    slot.route_idx = -1;
-    slot.indices_orphaned = false;
-    let _ = slot.pool_name.try_set(pool.name[..]);
-    let _ = w.tunnel_bufs[tbi].req_head.method.try_set("TCP");
-    slot.upstream_keep_alive = false;
-    slot.client_keep_alive = false;
-    slot.allow_retry_connect = true;
-    slot.max_retries = 2;
-    slot.req_start_ns = now_ns;
-    retry_budget_record_request(w, snap, p_idx, now_ns);
-    let c_ms = resolve_pool_timeout_ms_by_idx(snap, p_idx, false, dataplane::PoolTimeoutKind.Connect);
-    slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
-    slot.stage = dataplane::ConnStage.ConnectUpstream;
-    return true;
-}
-
-fn select_tcp_stream_target(
-    w:      dataplane::WorkerRuntime&,
-    snap:   state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
-    now_ns: u64,
-) -> bool {
-    let pi = slot.pool_idx as i64;
-    guard !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len else {
-        return false;
-    }
-    let pool_cfg .= snap.pools[pi];
-    let worker_cap = calc_worker_target_cap(pool_cfg.max_conns_per_target, snap.runtime.workers);
-    var hash_key: u8[..64] = [];
-    if pool_cfg.cluster.policy == proxy::LbPolicy.ConsistentHash {
-        let key_in: const u8[:] = if slot.client_ip.len > 0 { slot.client_ip[..] } else { "unknown" };
-        let _ = hash_key.try_set(key_in);
-    }
-    let now_ms = calc_eff_now_ms(now_ns);
-    let chosen, ok_sel = select_masked_cluster_target(
-        pool_cfg.cluster, slot.tried_target_mask, worker_cap, hash_key[..], now_ms,
-    );
-    let ti = chosen as i64;
-    guard ok_sel && ti >= 0 && ti < pool_cfg.cluster.targets.len &&
-        ti < pool_cfg.target_ids.len else {
-        return false;
-    }
-
-    slot.target_idx = chosen;
-    let tid .= pool_cfg.target_ids[ti];
-    let _ = slot.target_id.try_set(tid[..]);
-    slot.counted_target_active = true;
-    slot.tried_target_mask |= core::shl_sat_u64(1, chosen as u32) as u16;
-    if pi < dataplane::TARGET_INDEX_CAP && ti < dataplane::TARGET_INDEX_CAP {
-        let cur = w.target_active_conns[pi][ti];
-        let nxt = core::add_sat_i64(cur, 1) as i32;
-        w.target_active_conns[pi][ti] = nxt;
-        sync_pool_target_active_count(snap, slot.pool_idx, chosen, nxt);
-        emit_slot_telemetry(
-            w, slot.pool_idx, chosen, slot.req_start_ns, 0,
-            dataplane::TelemetryOutcomeFlag.Normal, nxt, now_ns,
-        );
-    }
-    return true;
-}
-
-fn enter_tcp_stream_tunnel(
-    w:      dataplane::WorkerRuntime&,
-    snap:   state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
-    now_ns: u64,
-) {
-    slot.upstream_keep_alive = false;
-    slot.client_keep_alive = false;
-    guard ensure_conn_tunnel_buf(w, slot) else {
-        close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
-        enter_closing_stage(slot, now_ns);
-        return;
-    }
-    let tbi = slot.tunnel_buf_idx as i64;
-    if slot.send_proxy_v2 {
-        guard tbi >= 0 && tbi < w.tunnel_bufs.len && dataplane::encode_proxy_protocol_v2(
-            slot.client_ip[..], slot.tcp_dst_port, w.tunnel_bufs[tbi].upstream_tx,
-        ) else {
-            emit_h1_slot_access_log(w, snap, slot, 502, "proxy_v2_overflow", now_ns);
-            close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
-            enter_closing_stage(slot, now_ns);
-            return;
-        }
-    }
-    let ridx, ok_r = alloc_relay_buf(w);
-    guard ok_r && ridx >= 0 && ridx < w.relay_bufs.len else {
-        close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
-        enter_closing_stage(slot, now_ns);
-        return;
-    }
-    slot.relay_buf_idx = ridx;
-    slot.resp_head_parsed = true;
-    slot.resp_head_sent = true;
-    slot.last_resp_status = 200;
-    slot.req_mode = proxy::StreamBodyMode.RawTunnel;
-    slot.resp_mode = proxy::StreamBodyMode.RawTunnel;
-    init_relay_buf_in_place(
-        w.relay_bufs[ridx], proxy::StreamBodyMode.RawTunnel, 0, proxy::StreamBodyMode.RawTunnel, 0,
-    );
-    let pi = slot.pool_idx as i64;
-    let ti = slot.target_idx as i64;
-    if !slot.indices_orphaned && pi >= 0 && pi < snap.pools.len &&
-        ti >= 0 && ti < snap.pools[pi].cluster.targets.len {
-        proxy::record_upstream_success(snap.pools[pi].cluster, slot.target_idx);
-        record_pool_target_outlier_result(w, snap, slot.pool_idx, slot.target_idx, false, now_ns);
-        let live = dataplane::worker_live_target_conns(w, slot.pool_idx, slot.target_idx);
-        emit_slot_telemetry(
-            w, slot.pool_idx, slot.target_idx, slot.req_start_ns, 200,
-            dataplane::TelemetryOutcomeFlag.Normal, live, now_ns,
-        );
-    }
-    slot.stage = dataplane::ConnStage.WsTunnel;
-    let idle_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Idle);
-    slot.deadline_ns = calc_deadline_ns(now_ns, idle_ms);
-}
-
-fn try_select_tcp_stream_retry(
-    w:      dataplane::WorkerRuntime&,
-    snap:   state::RuntimeSnapshot&,
-    slot:   dataplane::ConnSlot&,
-    now_ns: u64,
-) -> bool {
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len { w.tunnel_bufs[tbi].upstream_tx.clear(); }
-    let bi = slot.h1_buf_idx as i64;
-    if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.clear(); }
-    slot.target_idx = -1;
-    return select_tcp_stream_target(w, snap, slot, now_ns);
-}
-
 fn handle_upstream_connect_failure(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -1144,10 +939,13 @@ fn handle_upstream_connect_failure(
     }
 
     let live_after = dataplane::worker_live_target_conns(w, failed_pool, failed_target);
-    let can_retry = !was_orphaned &&
-        slot.allow_retry_connect &&
-        !slot.upstream_wrote_any &&
-        slot.retry_count < slot.max_retries;
+    let can_retry = exchange_retry_connect_allowed(ExchangeRetryState {
+        orphaned:    was_orphaned,
+        allow_retry: slot.allow_retry_connect,
+        wrote_any:   slot.upstream_wrote_any,
+        retry_count: slot.retry_count,
+        max_retries: slot.max_retries,
+    });
     if can_retry {
         let retry_ok = if slot.is_tcp_stream {
             retry_budget_try_consume(w, snap, failed_pool, now_ns) &&
@@ -1197,27 +995,21 @@ fn finish_upstream_tcp_connect(
         return;
     }
     if target.use_tls {
-        let ep, ok_tls = open_client_tls_for_target(w, target);
-        if !ok_tls {
-            handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
-            return;
-        }
-        let tbi, ok_tb = alloc_tls_side_buf(w);
-        if !ok_tb {
-            tls::tls_endpoint_close(ep);
+        let tls_attach = upstream_open_tls_attach(w, target);
+        if !tls_attach.ok {
             handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
             return;
         }
         slot.has_upstream_tls = true;
-        slot.upstream_tls = ep;
-        slot.upstream_tls_buf_idx = tbi;
+        slot.upstream_tls = tls_attach.endpoint;
+        slot.upstream_tls_buf_idx = tls_attach.buf_idx;
         slot.upstream_tls_wire_pending = false;
         slot.stage = dataplane::ConnStage.UpstreamTlsHandshake;
     } else {
         slot.stage = dataplane::ConnStage.SendUpstreamHead;
     }
     slot.deadline_ns = calc_deadline_ns(
-        now_ns, if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS },
+        now_ns, upstream_effective_write_ms(write_ms),
     );
 }
 
@@ -1231,26 +1023,17 @@ fn begin_fresh_upstream_dial(
     write_ms: u64,
     now_ns:   u64,
 ) {
-    if !slot.is_tcp_stream {
-        let pooled_fd, pooled_cid, pool_hit = try_acquire_pooled_upstream(
-            w, target, dataplane::UpstreamOwnerKind.H1Conn, conn_idx, now_ns,
-        );
-        if pool_hit && attach_pooled_upstream_to_slot(w, slot, pooled_fd, pooled_cid) {
-            slot.stage = dataplane::ConnStage.SendUpstreamHead;
-            slot.deadline_ns = calc_deadline_ns(
-                now_ns, if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS },
-            );
-            return;
-        }
+    if !slot.is_tcp_stream && upstream_try_attach_pooled(
+        w, slot, target, dataplane::UpstreamOwnerKind.H1Conn, conn_idx, write_ms, now_ns,
+    ) {
+        slot.stage = dataplane::ConnStage.SendUpstreamHead;
+        return;
     }
-    var cstate: i32 = 0;
-    let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
+    let fd, cstate = upstream_begin_tcp_connect(target);
     if fd <= 0 || cstate < 0 {
         handle_upstream_connect_failure(w, snap, dec, slot, now_ns);
         return;
     }
-    let _ = net::tcp_set_nonblocking(fd, true);
-    let _ = net::tcp_set_nodelay(fd, true);
     slot.upstream_fd = fd;
     slot.upstream_pool_conn_id = -1;
     if cstate == 0 {
@@ -1441,7 +1224,8 @@ fn fail_exchange_client_write(
 ) {
     close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.CloseSocket, now_ns);
     let sc = if slot.resp_head_sent { slot.last_resp_status } else { 0 };
-    emit_h1_slot_access_log(w, snap, slot, sc, "client_write_err", now_ns);
+    let code = exchange_failure_code(ExchangeFailureKind.ClientWrite);
+    emit_h1_slot_access_log(w, snap, slot, sc, code, now_ns);
     enter_closing_stage(slot, now_ns);
 }
 

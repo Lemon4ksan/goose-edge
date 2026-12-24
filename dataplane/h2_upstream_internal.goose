@@ -14,6 +14,7 @@ import .conn_io_internal;
 import .h2_slab_internal;
 import .stream_shared_internal;
 import .h2_slot_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace http2 = wing_http2;
@@ -150,10 +151,13 @@ fn handle_h2_stream_connect_failure(
     }
 
     let live_after = dataplane::worker_live_target_conns(w, failed_pool, failed_target);
-    let can_retry = !was_orphaned
-        && stream.allow_retry_connect
-        && !stream.upstream_wrote_any
-        && stream.retry_count < stream.max_retries;
+    let can_retry = exchange_retry_connect_allowed(ExchangeRetryState {
+        orphaned:    was_orphaned,
+        allow_retry: stream.allow_retry_connect,
+        wrote_any:   stream.upstream_wrote_any,
+        retry_count: stream.retry_count,
+        max_retries: stream.max_retries,
+    });
     if can_retry {
         var peer_ip: u8[..64] = [];
         let ci = stream.conn_idx as i64;

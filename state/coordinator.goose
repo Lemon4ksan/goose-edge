@@ -147,6 +147,16 @@ fn load_config_listeners_and_certs(cfg: const config::EdgeConfig&, out: Coordina
     return true;
 }
 
+inline fn bump_topology_version(st: CoordinatorState&) {
+    st.config_version = core::add_sat_u64(st.config_version, 1);
+    st.topology_version = core::add_sat_u64(st.topology_version, 1);
+}
+
+inline fn bump_health_version(st: CoordinatorState&) {
+    st.config_version = core::add_sat_u64(st.config_version, 1);
+    st.health_version = core::add_sat_u64(st.health_version, 1);
+}
+
 // Initializes `out` from validated configuration `cfg` at timestamp `now_sec`.
 // Zeroizes and resets `out` on any pool, target, or certificate loading failure.
 fn init_coordinator_state(
@@ -159,6 +169,8 @@ fn init_coordinator_state(
     defer if !committed { zeroize_coordinator_state(out); };
 
     out.config_version = 1;
+    out.topology_version = 1;
+    out.health_version = 1;
     out.started_at_sec = now_sec;
     out.is_draining = false;
     out.control = cfg.control;
@@ -236,7 +248,7 @@ fn handle_add_target(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: C
         return false;
     }
 
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     state_internal::set_json_reply(out_reply, cmd.req_id, 200, "", true);
     return true;
 }
@@ -270,7 +282,7 @@ fn handle_delete_target(
         return false;
     }
 
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     state_internal::set_json_reply(out_reply, cmd.req_id, 200, "", true);
     return true;
 }
@@ -278,7 +290,7 @@ fn handle_delete_target(
 fn handle_set_drain(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
     if cmd.pool_name.len == 0 && cmd.target_id.len == 0 {
         st.is_draining = cmd.draining;
-        st.config_version = core::add_sat_u64(st.config_version, 1);
+        bump_health_version(st);
         state_internal::set_json_reply(out_reply, cmd.req_id, 200, "", true);
         return true;
     }
@@ -299,7 +311,7 @@ fn handle_set_drain(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: Co
         return false;
     }
 
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_health_version(st);
     state_internal::set_json_reply(out_reply, cmd.req_id, 200, "", true);
     return true;
 }
@@ -325,7 +337,7 @@ fn handle_set_weight(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: C
         return false;
     }
 
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_health_version(st);
     state_internal::set_json_reply(out_reply, cmd.req_id, 200, "", true);
     return true;
 }
@@ -463,6 +475,8 @@ fn handle_reload_config(st: CoordinatorState&, cmd: const ControlCmd&, out_reply
     }
 
     staged.config_version = core::add_sat_u64(st.config_version, 1);
+    staged.topology_version = core::add_sat_u64(st.topology_version, 1);
+    staged.health_version = core::add_sat_u64(st.health_version, 1);
     staged.is_draining = st.is_draining;
     staged.config_path = if cmd.config_path.len > 0 { cmd.config_path } else { st.config_path };
 
@@ -562,12 +576,12 @@ fn apply_telemetry_batch(
                 // Armed on the next `step_coordinator_health` tick so clocks stay consistent.
                 tgt.ejected_until_ms = 0;
             }
-            st.config_version = core::add_sat_u64(st.config_version, 1);
+            bump_health_version(st);
         }
     } else if batch.status_2xx_delta > 0 && tgt.health_state == proxy::UpstreamHealthState.Probing {
         proxy::record_upstream_success(pool.cluster, batch.target_idx);
         tgt.ejected_until_ms = 0;
-        st.config_version = core::add_sat_u64(st.config_version, 1);
+        bump_health_version(st);
     } else if batch.status_2xx_delta > 0 && tgt.is_healthy && tgt.fails > 0 {
         tgt.fails = 0;
     }
@@ -587,7 +601,7 @@ fn step_coordinator_health(st: CoordinatorState&, now_ms: u64) -> bool {
         }
     }
     if any_changed {
-        st.config_version = core::add_sat_u64(st.config_version, 1);
+        bump_health_version(st);
     }
     return any_changed;
 }
@@ -597,7 +611,7 @@ fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&)
     for &ch in st.acme_challenges {
         if core::ct_eq_bytes(ch.token[..], ev.token[..]) {
             guard ch.key_auth.try_set(ev.key_auth[..]) else { return false; }
-            st.config_version += 1;
+            bump_topology_version(st);
             return true;
         }
     }
@@ -607,7 +621,7 @@ fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&)
         st.acme_challenges.try_push(new_ch) else {
         return false;
     }
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     return true;
 }
 
@@ -633,7 +647,7 @@ fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -
         st.acme_challenges[i] = st.acme_challenges[next_i];
     }
     st.acme_challenges.resize(last);
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     return true;
 }
 
@@ -655,7 +669,7 @@ fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEve
             am.cert_len = ev.cert_pem.len;
             am.key_off = key_off;
             am.key_len = ev.key_pem.len;
-            st.config_version = core::add_sat_u64(st.config_version, 1);
+            bump_topology_version(st);
             return true;
         }
     }
@@ -675,7 +689,7 @@ fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEve
         return false;
     }
     st.acme_alpn_certs.push(meta);
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     return true;
 }
 
@@ -702,7 +716,7 @@ fn handle_clear_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent
         st.acme_alpn_certs[i] = st.acme_alpn_certs[next_i];
     }
     st.acme_alpn_certs.resize(last);
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     return true;
 }
 
@@ -720,7 +734,7 @@ fn apply_acme_event(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> b
             ) else {
                 return false;
             }
-            st.config_version = core::add_sat_u64(st.config_version, 1);
+            bump_topology_version(st);
             true
         },
     };
@@ -759,6 +773,6 @@ fn sync_discovered_pool_targets(
         pool, unique_ips, unique_ids, upd, eff_weight, matched,
     );
     guard removed || added else { return false; }
-    st.config_version = core::add_sat_u64(st.config_version, 1);
+    bump_topology_version(st);
     return true;
 }

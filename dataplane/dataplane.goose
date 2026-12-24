@@ -11,12 +11,16 @@ import state.state;
 import acme_mgr.acme_mgr;
 
 import .types;
+import .exchange_internal;
+import .tunnel_buf_internal;
+import .tunnel_internal;
 import .http1_parse_internal;
 import .http1_frontend;
 import .proxy_core_internal;
 import .proxy_core;
 import .runtime_types;
 import .runtime_internal;
+import .runtime_buffers_internal;
 import .conn_io_internal;
 import .conn_fsm;
 import .conn_upstream_internal;

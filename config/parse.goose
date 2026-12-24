@@ -7,8 +7,10 @@ import std;
 import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
-import .parse_json_internal;
+import .parse_listeners_internal;
+import .parse_control_acme_internal;
 import .parse_pools_internal;
+import .parse_routes_runtime_internal;
 
 // Parses a top-level JSON member inside the root configuration object.
 //

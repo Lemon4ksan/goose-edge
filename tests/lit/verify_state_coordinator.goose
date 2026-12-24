@@ -691,8 +691,12 @@ fn test_control_mutations_and_metrics() {
     append_reloaded_config_json(reload_cfg_json);
     var good_reload = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };
     assert(good_reload.config_json.try_set(reload_cfg_json[..]));
+    let topo_before_reload = st.topology_version;
+    let health_before_reload = st.health_version;
     assert(state::apply_control_cmd(st, good_reload, 0, 1019, reply));
     assert(reply.status_code == 200 && st.config_version == 14);
+    assert(st.topology_version == topo_before_reload + 1);
+    assert(st.health_version == health_before_reload + 1);
     assert(st.pools[0].name[..] == "v2pool" && st.pools[0].target_ids[0][..] == "b1");
     let preserved_sni, ok_pres = server::resolve_sni_registry(st.sni, "api.example.test");
     assert(ok_pres && preserved_sni.cert_pem.len > 0);
@@ -759,6 +763,7 @@ fn test_active_health_stepping() {
     var st = state::CoordinatorState { .. };
     defer state::zeroize_coordinator_state(st);
     assert(state::init_coordinator_state(cfg, 2000, st));
+    assert(st.topology_version == 1 && st.health_version == 1);
 
     // Probe 1 at t=1000: connection refused -> 1/2 failures (still Up, no version bump).
     assert(!state::step_coordinator_health(st, 1000));
@@ -776,6 +781,7 @@ fn test_active_health_stepping() {
     assert(st.pools[0].cluster.targets[0].health_state == proxy::UpstreamHealthState.Down);
     assert(st.pools[0].cluster.circuit_open);
     assert(st.config_version == 2);
+    assert(st.topology_version == 1 && st.health_version == 2);
 
     var prom: u8[>..] = [];
     state::render_prometheus_metrics(st, 2005, prom);
@@ -799,6 +805,7 @@ fn test_active_health_stepping() {
     assert(st.pools[0].cluster.targets[0].is_healthy);
     assert(st.pools[0].cluster.targets[0].fails == 0);
     assert(st.config_version == 2);
+    assert(st.topology_version == 1 && st.health_version == 2);
 }
 
 fn test_disk_certs_and_snapshot_default_cert() {

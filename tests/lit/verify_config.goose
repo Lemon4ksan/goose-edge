@@ -675,6 +675,36 @@ fn test_trusted_proxies_and_pure_tls12(cfg: config::EdgeConfig&) {
     assert(!config::validate_config(cfg));
 }
 
+fn test_validation_diagnostics(cfg: config::EdgeConfig&) {
+    var min_json: u8[>..] = [];
+    append_minimal_valid_json(min_json);
+    assert(config::parse_config_json(min_json[..], cfg));
+    var err = config::ConfigError { .. };
+    assert(config::validate_config_detailed(cfg, err));
+    assert(err.path.len == 0);
+
+    cfg.runtime.workers = 0;
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "runtime.workers");
+    assert(err.code[..] == "config.invalid");
+    assert(err.message.len > 0);
+
+    assert(config::parse_config_json(min_json[..], cfg));
+    let _ = cfg.routes[0].pool.try_set("missing-pool");
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "routes[0].pool");
+
+    assert(config::parse_config_json(min_json[..], cfg));
+    cfg.listeners[0].bind_port = 0;
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "listeners[0].bind_port");
+
+    assert(config::parse_config_json(min_json[..], cfg));
+    cfg.pools[0].timeouts.read_ms = 0;
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "pools[0].timeouts");
+}
+
 fn main() {
     var cfg = config::EdgeConfig { .. };
     test_valid_configs(cfg);
@@ -689,5 +719,6 @@ fn main() {
     test_edge_setenv_fail_closed();
     test_mtls_outlier_retry_config(cfg);
     test_trusted_proxies_and_pure_tls12(cfg);
+    test_validation_diagnostics(cfg);
     print("EDGE_CONFIG_OK\n");
 }

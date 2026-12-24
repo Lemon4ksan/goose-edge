@@ -11,6 +11,8 @@ import .types;
 import .proxy_core_internal;
 import .runtime_types;
 import .runtime_internal;
+import .tunnel_buf_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;
@@ -1321,7 +1323,7 @@ fn open_client_tls_for_target(
     w:      dataplane::WorkerRuntime&,
     target: const proxy::UpstreamTarget&,
 ) -> tls::TlsEndpoint, bool {
-    let sni = if target.sni_host.len > 0 { target.sni_host[..] } else { target.host[..] };
+    let sni = exchange_target_sni(target);
     let nep, nok = try_open_openssl_client_for_target(w, sni);
     if nok { return nep, true; }
     let cfg .= w.tls_cfg_scratch;

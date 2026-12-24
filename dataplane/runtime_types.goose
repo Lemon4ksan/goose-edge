@@ -562,6 +562,8 @@ root struct WorkerRuntime {
     worker_id:                     i32                            = 0,
     has_snapshot:                  bool                           = false,
     last_snapshot_gen:             u64                            = 0,
+    last_topology_version:         u64                            = 0,
+    last_health_version:           u64                            = 0,
     last_limiter_sig:              u64                            = 0,
     epoll_fd:                      i64                            = -1,
     conns:                         ConnSlot[>..]                  = [],

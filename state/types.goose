@@ -16,7 +16,7 @@ const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;
 
 const SNAPSHOT_MAGIC:           u32 = 0x47455331; // "GES1"
-const SNAPSHOT_FORMAT_VERSION:  u16 = 4;
+const SNAPSHOT_FORMAT_VERSION:  u16 = 5;
 const MAX_ACME_CHALLENGES:      i64 = 32;
 const MAX_ACME_ALPN_CHALLENGES: i64 = 64;
 const MAX_SNI_CERT_ENTRIES:     i64 = 2048;
@@ -190,6 +190,8 @@ struct DnsDiscoveryUpdate {
 
 root struct RuntimeSnapshot {
     config_version:     u64                              = 0,
+    topology_version:   u64                              = 0,
+    health_version:     u64                              = 0,
     is_draining:        bool                             = false,
     runtime:            config::RuntimeConfig            = config::RuntimeConfig { .. },
     acme_storage_dir:   u8[..256]                        = [],
@@ -209,6 +211,8 @@ root struct RuntimeSnapshot {
 
 root struct CoordinatorState {
     config_version:     u64                              = 0,
+    topology_version:   u64                              = 0,
+    health_version:     u64                              = 0,
     started_at_sec:     i64                              = 0,
     is_draining:        bool                             = false,
     node_id:            u8[..64]                         = [],
@@ -248,6 +252,8 @@ fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
     server::clear_sni_registry(snap.sni);
     core::secure_zeroize_slice(snap.sni_key_arena[..]);
     snap.config_version = 0;
+    snap.topology_version = 0;
+    snap.health_version = 0;
     snap.is_draining = false;
     snap.runtime = config::RuntimeConfig { .. };
     snap.acme_storage_dir.clear();
@@ -270,6 +276,8 @@ fn zeroize_coordinator_state(st: CoordinatorState&) {
     core::secure_zeroize_slice(st.sni_key_arena[..]);
     core::secure_zeroize_slice(st.control.bearer_token[..]);
     st.config_version = 0;
+    st.topology_version = 0;
+    st.health_version = 0;
     st.started_at_sec = 0;
     st.is_draining = false;
     st.node_id.clear();

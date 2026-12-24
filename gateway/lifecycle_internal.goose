@@ -410,6 +410,7 @@ fn graceful_drain_gateway(
     stop_and_close_acceptors(gw);
     st.is_draining = true;
     st.config_version = core::add_sat_u64(st.config_version, 1);
+    st.health_version = core::add_sat_u64(st.health_version, 1);
     if broadcast_snapshot_to_workers(st, snap, gw) {
         need_snap_retry = false;
     } else {

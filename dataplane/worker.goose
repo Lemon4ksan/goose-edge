@@ -81,6 +81,8 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.worker_id = worker_id;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
+    w.last_topology_version = 0;
+    w.last_health_version = 0;
     w.last_limiter_sig = 0;
     w.active_conn_count = 0;
     w.earliest_deadline_ns = 0;
@@ -119,14 +121,7 @@ fn hash_route_limiters_sig(routes: const config::RouteConfig[:]) -> u64 {
     return h;
 }
 
-// Reconciles worker state when `snap.config_version` changes (releases stale route limiters
-// only when route rate-limit definitions changed, remaps live connections by identity, and
-// resynchronizes target active counts).
-fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
-    guard snap.config_version > 0 else { return; }
-    if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
-        return;
-    }
+fn reconcile_worker_topology(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     let lim_sig = hash_route_limiters_sig(snap.routes[..]);
     if !w.has_snapshot || lim_sig != w.last_limiter_sig {
         for &lim in w.limiters {
@@ -150,8 +145,26 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     dataplane_internal::sync_snapshot_pool_active_conns(w, snap);
     dataplane_internal::reconcile_worker_outlier_and_retry_pools(w, snap);
     dataplane_internal::sync_worker_server_tls_ctxs(w, snap);
+}
+
+// Reconciles worker state when `snap.config_version` changes. Full topology work runs only
+// when topology_version changed (or legacy snapshots without version fields); health-only
+// updates keep slots, limiters, and TLS contexts intact.
+fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
+    guard snap.config_version > 0 else { return; }
+    if w.has_snapshot && snap.config_version == w.last_snapshot_gen {
+        return;
+    }
+    let topology_changed = !w.has_snapshot || snap.topology_version == 0 ||
+        snap.topology_version != w.last_topology_version ||
+        snap.health_version == w.last_health_version;
+    if topology_changed {
+        reconcile_worker_topology(w, snap);
+    }
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
+    w.last_topology_version = snap.topology_version;
+    w.last_health_version = snap.health_version;
 }
 
 // Closes all live connections using caller-owned zeroized `empty_snap` to avoid extra stack reservation.
@@ -192,6 +205,8 @@ fn worker_close_with_snap(w: WorkerRuntime&, empty_snap: state::RuntimeSnapshot&
     w.telem_urgent = false;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
+    w.last_topology_version = 0;
+    w.last_health_version = 0;
 }
 
 // Closes all live connections, releases rate limiters, drains pooled sockets, and closes `Poller`.

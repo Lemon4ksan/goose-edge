@@ -53,6 +53,11 @@ worker over SPSC.
 11. `Closing` flushes the final client bytes, lingers for orderly shutdown, and frees
     all buffers and pool references.
 
+H1/H2/H3 upstream exchanges share pooled-socket attach, non-blocking TCP dial, and TLS
+endpoint/buffer setup from `dataplane/upstream_lifecycle_internal.goose`. L4 tunnel
+entry, TCP target selection, tunnel relay step, EOF shutdown, and closing hooks live in
+`dataplane/tunnel_internal.goose`.
+
 HTTP/2 connections enter `H2Multiplex` after TLS or plaintext preface handling and use
 `WorkerRuntime.h2_streams` for per-stream upstream exchanges. HTTP/3 connections use
 `WorkerRuntime.h3_conns` and `WorkerRuntime.h3_streams` over UDP/QUIC.
@@ -106,16 +111,27 @@ so the stream keeps a pending buffer and wakes on `EPOLLOUT`.
 
 `config/types.goose` defines the parsed configuration. `config/parse*.goose` reads JSON
 and environment overrides. `config/validate*.goose` checks field ranges and
-cross-section references. `state/snapshot.goose` and
+cross-section references; `validate_config_detailed` reports a `ConfigError` with code,
+field path, and message. `state/snapshot.goose` and
 `state/snapshot_wire_internal.goose` encode the worker-side `RuntimeSnapshot`;
 `state/types.goose` holds the snapshot types.
 
 Snapshot changes are consumed by `worker_reconcile_snapshot`:
 
-- topology changes remap live slots by pool/target identity and reconcile limiters;
+- `topology_version` tracks listeners, pools, targets, routes, TLS/ACME material and
+  triggers slot remap, limiter reconcile, outlier/retry reconcile, and TLS context sync;
+- `health_version` tracks health, ejection, draining, and weight changes and updates the
+  worker's view without remapping live connections or touching TLS contexts;
+- legacy snapshots with `topology_version == 0` fall back to full reconcile on
+  `config_version` changes;
 - server TLS contexts are rebuilt only when the TLS signature
   (`calc_worker_tls_ctxs_sig`) changes;
 - outlier and retry budget state is preserved across reloads by pool and target ID.
+
+Exchange failures use `dataplane_internal::ExchangeFailureKind` (`exchange_internal.goose`)
+to decide whether a failure affects upstream health, which HTTP status to return, and
+which access-log code to emit. Poll interest is built through `PollPlan` and
+`poll_interest_from_plan` so readiness and local work stay on one contract.
 
 Control API commands are parsed in `control/` and applied by the coordinator. Reload
 rejects boot-pinned listener, control, and ACME topology changes with status 409.

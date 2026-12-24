@@ -316,10 +316,12 @@ inline fn encode_snapshot_header_and_runtime(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
-    var h: u8[111] = [0; 111];
+    var h: u8[127] = [0; 127];
     core::write_be_u32_at(h[..], 0, state::SNAPSHOT_MAGIC);
     core::write_be_u16_at(h[..], 4, state::SNAPSHOT_FORMAT_VERSION);
     core::write_be_u64_at(h[..], 6, snap.config_version);
+    core::write_be_u64_at(h[..], 111, snap.topology_version);
+    core::write_be_u64_at(h[..], 119, snap.health_version);
     h[14] = if snap.is_draining { 1 } else { 0 };
     core::write_be_u32_at(h[..], 15, snap.runtime.workers as! u32);
     core::write_be_u32_at(h[..], 19, snap.runtime.max_conns_per_worker as! u32);
@@ -706,13 +708,15 @@ inline fn decode_snapshot_header_and_runtime(
     c:   core::ByteCursor&,
     out: state::RuntimeSnapshot&,
 ) -> bool {
-    let h, ok_h = core::read_bytes(c, 111);
-    guard ok_h && h.len == 111 &&
+    let h, ok_h = core::read_bytes(c, 127);
+    guard ok_h && h.len == 127 &&
         core::read_be_u32(h, 0) == state::SNAPSHOT_MAGIC &&
         core::read_be_u16(h, 4) == state::SNAPSHOT_FORMAT_VERSION else {
         return false;
     }
     out.config_version = core::read_be_u64(h, 6);
+    out.topology_version = core::read_be_u64(h, 111);
+    out.health_version = core::read_be_u64(h, 119);
     out.is_draining = h[14] != 0;
     out.runtime.workers = core::read_be_u32(h, 15) as! i32;
     out.runtime.max_conns_per_worker = core::read_be_u32(h, 19) as! i32;
