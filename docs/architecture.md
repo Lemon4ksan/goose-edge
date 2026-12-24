@@ -106,7 +106,8 @@ so the stream keeps a pending buffer and wakes on `EPOLLOUT`.
 
 `config/types.goose` defines the parsed configuration. `config/parse*.goose` reads JSON
 and environment overrides. `config/validate*.goose` checks field ranges and
-cross-section references. `state/snapshot.goose` and
+cross-section references; `validate_config_detailed` reports a `ConfigError` with code,
+field path, and message. `state/snapshot.goose` and
 `state/snapshot_wire_internal.goose` encode the worker-side `RuntimeSnapshot`;
 `state/types.goose` holds the snapshot types.
 

@@ -51,11 +51,15 @@ Runtime and types:
 
 - `runtime_types.goose`: `ConnSlot`, `H2StreamSlot`, `H3*Slot`, `WorkerRuntime`,
   buffer types, constants.
-- `runtime_internal.goose`: slot allocation, buffer pools, deadlines, eviction, IP
-  tables, telemetry/log emission, outlier state.
-- `exchange_internal.goose`: `ExchangeFailureKind`, exchange status/code mapping,
-  `PollPlan` readiness contract.
-- `tunnel_internal.goose`: dedicated L4 tunnel buffer allocation, reuse, and release.
+- `runtime_internal.goose`: slot allocation, deadlines, eviction, IP tables,
+  telemetry/log emission, outlier state.
+- `runtime_buffers_internal.goose`: lazy head, H1, TLS side, relay, stream-IO, and
+  client-certificate buffer pools.
+- `exchange_internal.goose`: `ExchangeFailureKind`, `ExchangeRetryState`, shared target
+  SNI helper, exchange status/code mapping, `PollPlan` readiness contract.
+- `tunnel_buf_internal.goose`: dedicated L4 tunnel buffer allocation, reuse, and release.
+- `tunnel_internal.goose`: L4 tunnel entry state machine for TCP streams and SNI
+  passthrough.
 - `worker.goose`: worker init/close, snapshot reconcile, accept path, event loop step.
 - `worker_internal.goose`: epoll dispatch, deadline sweep, ready queues, snapshot
   active-connection sync.
@@ -127,6 +131,8 @@ HTTP/3:
 - `validate_control_acme_internal.goose`: control and ACME validation.
 - `validate_pools_internal.goose`: pool, target, health, outlier, retry validation.
 - `validate_routes_runtime_internal.goose`: routes, TCP listener pool refs, runtime limits.
+- `diagnostic.goose`: public `ConfigError` and `validate_config_detailed`.
+- `diagnostic_internal.goose`: field-path error localization per config section.
 
 ## Test layout
 

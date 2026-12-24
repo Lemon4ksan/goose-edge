@@ -21,6 +21,8 @@ import .validate_control_acme_internal;
 import .validate_pools_internal;
 import .validate_routes_runtime_internal;
 import .validate;
+import .diagnostic;
+import .diagnostic_internal;
 import .env_internal;
 
 namespace core = wing_core;

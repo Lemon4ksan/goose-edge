@@ -7,6 +7,24 @@ import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 
 namespace core = wing_core;
+namespace proxy = wing_proxy;
+
+struct ExchangeRetryState {
+    orphaned:    bool = false,
+    allow_retry: bool = false,
+    wrote_any:   bool = false,
+    retry_count: u8   = 0,
+    max_retries: u8   = 0,
+}
+
+inline fn exchange_retry_connect_allowed(st: ExchangeRetryState) -> bool {
+    return !st.orphaned && st.allow_retry && !st.wrote_any &&
+        st.retry_count < st.max_retries;
+}
+
+inline fn exchange_target_sni(target: const proxy::UpstreamTarget&) -> const u8[:] {
+    return if target.sni_host.len > 0 { target.sni_host[..] } else { target.host[..] };
+}
 
 // Single classification for why a client/upstream exchange ended abnormally.
 enum ExchangeFailureKind {

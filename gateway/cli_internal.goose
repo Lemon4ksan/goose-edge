@@ -75,8 +75,13 @@ fn load_validated_config(path: const u8[:], out_cfg: config::EdgeConfig&) -> boo
         write_stderr("error: invalid environment override\n");
         return false;
     }
-    guard config::validate_config(out_cfg) else {
-        write_stderr("error: configuration validation failed\n");
+    var verr = config::ConfigError { .. };
+    guard config::validate_config_detailed(out_cfg, verr) else {
+        write_stderr("error: configuration validation failed: ");
+        write_stderr(verr.path[..]);
+        write_stderr(": ");
+        write_stderr(verr.message[..]);
+        write_stderr("\n");
         return false;
     }
     return true;
