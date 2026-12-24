@@ -384,10 +384,10 @@ dataplane/conn_upstream_internal.goose 490 tlswing_tls::handle_non_forward_decis
 dataplane/conn_upstream_internal.goose 546 tlswing_tls::dispatch_forward_upstream 361.00 0 0.00
 dataplane/conn_upstream_internal.goose 682 tlswing_tls::reject_client_head_error 16.00 0 0.00
 dataplane/conn_upstream_internal.goose 707 tlswing_tls::handle_incomplete_client_head 25.00 0 0.00
-dataplane/conn_upstream_internal.goose 731 tlswing_tls::peek_client_head_raw_slice 186.00 0 0.00
+dataplane/conn_upstream_internal.goose 731 tlswing_tls::peek_client_head_raw_slice 186.00 3 0.00
 dataplane/conn_upstream_internal.goose 750 tlswing_tls::consume_parsed_head_bytes_into_h1 815.00 3 0.00
 dataplane/conn_upstream_internal.goose 796 tlswing_tls::active_client_head_source 4.00 0 0.00
-dataplane/conn_upstream_internal.goose 802 tlswing_tls::select_client_head_slice 300.00 1 0.00
+dataplane/conn_upstream_internal.goose 802 tlswing_tls::select_client_head_slice 300.00 3 0.00
 dataplane/conn_upstream_internal.goose 828 tlswing_tls::step_stage_read_client_head 474.00 4 0.00
 dataplane/conn_upstream_internal.goose 922 tlswing_tls::init_tcp_stream_accept_slot 214.00 3 0.00
 dataplane/conn_upstream_internal.goose 966 tlswing_tls::select_tcp_stream_target 100.00 0 0.00
@@ -408,7 +408,7 @@ dataplane/conn_upstream_internal.goose 1549 tlswing_tls::apply_parsed_upstream_h
 dataplane/conn_upstream_internal.goose 1577 tlswing_tls::forward_interim_1xx_head 36.00 0 0.00
 dataplane/conn_upstream_internal.goose 1627 tlswing_tls::scan_fast_h1_upstream_headers 1444.00 0 0.00
 dataplane/conn_upstream_internal.goose 1678 tlswing_tls::serialize_fast_h1_upstream_head 886.00 0 0.00
-dataplane/conn_upstream_internal.goose 1735 tlswing_tls::try_fast_process_h1_upstream_head 1269.00 0 0.00
+dataplane/conn_upstream_internal.goose 1735 tlswing_tls::try_fast_process_h1_upstream_head 1269.00 1 0.00
 dataplane/conn_upstream_internal.goose 1834 tlswing_tls::try_parse_next_upstream_head 150.00 1 0.00
 dataplane/conn_upstream_internal.goose 1869 tlswing_tls::process_upstream_response_head 64.00 0 0.00
 dataplane/exchange_internal.goose 20 proxywing_proxy::exchange_retry_connect_allowed 1.00 0 0.00
@@ -778,7 +778,7 @@ dataplane/runtime_internal.goose 122 tlswing_tls::calc_elapsed_rtt_us_clamped 1.
 dataplane/runtime_internal.goose 130 tlswing_tls::interest_to_epoll_flags 1.00 0 0.00
 dataplane/runtime_internal.goose 139 tlswing_tls::enqueue_ready_conn 16.00 0 0.00
 dataplane/runtime_internal.goose 148 tlswing_tls::note_worker_deadline 9.00 0 0.00
-dataplane/runtime_internal.goose 155 tlswing_tls::promote_conn_head_4k_to_64k 49.00 0 0.00
+dataplane/runtime_internal.goose 155 tlswing_tls::promote_conn_head_4k_to_64k 49.00 1 0.00
 dataplane/runtime_internal.goose 176 tlswing_tls::slot_head_64k_spill_len 4.00 0 0.00
 dataplane/runtime_internal.goose 187 tlswing_tls::slot_client_rx_len 49.00 0 0.00
 dataplane/runtime_internal.goose 210 tlswing_tls::slot_upstream_rx_has_room 41.00 1 0.00
@@ -910,7 +910,7 @@ dataplane/stream_shared_internal.goose 839 tlswing_tls::alpn_ext_contains_protoc
 dataplane/tunnel_buf_internal.goose 11 dataplane_internal::alloc_tunnel_buf 39.00 0 0.00
 dataplane/tunnel_buf_internal.goose 31 dataplane_internal::free_tunnel_buf 4.00 0 0.00
 dataplane/tunnel_buf_internal.goose 47 dataplane_internal::ensure_conn_tunnel_buf 9.00 0 0.00
-dataplane/tunnel_internal.goose 19 proxywing_proxy::enter_sni_passthrough_tunnel 225.00 0 0.00
+dataplane/tunnel_internal.goose 19 proxywing_proxy::enter_sni_passthrough_tunnel 225.00 2 0.00
 dataplane/tunnel_internal.goose 69 proxywing_proxy::enter_tcp_stream_tunnel 64.00 0 0.00
 dataplane/types.goose 91 proxywing_proxy::reset_proxy_request_head 1.00 0 0.00
 dataplane/types.goose 111 proxywing_proxy::reset_core_decision 1.00 0 0.00
