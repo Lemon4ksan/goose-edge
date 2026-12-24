@@ -48,7 +48,7 @@ fn main() {
 
 ## Architecture
 
-Connection acceptance, dataplane I/O, control requests, and ACME renewals run on dedicated threads communicating over bounded lock-free `core::SpscRing` queues and immutable `RuntimeSnapshot` updates, with zero heap allocations on request paths.
+Connection acceptance, dataplane I/O, control requests, and ACME renewals run on dedicated threads communicating over bounded lock-free `core::SpscRing` queues and immutable `RuntimeSnapshot` updates, with zero heap allocations on request paths. Module ownership and invariants are documented in [`docs/architecture.md`](docs/architecture.md) and [`docs/module-map.md`](docs/module-map.md).
 
 <p>
   <img src=".github/assets/arch-dark.svg#gh-dark-mode-only" alt="goose-edge thread architecture" width="622">

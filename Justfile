@@ -93,6 +93,10 @@ gate target max_gcrap="25":
 lint-invariants target="":
     python scripts/lint_invariants.py {{ if target == "" { "--staged" } else { "--target-file " + target } }} --strict-examples
 
+# Enforce package dependency direction and namespace rules
+arch-check:
+    python scripts/lint_architecture.py
+
 # Configure git to use repository pre-commit hooks
 install-hooks:
     git config core.hooksPath .githooks

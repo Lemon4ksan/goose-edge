@@ -95,6 +95,7 @@ jobs:
         run: |
           ruff check scripts/
           python3 scripts/lint_invariants.py --strict-examples
+          python3 scripts/lint_architecture.py
 
       - name: Install Goose and verify formatting
         run: |
