@@ -46,6 +46,8 @@ fn clear_worker_pool_storage(w: WorkerRuntime&) {
     w.free_head_64k_bufs.clear();
     w.h1_bufs.clear();
     w.free_h1_bufs.clear();
+    w.tunnel_bufs.clear();
+    w.free_tunnel_bufs.clear();
     w.tls_bufs.clear();
     w.free_tls_bufs.clear();
     w.relay_bufs.clear();
@@ -134,8 +136,6 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
         w.last_limiter_sig = lim_sig;
     }
     w.target_active_conns = [[0; 16]; 16];
-    w.outlier_pools = [WorkerPoolOutlierState { .. }; 16];
-    w.retry_budgets = [WorkerPoolRetryBudget { .. }; 16];
     let n_conns = w.conns.len;
     for i in n_conns {
         guard i < w.conns.len else { break; }
@@ -149,7 +149,7 @@ fn worker_reconcile_snapshot(w: WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     dataplane_internal::h3_remap_streams_on_snapshot(w, snap);
     dataplane_internal::sync_snapshot_pool_active_conns(w, snap);
     dataplane_internal::reconcile_worker_outlier_and_retry_pools(w, snap);
-    dataplane_internal::reconcile_worker_server_tls_ctxs(w, snap);
+    dataplane_internal::sync_worker_server_tls_ctxs(w, snap);
     w.has_snapshot = true;
     w.last_snapshot_gen = snap.config_version;
 }
@@ -219,7 +219,9 @@ fn init_accepted_conn_stage(
             CONN_DEFAULT_TLS_HANDSHAKE_MS
         };
         slot.stage = ConnStage.ReadProxyV2;
-        slot.deadline_ns = dataplane_internal::calc_deadline_ns(now_ns, hs_ms);
+        slot.deadline_ns = dataplane_internal::calc_deadline_ns(
+            now_ns, min(hs_ms, dataplane::CONN_DEFAULT_PROXY_V2_MS),
+        );
         return true;
     }
     return dataplane_internal::begin_post_proxy_v2_stage(w, snap, slot, listener_idx, now_ns);
@@ -237,7 +239,12 @@ fn worker_accept_conn(
     guard fd > 0 else { return false; };
     let li: i64 = listener_idx;
     guard li >= 0 && li < snap.listeners.len else { return false; };
-    guard dataplane_internal::admit_worker_conn_capacity(w, snap, client_ip, now_ns) else {
+    let lcfg_probe .= snap.listeners[li];
+    let proxy_peer = lcfg_probe.accept_proxy_protocol_v2 &&
+        dataplane_internal::is_trusted_proxy_peer(lcfg_probe.trusted_proxies[..], client_ip);
+    var listener_name_copy: u8[..64] = [];
+    let _ = listener_name_copy.try_set(lcfg_probe.name[..]);
+    guard dataplane_internal::admit_worker_conn_capacity(w, snap, client_ip, now_ns, proxy_peer) else {
         return false;
     }
 
@@ -246,7 +253,7 @@ fn worker_accept_conn(
     guard ok_alloc && ci >= 0 && ci < w.conns.len && li < snap.listeners.len else { return false; };
     let slot .= w.conns[ci];
     slot.listener_idx = listener_idx;
-    let _ = slot.listener_name.try_set(snap.listeners[li].name[..]);
+    let _ = slot.listener_name.try_set(listener_name_copy[..]);
     slot.client_fd = fd;
     slot.accepted_ns = now_ns;
     slot.last_active_ns = now_ns;

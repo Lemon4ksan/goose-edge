@@ -152,7 +152,7 @@ fn validate_listener(
     let has_pt = listener_has_sni_passthrough(l.name[..], cfg.sni_passthrough[..]);
     if l.protocol == config::ListenerProtocol.Tcp {
         let has_ex = listener_has_extra_sni_cert(l_idx, cfg.extra_sni_certs[..]);
-        guard (l.tcp_pool.len > 0 || has_pt) && !l.redirect_to_https && !l.acme_enabled else {
+        guard l.tcp_pool.len > 0 && !l.redirect_to_https && !l.acme_enabled else {
             return false;
         }
         for &tp in l.trusted_proxies {

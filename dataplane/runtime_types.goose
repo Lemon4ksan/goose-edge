@@ -25,6 +25,7 @@ const WORKER_IDLE_UPSTREAM_PEEK_NS:  u64 = 50000000;
 const WORKER_UPSTREAM_IDLE_NS:       i64 = 60000000000;
 const CONN_WIRE_IO_CHUNK:            i64 = 65536;
 const CONN_DEFAULT_TLS_HANDSHAKE_MS: u64 = 15000;
+const CONN_DEFAULT_PROXY_V2_MS:      u64 = 5000;
 const CONN_DEFAULT_READ_MS:          u64 = 15000;
 const CONN_DEFAULT_WRITE_MS:         u64 = 15000;
 const CONN_DEFAULT_CONNECT_MS:       u64 = 3000;
@@ -162,6 +163,15 @@ struct H1ConnBufs {
     req_head:    ProxyRequestHead = ProxyRequestHead { .. },
 }
 
+// Small-buffer I/O set for transparent L4 tunnels and SNI passthrough connections.
+struct TunnelConnBufs {
+    client_rx:   u8[..16384]      = [],
+    client_tx:   u8[..16384]      = [],
+    upstream_rx: u8[..16384]      = [],
+    upstream_tx: u8[..16384]      = [],
+    req_head:    ProxyRequestHead = ProxyRequestHead { .. },
+}
+
 // Open-addressed per-IP active connection counter entry stored in `WorkerRuntime.ip_counts`.
 struct IpConnCountEntry {
     ip_hash: u64      = 0,
@@ -221,6 +231,7 @@ struct ConnSlot {
     head_4k_buf_idx:           i32                   = -1,
     head_64k_buf_idx:          i32                   = -1,
     h1_buf_idx:                i32                   = -1,
+    tunnel_buf_idx:            i32                   = -1,
     relay_buf_idx:             i32                   = -1,
     client_tls_buf_idx:        i32                   = -1,
     upstream_tls_buf_idx:      i32                   = -1,
@@ -295,6 +306,8 @@ struct ConnSlot {
     req_body_start_ns:         u64                   = 0,
     req_body_window_start_ns:  u64                   = 0,
     req_body_window_bytes:     i64                   = 0,
+    req_body_base_deadline_ns: u64                   = 0,
+    req_body_last_tick_ns:     u64                   = 0,
     req_body_draining:         bool                  = false,
     req_body_drained:          i64                   = 0,
     upstream_write_closed:     bool                  = false,
@@ -559,6 +572,8 @@ root struct WorkerRuntime {
     free_head_64k_bufs:            i32[>..]                       = [],
     h1_bufs:                       H1ConnBufs[>..]                = [],
     free_h1_bufs:                  i32[>..]                       = [],
+    tunnel_bufs:                   TunnelConnBufs[>..]            = [],
+    free_tunnel_bufs:              i32[>..]                       = [],
     tls_bufs:                      TlsSideBufs[>..]               = [],
     free_tls_bufs:                 i32[>..]                       = [],
     relay_bufs:                    proxy::StreamRelayState[>..]   = [],
@@ -597,6 +612,8 @@ root struct WorkerRuntime {
     upstream_trust_store:          tls::TrustStoreHandle          = tls::TrustStoreHandle { .. },
     tls_cfg_scratch:               tls::TlsBackendConfig          = tls::TlsBackendConfig { .. },
     server_tls_ctxs:               tls::TlsServerCtx[>..]         = [],
+    server_tls_ctxs_sig:           u64                            = 0,
+    server_tls_ctxs_sig_valid:     bool                           = false,
     client_tls_ctx:                tls::TlsClientCtx              = tls::TlsClientCtx { .. },
     client_tls_ctx_insecure:       bool                           = false,
     has_client_tls_ctx:            bool                           = false,
