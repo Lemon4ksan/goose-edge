@@ -4,3 +4,8 @@ build/
 *.obj
 .DS_Store
 .lit/cache
+
+# clutch build cache metadata and shards
+.clutch-last-build.json
+.clutch-layout.json
+clutch_shards/

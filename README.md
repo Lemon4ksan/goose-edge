@@ -107,6 +107,8 @@ just test
 just build
 ```
 
+When `clutch` is on `PATH`, `just build`, `just test`, and the SLOC profile recipes use it as the C backend with `clutch.toml` (parallel shards and cached object files). Set `GOOSE_NO_CLUTCH=1` to bypass it or `GOOSE_CC` to force a compiler. Generated `.clutch-last-build.json`, `.clutch-layout.json`, and `clutch_shards/` are ignored by Git.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
