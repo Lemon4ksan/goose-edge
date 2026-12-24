@@ -192,6 +192,8 @@ fn commit_staged_coordinator_state(
     core::secure_zeroize_slice(st.control.bearer_token[..]);
 
     st.config_version = staged.config_version;
+    st.topology_version = staged.topology_version;
+    st.health_version = staged.health_version;
     st.started_at_sec = staged.started_at_sec;
     st.is_draining = staged.is_draining;
     if staged.runtime.node_id.len > 0 {

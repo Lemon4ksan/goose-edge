@@ -594,6 +594,24 @@ fn test_trusted_proxy_and_client_hello_reasm() {
     dataplane_internal::record_upstream_passive_failure(ow, osnap, 0, 0, 2000000000);
     assert(!osnap.pools[0].cluster.targets[0].is_healthy);
     assert(osnap.pools[0].cluster.targets[1].is_healthy);
+
+    // Shared exchange taxonomy and PollPlan contract.
+    assert(!dataplane_internal::exchange_failure_is_upstream(
+        dataplane_internal::ExchangeFailureKind.ClientWrite,
+    ));
+    assert(dataplane_internal::exchange_failure_is_upstream(
+        dataplane_internal::ExchangeFailureKind.UpstreamTimeout,
+    ));
+    assert(dataplane_internal::exchange_failure_status(
+        dataplane_internal::ExchangeFailureKind.UpstreamTimeout,
+    ) == 504);
+    assert(dataplane_internal::exchange_failure_code(
+        dataplane_internal::ExchangeFailureKind.ClientWrite,
+    ) == "client_write_err");
+    let plan = dataplane_internal::PollPlan {
+        want_read: true, want_write: true, local_work: false, deadline_ns: 42,
+    };
+    assert(dataplane_internal::poll_interest_from_plan(plan) == core::PollInterest.ReadWrite);
 }
 
 fn main() {

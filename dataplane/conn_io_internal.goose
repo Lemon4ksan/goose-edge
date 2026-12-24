@@ -11,6 +11,7 @@ import .types;
 import .proxy_core_internal;
 import .runtime_types;
 import .runtime_internal;
+import .tunnel_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;

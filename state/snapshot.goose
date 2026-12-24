@@ -20,6 +20,8 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
     defer if !committed { zeroize_runtime_snapshot(out); };
 
     out.config_version = st.config_version;
+    out.topology_version = st.topology_version;
+    out.health_version = st.health_version;
     out.is_draining = st.is_draining;
     out.runtime = st.runtime;
     out.maintenance_html = st.maintenance_html;

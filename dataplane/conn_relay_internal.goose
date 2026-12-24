@@ -15,6 +15,7 @@ import .conn_fsm;
 import .conn_upstream_internal;
 import .stream_shared_internal;
 import .h2_slot_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace http = wing_http;
@@ -1209,10 +1210,12 @@ fn desired_upstream_poll_interest(
     let want_read = !slot.upstream_eof &&
         urx_room &&
         (!slot.has_upstream_tls || tls_side_rx_has_room(w, slot.upstream_tls_buf_idx));
-    if want_read && want_write { return core::PollInterest.ReadWrite; }
-    if want_read { return core::PollInterest.Read; }
-    if want_write { return core::PollInterest.Write; }
-    return core::PollInterest.None;
+    return poll_interest_from_plan(PollPlan {
+        want_read:   want_read,
+        want_write:  want_write,
+        local_work:  false,
+        deadline_ns: slot.deadline_ns,
+    });
 }
 
 fn sync_conn_poll_interests(

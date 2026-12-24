@@ -53,6 +53,9 @@ Runtime and types:
   buffer types, constants.
 - `runtime_internal.goose`: slot allocation, buffer pools, deadlines, eviction, IP
   tables, telemetry/log emission, outlier state.
+- `exchange_internal.goose`: `ExchangeFailureKind`, exchange status/code mapping,
+  `PollPlan` readiness contract.
+- `tunnel_internal.goose`: dedicated L4 tunnel buffer allocation, reuse, and release.
 - `worker.goose`: worker init/close, snapshot reconcile, accept path, event loop step.
 - `worker_internal.goose`: epoll dispatch, deadline sweep, ready queues, snapshot
   active-connection sync.
@@ -111,10 +114,19 @@ HTTP/3:
 
 - `types.goose`: config schema types and constants.
 - `config.goose`: public parse/validate facade.
-- `parse.goose`, `parse_json_internal.goose`, `parse_pools_internal.goose`: JSON
-  parser.
+- `parse.goose`: top-level root member dispatch and `parse_config_json`.
+- `parse_primitives_internal.goose`: bounded JSON primitive readers.
+- `parse_listeners_internal.goose`: listeners, SNI certs, ALPN, trusted proxies.
+- `parse_control_acme_internal.goose`: control and ACME sections.
+- `parse_pools_internal.goose`: pools, targets, health checks, outlier/retry, discovery.
+- `parse_routes_runtime_internal.goose`: routes, rate limit, runtime and compression.
 - `env_internal.goose`: environment overrides.
-- `validate.goose`, `validate_internal.goose`: schema and cross-reference validation.
+- `validate.goose`: public validation facade.
+- `validate_core_internal.goose`: shared domain/name validation helpers.
+- `validate_listeners_internal.goose`: listener and mTLS validation.
+- `validate_control_acme_internal.goose`: control and ACME validation.
+- `validate_pools_internal.goose`: pool, target, health, outlier, retry validation.
+- `validate_routes_runtime_internal.goose`: routes, TCP listener pool refs, runtime limits.
 
 ## Test layout
 

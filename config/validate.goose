@@ -6,7 +6,10 @@ namespace config;
 import std;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
-import .validate_internal;
+import .validate_listeners_internal;
+import .validate_control_acme_internal;
+import .validate_pools_internal;
+import .validate_routes_runtime_internal;
 
 namespace core = wing_core;
 

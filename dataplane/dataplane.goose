@@ -11,6 +11,8 @@ import state.state;
 import acme_mgr.acme_mgr;
 
 import .types;
+import .exchange_internal;
+import .tunnel_internal;
 import .http1_parse_internal;
 import .http1_frontend;
 import .proxy_core_internal;

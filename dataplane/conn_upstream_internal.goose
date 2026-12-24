@@ -15,6 +15,8 @@ import .proxy_core_internal;
 import .proxy_core;
 import .runtime_types;
 import .runtime_internal;
+import .tunnel_internal;
+import .exchange_internal;
 import .conn_io_internal;
 import .conn_fsm;
 
@@ -1441,7 +1443,8 @@ fn fail_exchange_client_write(
 ) {
     close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.CloseSocket, now_ns);
     let sc = if slot.resp_head_sent { slot.last_resp_status } else { 0 };
-    emit_h1_slot_access_log(w, snap, slot, sc, "client_write_err", now_ns);
+    let code = exchange_failure_code(ExchangeFailureKind.ClientWrite);
+    emit_h1_slot_access_log(w, snap, slot, sc, code, now_ns);
     enter_closing_stage(slot, now_ns);
 }
 

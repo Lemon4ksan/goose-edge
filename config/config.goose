@@ -9,10 +9,17 @@ import json;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 
 import .types;
-import .parse_json_internal;
+import .parse_primitives_internal;
+import .parse_listeners_internal;
+import .parse_control_acme_internal;
 import .parse_pools_internal;
+import .parse_routes_runtime_internal;
 import .parse;
-import .validate_internal;
+import .validate_core_internal;
+import .validate_listeners_internal;
+import .validate_control_acme_internal;
+import .validate_pools_internal;
+import .validate_routes_runtime_internal;
 import .validate;
 import .env_internal;
 

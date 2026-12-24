@@ -112,10 +112,20 @@ cross-section references. `state/snapshot.goose` and
 
 Snapshot changes are consumed by `worker_reconcile_snapshot`:
 
-- topology changes remap live slots by pool/target identity and reconcile limiters;
+- `topology_version` tracks listeners, pools, targets, routes, TLS/ACME material and
+  triggers slot remap, limiter reconcile, outlier/retry reconcile, and TLS context sync;
+- `health_version` tracks health, ejection, draining, and weight changes and updates the
+  worker's view without remapping live connections or touching TLS contexts;
+- legacy snapshots with `topology_version == 0` fall back to full reconcile on
+  `config_version` changes;
 - server TLS contexts are rebuilt only when the TLS signature
   (`calc_worker_tls_ctxs_sig`) changes;
 - outlier and retry budget state is preserved across reloads by pool and target ID.
+
+Exchange failures use `dataplane_internal::ExchangeFailureKind` (`exchange_internal.goose`)
+to decide whether a failure affects upstream health, which HTTP status to return, and
+which access-log code to emit. Poll interest is built through `PollPlan` and
+`poll_interest_from_plan` so readiness and local work stay on one contract.
 
 Control API commands are parsed in `control/` and applied by the coordinator. Reload
 rejects boot-pinned listener, control, and ACME topology changes with status 409.

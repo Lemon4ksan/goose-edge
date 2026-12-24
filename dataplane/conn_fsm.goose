@@ -13,6 +13,7 @@ import .runtime_types;
 import .runtime_internal;
 import .conn_io_internal;
 import .stream_shared_internal;
+import .exchange_internal;
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -341,10 +342,12 @@ fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) 
         crx_room &&
         !(slot.stage == ConnStage.TlsHandshake && slot.head_64k_buf_idx >= 0) &&
         (!slot.has_client_tls || dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx));
-    if want_read && want_write { return core::PollInterest.ReadWrite; }
-    if want_read { return core::PollInterest.Read; }
-    if want_write { return core::PollInterest.Write; }
-    return core::PollInterest.None;
+    return dataplane_internal::poll_interest_from_plan(dataplane_internal::PollPlan {
+        want_read:   want_read,
+        want_write:  want_write,
+        local_work:  false,
+        deadline_ns: slot.deadline_ns,
+    });
 }
 
 fn head_64k_drain_has_room(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {

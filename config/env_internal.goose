@@ -7,7 +7,8 @@ import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
 import .types;
-import .validate_internal;
+import .validate_core_internal;
+import .validate_control_acme_internal;
 import .validate;
 
 struct CheckedAcmeEnv {
