@@ -88,6 +88,41 @@ fn drain_h2_chunked_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2
     return true;
 }
 
+fn consume_h2_fixed_req_body(
+    w:      dataplane::WorkerRuntime&,
+    stream: dataplane::H2StreamSlot&,
+    n:      i64,
+) {
+    let had_body = stream.req_body_bytes > 0;
+    h2_slab_consume(
+        w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, n,
+    );
+    stream.req_remaining = core::sub_sat_i64(stream.req_remaining, n);
+    if stream.req_remaining == 0 { stream.req_done = true; }
+    note_h2_req_body_drained(w, stream, had_body);
+}
+
+// Spills one request-body slab chunk into the upstream TX buffer after a plain-TCP EAGAIN
+// so the stream keeps a real pending buffer and the poller waits for EPOLLOUT instead of spin.
+fn spill_h2_fixed_req_body_to_tx(
+    w:        dataplane::WorkerRuntime&,
+    stream:   dataplane::H2StreamSlot&,
+    activity: bool&,
+) -> bool {
+    guard ensure_h2_stream_tx_buf(w, stream) else { return false; }
+    let tbi = stream.upstream_tx_buf_idx as i64;
+    guard tbi >= 0 && tbi < w.io_16k_bufs.len else { return false; }
+    let raw = h2_slab_peek(w, stream.req_body_head_slab);
+    guard raw.len > 0 else { return true; }
+    let utx .= w.io_16k_bufs[tbi].data;
+    let space = utx.cap - utx.len;
+    let take = min(min(raw.len, stream.req_remaining), space);
+    guard take > 0 && take <= raw.len && utx.try_append(raw[..take]) else { return false; }
+    consume_h2_fixed_req_body(w, stream, take);
+    activity = true;
+    return true;
+}
+
 fn drain_h2_fixed_req_body_plain_once(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
@@ -97,15 +132,12 @@ fn drain_h2_fixed_req_body_plain_once(
     let n = net::tcp_send(stream.upstream_fd, raw);
     if n > 0 {
         stream.upstream_wrote_any = true;
-        let had_body = stream.req_body_bytes > 0;
-        h2_slab_consume(
-            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, n,
-        );
-        stream.req_remaining = core::sub_sat_i64(stream.req_remaining, n);
-        if stream.req_remaining == 0 { stream.req_done = true; }
-        note_h2_req_body_drained(w, stream, had_body);
+        consume_h2_fixed_req_body(w, stream, n);
         activity = true;
         return true;
+    }
+    if n == -2 {
+        let _ = spill_h2_fixed_req_body_to_tx(w, stream, activity);
     }
     return false;
 }
@@ -120,13 +152,7 @@ fn drain_h2_fixed_req_body_tls_once(
     if wn > 0 {
         stream.upstream_wrote_any = true;
         stream.upstream_tls_wire_pending = true;
-        let had_body = stream.req_body_bytes > 0;
-        h2_slab_consume(
-            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, wn,
-        );
-        stream.req_remaining = core::sub_sat_i64(stream.req_remaining, wn);
-        if stream.req_remaining == 0 { stream.req_done = true; }
-        note_h2_req_body_drained(w, stream, had_body);
+        consume_h2_fixed_req_body(w, stream, wn);
         activity = true;
     }
     if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
@@ -192,11 +218,7 @@ fn drain_h2_fixed_req_body_relay(
         stream.req_done = rel.req_done;
         stream.req_remaining = rel.req_remaining;
         if acc == 0 { break; }
-        let had_body = stream.req_body_bytes > 0;
-        h2_slab_consume(
-            w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, acc,
-        );
-        note_h2_req_body_drained(w, stream, had_body);
+        consume_h2_fixed_req_body(w, stream, acc);
         activity = true;
     }
     return true;
@@ -873,16 +895,18 @@ fn send_h2_fast_scratch_body(
     body_off:   i64&,
     now_ns:     u64,
 ) -> bool {
-    let avail = n - body_off;
+    let start = body_off;
+    let avail = n - start;
     let take = min(avail, stream.resp_remaining);
-    let end = body_off + take;
-    guard take > 0 && body_off >= 0 && end >= body_off && end <= n &&
+    let end = start + take;
+    guard take > 0 && start >= 0 && end >= start && end <= n &&
         end <= w.io_scratch.len else { return true; }
     let is_tail = take == stream.resp_remaining;
     let scratch_slice = w.io_scratch[..];
-    guard end <= scratch_slice.len else { return true; }
+    guard start >= 0 && start <= end && end <= scratch_slice.len else { return true; }
+    let body_view = scratch_slice[start..end];
     let sent, ok_d = http2::h2_edge_send_data(
-        slot.h2_sess, stream.stream_id, scratch_slice[body_off..end], is_tail,
+        slot.h2_sess, stream.stream_id, body_view, is_tail,
     );
     if sent > 0 {
         stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
@@ -929,16 +953,20 @@ fn try_send_compressed_h2_fast_resp(
     ) else {
         return 0;
     }
-    let body_end = meta.consumed + meta.content_len;
+    let body_start = meta.consumed;
+    let body_end = body_start + meta.content_len;
     var comp_buf: u8[>..] = [];
     defer comp_buf.clear();
     let scratch_slice = w.io_scratch[..];
-    guard meta.consumed >= 0 && body_end >= meta.consumed && body_end <= scratch_slice.len &&
-        dataplane_internal::compress_response_body(
-            enc, snap.runtime.compression.level, scratch_slice[meta.consumed..body_end], comp_buf,
-        ) && comp_buf.len < meta.content_len else {
-            return 0;
-        }
+    guard body_start >= 0 && body_start <= body_end && body_end <= scratch_slice.len else {
+        return 0;
+    }
+    let body_view = scratch_slice[body_start..body_end];
+    guard dataplane_internal::compress_response_body(
+        enc, snap.runtime.compression.level, body_view, comp_buf,
+    ) && comp_buf.len < meta.content_len else {
+        return 0;
+    }
     guard dataplane_internal::apply_compressed_response_headers_spill(
         enc, comp_buf.len, w.up_head_scratch.headers, out_arena,
     ) else {

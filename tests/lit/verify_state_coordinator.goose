@@ -793,10 +793,12 @@ fn test_active_health_stepping() {
         ..
     };
     state::apply_telemetry_batch(st, pass_fail, 2010);
-    assert(st.pools[0].cluster.targets[0].is_healthy); // max_fails == 2 -> 1st fail stays Up
+    // Last live target is never ejected by passive failures, even past max_fails.
+    assert(st.pools[0].cluster.targets[0].is_healthy);
     state::apply_telemetry_batch(st, pass_fail, 2011);
-    assert(!st.pools[0].cluster.targets[0].is_healthy); // 2nd fail trips Down
-    assert(st.config_version == 3);
+    assert(st.pools[0].cluster.targets[0].is_healthy);
+    assert(st.pools[0].cluster.targets[0].fails == 0);
+    assert(st.config_version == 2);
 }
 
 fn test_disk_certs_and_snapshot_default_cert() {
@@ -1347,7 +1349,8 @@ fn test_passive_fail_recovery_and_outlier_guard() {
     js.append("\"bind_port\":8080,\"protocol\":\"http\"}],");
     js.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
     js.append("\"pools\":[{\"name\":\"p-plain\",\"max_fails\":3,\"health_check\":{\"enabled\":false},");
-    js.append("\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":18081}]},");
+    js.append("\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":18081},");
+    js.append("{\"id\":\"t1b\",\"host\":\"127.0.0.1\",\"port\":18083}]},");
     js.append("{\"name\":\"p-out\",\"max_fails\":3,\"health_check\":{\"enabled\":false},");
     js.append("\"outlier_detection\":{\"enabled\":true,\"consecutive_5xx\":3},");
     js.append("\"targets\":[{\"id\":\"t2\",\"host\":\"127.0.0.1\",\"port\":18082}]}],");

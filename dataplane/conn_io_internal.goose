@@ -440,11 +440,34 @@ fn flush_upstream_tls_handshake_tx(w: dataplane::WorkerRuntime&, slot: dataplane
     return flush_raw_wire_buf(slot.upstream_fd, tbuf.tx);
 }
 
+fn flush_client_tls_tx_buf<B>(
+    w:      dataplane::WorkerRuntime&,
+    slot:   dataplane::ConnSlot&,
+    app_tx: B&,
+) -> bool {
+    let has_app = app_tx.len > 0;
+    if !has_app && slot.client_tls_buf_idx < 0 && !slot.client_tls_wire_pending {
+        return true;
+    }
+    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
+    let ti = slot.client_tls_buf_idx as i64;
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
+    let ttx .= w.tls_bufs[ti].tx;
+    return flush_tls_side_tx(
+        slot.client_fd, slot.client_tls, app_tx,
+        ttx, slot.client_tls_wire_pending, w.io_scratch[..],
+    );
+}
+
 fn flush_client_tls_tx(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
     bi:   i64,
 ) -> bool {
+    let tbi = slot.tunnel_buf_idx as i64;
+    if tbi >= 0 && tbi < w.tunnel_bufs.len {
+        return flush_client_tls_tx_buf(w, slot, w.tunnel_bufs[tbi].client_tx);
+    }
     let has_app = bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_tx.len > 0;
     if !has_app && slot.client_tls_buf_idx < 0 && !slot.client_tls_wire_pending {
         return true;
@@ -472,6 +495,10 @@ fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> 
     if slot.has_client_tls {
         return flush_client_tls_tx(w, slot, bi);
     }
+    let tbi = slot.tunnel_buf_idx as i64;
+    if tbi >= 0 && tbi < w.tunnel_bufs.len {
+        return flush_plain_side_tx(slot.client_fd, w.tunnel_bufs[tbi].client_tx);
+    }
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
     return flush_plain_side_tx(slot.client_fd, w.h1_bufs[bi].client_tx);
 }
@@ -492,11 +519,11 @@ fn flush_upstream_tls_tx<B>(
     );
 }
 
-fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
-    guard slot.upstream_fd >= 0 else { return true; };
-    let bi = slot.h1_buf_idx as i64;
-    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
-    let app_tx .= w.h1_bufs[bi].upstream_tx;
+fn flush_upstream_tx_buf<B>(
+    w:      dataplane::WorkerRuntime&,
+    slot:   dataplane::ConnSlot&,
+    app_tx: B&,
+) -> bool {
     let prev_len = app_tx.len;
     let ok = if slot.has_upstream_tls {
         flush_upstream_tls_tx(w, slot, app_tx)
@@ -505,6 +532,17 @@ fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
     };
     if app_tx.len < prev_len { slot.upstream_wrote_any = true; }
     return ok;
+}
+
+fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard slot.upstream_fd >= 0 else { return true; };
+    let tbi = slot.tunnel_buf_idx as i64;
+    if tbi >= 0 && tbi < w.tunnel_bufs.len {
+        return flush_upstream_tx_buf(w, slot, w.tunnel_bufs[tbi].upstream_tx);
+    }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
+    return flush_upstream_tx_buf(w, slot, w.h1_bufs[bi].upstream_tx);
 }
 
 fn pump_plain_side_rx<B>(
@@ -766,7 +804,23 @@ fn pump_client_head_or_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     return pump_client_into_buf(w, slot, w.head_4k_bufs[b4].data);
 }
 
+fn pump_client_rx_into<B>(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&, app_rx: B&) -> bool {
+    if slot.head_64k_buf_idx >= 0 {
+        drain_head_64k_spill_into_buf(w, slot, app_rx);
+        if slot.head_64k_buf_idx >= 0 {
+            return true;
+        }
+    }
+    return pump_client_into_buf(w, slot, app_rx);
+}
+
 fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    if slot.is_tcp_stream {
+        guard ensure_conn_tunnel_buf(w, slot) else { return false; }
+        let tbi = slot.tunnel_buf_idx as i64;
+        guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
+        return pump_client_rx_into(w, slot, w.tunnel_bufs[tbi].client_rx);
+    }
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
@@ -780,21 +834,31 @@ fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> b
     return pump_client_into_buf(w, slot, w.h1_bufs[bi].client_rx);
 }
 
-fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
-    guard slot.upstream_fd >= 0 else { return true; };
-    guard ensure_conn_h1_buf(w, slot) else { return false; }
-    let bi = slot.h1_buf_idx as i64;
-    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+fn pump_upstream_rx_into<B>(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&, app_rx: B&) -> bool {
     if !slot.has_upstream_tls {
-        return pump_plain_side_rx(slot.upstream_fd, w.h1_bufs[bi].upstream_rx, slot.upstream_eof, w.io_scratch[..]);
+        return pump_plain_side_rx(slot.upstream_fd, app_rx, slot.upstream_eof, w.io_scratch[..]);
     }
     let ti = ensure_and_get_upstream_tls_idx(w, slot);
-    guard ti >= 0 && ti < w.tls_bufs.len && bi < w.h1_bufs.len else { return false; }
+    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
     return pump_tls_side_rx(
-        slot.upstream_fd, slot.upstream_tls, w.h1_bufs[bi].upstream_rx,
+        slot.upstream_fd, slot.upstream_tls, app_rx,
         w.tls_bufs[ti].rx, w.tls_bufs[ti].tx, slot.upstream_eof,
         slot.upstream_tls_more_in, slot.upstream_tls_wire_pending, w.io_scratch[..],
     );
+}
+
+fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    guard slot.upstream_fd >= 0 else { return true; };
+    if slot.is_tcp_stream {
+        guard ensure_conn_tunnel_buf(w, slot) else { return false; }
+        let tbi = slot.tunnel_buf_idx as i64;
+        guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
+        return pump_upstream_rx_into(w, slot, w.tunnel_bufs[tbi].upstream_rx);
+    }
+    guard ensure_conn_h1_buf(w, slot) else { return false; }
+    let bi = slot.h1_buf_idx as i64;
+    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    return pump_upstream_rx_into(w, slot, w.h1_bufs[bi].upstream_rx);
 }
 
 fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
@@ -825,6 +889,8 @@ fn release_worker_tls_ctxs(w: dataplane::WorkerRuntime&) {
         }
     }
     w.server_tls_ctxs.clear();
+    w.server_tls_ctxs_sig = 0;
+    w.server_tls_ctxs_sig_valid = false;
     if w.has_client_tls_ctx {
         tls::tls_client_ctx_close(w.client_tls_ctx);
         w.client_tls_ctx = tls::TlsClientCtx { .. };
@@ -924,6 +990,92 @@ fn build_listener_openssl_server_ctx(
     return ctx, true;
 }
 
+inline fn tls_sig_mix_u64(h: u64, v: u64) -> u64 {
+    return (h ^ v) * core::FNV1A_64_PRIME;
+}
+
+inline fn tls_sig_mix_slice(h: u64, s: const u8[:]) -> u64 {
+    return (h ^ core::fnv1a_64(s)) * core::FNV1A_64_PRIME;
+}
+
+inline fn tls_sig_flag(v: bool) -> u64 {
+    return if v { 1 } else { 0 };
+}
+
+inline fn tls_sig_backend_rank(p: config::TlsBackendPolicy) -> u64 {
+    return match p {
+        Pure => 2,
+        OpenSsl => 1,
+        _ => 0,
+    };
+}
+
+fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
+    var h = tls_sig_mix_u64(h_in, lcfg.alpn_protocols.len as u64);
+    for &tok in lcfg.alpn_protocols {
+        h = tls_sig_mix_slice(h, tok[..]);
+    }
+    return h;
+}
+
+fn tls_sig_mix_sni_config(h_in: u64, sc: const config::SniCertConfig&) -> u64 {
+    var h = tls_sig_mix_slice(h_in, sc.domain[..]);
+    h = tls_sig_mix_slice(h, sc.cert_file[..]);
+    h = tls_sig_mix_slice(h, sc.key_file[..]);
+    h = tls_sig_mix_slice(h, sc.client_ca_file[..]);
+    h = tls_sig_mix_u64(h, tls_sig_flag(sc.client_auth == config::ClientAuthMode.Required));
+    h = tls_sig_mix_u64(h, tls_sig_flag(sc.has_client_auth_override));
+    h = tls_sig_mix_u64(h, tls_sig_flag(sc.has_client_cert_header_override));
+    return tls_sig_mix_u64(h, tls_sig_flag(sc.client_cert_header));
+}
+
+fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
+    var h = tls_sig_mix_u64(h_in, tls_sig_flag(lcfg.protocol == config::ListenerProtocol.Https));
+    h = tls_sig_mix_u64(h, if lcfg.tls_min_version == tls::TlsMinVersion.Tls12 { 1 } else { 2 });
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.tls_enable_mlkem));
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.tls_require_mlkem));
+    h = tls_sig_mix_u64(h, tls_sig_backend_rank(lcfg.tls_backend));
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.client_auth == config::ClientAuthMode.Required));
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.enable_h2));
+    h = tls_sig_mix_slice(h, lcfg.client_ca_file[..]);
+    h = tls_sig_mix_slice(h, lcfg.tls.cert_file[..]);
+    h = tls_sig_mix_slice(h, lcfg.tls.key_file[..]);
+    h = tls_sig_mix_alpn(h, lcfg);
+    h = tls_sig_mix_u64(h, lcfg.sni_certs.len as u64);
+    for &sc in lcfg.sni_certs {
+        h = tls_sig_mix_sni_config(h, sc);
+    }
+    return h;
+}
+
+fn calc_worker_tls_ctxs_sig(
+    w:    const dataplane::WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+) -> u64 {
+    var h = core::FNV1A_64_OFFSET;
+    h = tls_sig_mix_u64(h, tls_sig_flag(w.force_pure_tls));
+    h = tls_sig_mix_u64(h, snap.listeners.len as u64);
+    for &lcfg in snap.listeners {
+        h = tls_sig_mix_listener(h, lcfg);
+    }
+    h = tls_sig_mix_u64(h, snap.sni_certs.len as u64);
+    for &meta in snap.sni_certs {
+        h = tls_sig_mix_slice(h, meta.domain[..]);
+        h = tls_sig_mix_u64(h, meta.cert_len as u64);
+        h = tls_sig_mix_u64(h, meta.key_len as u64);
+        h = tls_sig_mix_u64(h, (meta.listener_idx as u64));
+        h = tls_sig_mix_u64(h, tls_sig_flag(meta.is_default));
+    }
+    h = tls_sig_mix_u64(h, snap.acme_alpn_certs.len as u64);
+    for &am in snap.acme_alpn_certs {
+        h = tls_sig_mix_slice(h, am.domain[..]);
+        h = tls_sig_mix_u64(h, am.cert_len as u64);
+        h = tls_sig_mix_u64(h, am.key_len as u64);
+    }
+    h = tls_sig_mix_slice(h, snap.sni_cert_arena[..]);
+    return tls_sig_mix_slice(h, snap.sni_key_arena[..]);
+}
+
 fn reconcile_worker_server_tls_ctxs(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
@@ -934,18 +1086,29 @@ fn reconcile_worker_server_tls_ctxs(
         }
     }
     w.server_tls_ctxs.clear();
-    guard !w.force_pure_tls && tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) else {
-        return;
-    }
-    var li: i32 = 0;
-    for &lcfg in snap.listeners {
-        if listener_allows_openssl_server_ctx(w, lcfg) {
-            let ctx, _ = build_listener_openssl_server_ctx(snap, li);
-            w.server_tls_ctxs.push(ctx);
-        } else {
-            w.server_tls_ctxs.push(tls::TlsServerCtx { closed: true, .. });
+    if !w.force_pure_tls && tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
+        var li: i32 = 0;
+        for &lcfg in snap.listeners {
+            if listener_allows_openssl_server_ctx(w, lcfg) {
+                let ctx, _ = build_listener_openssl_server_ctx(snap, li);
+                w.server_tls_ctxs.push(ctx);
+            } else {
+                w.server_tls_ctxs.push(tls::TlsServerCtx { closed: true, .. });
+            }
+            li += 1;
         }
-        li += 1;
+    }
+    w.server_tls_ctxs_sig = calc_worker_tls_ctxs_sig(w, snap);
+    w.server_tls_ctxs_sig_valid = true;
+}
+
+fn sync_worker_server_tls_ctxs(
+    w:    dataplane::WorkerRuntime&,
+    snap: const state::RuntimeSnapshot&,
+) {
+    let sig = calc_worker_tls_ctxs_sig(w, snap);
+    if !w.server_tls_ctxs_sig_valid || sig != w.server_tls_ctxs_sig {
+        reconcile_worker_server_tls_ctxs(w, snap);
     }
 }
 
@@ -1184,8 +1347,7 @@ fn slot_has_client_tx_pending(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let bi = slot.h1_buf_idx as i64;
-    if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_tx.len > 0 {
+    if slot_client_tx_len(w, slot) > 0 {
         return true;
     }
     return slot.has_client_tls && (
@@ -1197,8 +1359,7 @@ fn slot_has_upstream_tx_pending(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let bi = slot.h1_buf_idx as i64;
-    if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].upstream_tx.len > 0 {
+    if slot_upstream_tx_len(w, slot) > 0 {
         return true;
     }
     return slot.has_upstream_tls && (
@@ -1242,7 +1403,6 @@ fn slot_tls_has_pending_local_work(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let bi = slot.h1_buf_idx as i64;
     if slot.has_client_tls {
         let c_pol = if stage_pumps_client_rx(slot.stage) {
             dataplane::TlsRxPumpPolicy.PumpRxAllowed
@@ -1266,11 +1426,7 @@ fn slot_tls_has_pending_local_work(
     } else {
         dataplane::TlsRxPumpPolicy.PumpRxSkipped
     };
-    let u_room = if bi >= 0 && bi < w.h1_bufs.len {
-        w.h1_bufs[bi].upstream_rx.len < w.h1_bufs[bi].upstream_rx.cap
-    } else {
-        true
-    };
+    let u_room = slot_upstream_rx_has_room(w, slot);
     return tls_side_has_pending_local_work(TlsLocalWorkProbe {
         app_rx_has_room: u_room,
         tls_tx_len:      tls_side_tx_len(w, slot.upstream_tls_buf_idx),
@@ -1289,23 +1445,17 @@ fn relay_buffers_have_local_work(
         slot.stage == dataplane::ConnStage.WsTunnel else {
         return false;
     }
-    let bi = slot.h1_buf_idx as i64;
+    // Early-response draining must wake on client readability or its deadline, not spin
+    // while waiting for the client to finish a slow body.
+    guard !slot.req_body_draining else { return false; }
     let ri = slot.relay_buf_idx as i64;
     if ri >= 0 && ri < w.relay_bufs.len {
         let rel .= w.relay_bufs[ri];
-        let utx_room = if bi >= 0 && bi < w.h1_bufs.len {
-            w.h1_bufs[bi].upstream_tx.len < w.h1_bufs[bi].upstream_tx.cap
-        } else {
-            true
-        };
+        let utx_room = slot_upstream_tx_has_room(w, slot);
         if proxy::relay_drain_to_upstream(rel).len > 0 && utx_room {
             return true;
         }
-        let ctx_room = if bi >= 0 && bi < w.h1_bufs.len {
-            w.h1_bufs[bi].client_tx.len < w.h1_bufs[bi].client_tx.cap
-        } else {
-            true
-        };
+        let ctx_room = slot_client_tx_has_room(w, slot);
         if proxy::relay_drain_to_client(rel).len > 0 && ctx_room {
             return true;
         }
@@ -1313,11 +1463,7 @@ fn relay_buffers_have_local_work(
     guard slot.stage == dataplane::ConnStage.RelayBody && slot.resp_head_parsed else {
         return false;
     }
-    let urx_empty = if bi >= 0 && bi < w.h1_bufs.len {
-        w.h1_bufs[bi].upstream_rx.len == 0
-    } else {
-        true
-    };
+    let urx_empty = slot_upstream_rx_len(w, slot) == 0;
     var r_mode = slot.resp_mode;
     var r_done = slot.resp_done;
     var u2c_empty = true;

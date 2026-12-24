@@ -347,6 +347,19 @@ fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) 
     return core::PollInterest.None;
 }
 
+fn head_64k_drain_has_room(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
+    let tbi = slot.tunnel_buf_idx as i64;
+    if tbi >= 0 && tbi < w.tunnel_bufs.len {
+        return w.tunnel_bufs[tbi].client_rx.len < w.tunnel_bufs[tbi].client_rx.cap;
+    }
+    let bi = slot.h1_buf_idx as i64;
+    if bi >= 0 && bi < w.h1_bufs.len {
+        return w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;
+    }
+    return slot.stage == ConnStage.TlsHandshake &&
+        dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx);
+}
+
 // Returns true when `slot` has buffered local work or state progression without waiting on I/O.
 fn conn_slot_has_pending_local_work(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
     if slot.stage == ConnStage.ConnectUpstream && slot.upstream_fd < 0 {
@@ -355,15 +368,8 @@ fn conn_slot_has_pending_local_work(w: const WorkerRuntime&, slot: const ConnSlo
     if slot.stage == ConnStage.KeepAliveIdle && dataplane_internal::slot_client_rx_len(w, slot) > 0 {
         return true;
     }
-    if slot.head_64k_buf_idx >= 0 {
-        let bi = slot.h1_buf_idx as i64;
-        if bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap {
-            return true;
-        }
-        if slot.stage == ConnStage.TlsHandshake &&
-            dataplane_internal::tls_side_rx_has_room(w, slot.client_tls_buf_idx) {
-            return true;
-        }
+    if slot.head_64k_buf_idx >= 0 && head_64k_drain_has_room(w, slot) {
+        return true;
     }
     let c_pending = dataplane_internal::slot_has_client_tx_pending(w, slot);
     if slot.stage == ConnStage.Closing {

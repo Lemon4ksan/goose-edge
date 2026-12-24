@@ -265,19 +265,19 @@ fn enter_sni_passthrough_tunnel(
     let now_ms = calc_eff_now_ms(now_ns);
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
     guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
-    guard ensure_conn_h1_buf(w, slot) else { return false; }
-    let bi = slot.h1_buf_idx as i64;
+    guard ensure_conn_tunnel_buf(w, slot) else { return false; }
+    let tbi = slot.tunnel_buf_idx as i64;
     let b4 = slot.head_4k_buf_idx as i64;
     let b64 = slot.head_64k_buf_idx as i64;
-    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
     if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
-        drain_head_64k_spill_into_buf(w, slot, w.h1_bufs[bi].client_rx);
+        drain_head_64k_spill_into_buf(w, slot, w.tunnel_bufs[tbi].client_rx);
     } else if b4 >= 0 && b4 < w.head_4k_bufs.len && w.head_4k_bufs[b4].data.len > 0 {
         let src = w.head_4k_bufs[b4].data[..];
-        guard w.h1_bufs[bi].client_rx.try_append(src) else { return false; }
+        guard w.tunnel_bufs[tbi].client_rx.try_append(src) else { return false; }
         free_head_4k_buf(w, slot.head_4k_buf_idx);
     }
-    guard li < snap.listeners.len && pi < snap.pools.len && bi < w.h1_bufs.len else { return false; }
+    guard li < snap.listeners.len && pi < snap.pools.len && tbi < w.tunnel_bufs.len else { return false; }
     slot.is_tcp_stream = true;
     slot.send_proxy_v2 = route.proxy_protocol_v2;
     slot.tcp_dst_port = snap.listeners[li].bind_port;
@@ -286,7 +286,7 @@ fn enter_sni_passthrough_tunnel(
     slot.route_idx = -1;
     slot.indices_orphaned = false;
     let _ = slot.pool_name.try_set(snap.pools[pi].name[..]);
-    let _ = w.h1_bufs[bi].req_head.method.try_set("TCP");
+    let _ = w.tunnel_bufs[tbi].req_head.method.try_set("TCP");
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
     slot.allow_retry_connect = true;
@@ -985,9 +985,9 @@ fn init_tcp_stream_accept_slot(
     let now_ms = calc_eff_now_ms(now_ns);
     let worker_cap = calc_worker_target_cap(pool.max_conns_per_target, snap.runtime.workers);
     guard has_selectable_target_masked(pool.cluster, 0, worker_cap, now_ms) else { return false; }
-    guard ensure_conn_h1_buf(w, slot) else { return false; }
-    let bi = slot.h1_buf_idx as i64;
-    guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
+    guard ensure_conn_tunnel_buf(w, slot) else { return false; }
+    let tbi = slot.tunnel_buf_idx as i64;
+    guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
 
     slot.is_tcp_stream = true;
     slot.send_proxy_v2 = lcfg.proxy_protocol_v2;
@@ -997,7 +997,7 @@ fn init_tcp_stream_accept_slot(
     slot.route_idx = -1;
     slot.indices_orphaned = false;
     let _ = slot.pool_name.try_set(pool.name[..]);
-    let _ = w.h1_bufs[bi].req_head.method.try_set("TCP");
+    let _ = w.tunnel_bufs[tbi].req_head.method.try_set("TCP");
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
     slot.allow_retry_connect = true;
@@ -1063,15 +1063,15 @@ fn enter_tcp_stream_tunnel(
 ) {
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
-    guard ensure_conn_h1_buf(w, slot) else {
+    guard ensure_conn_tunnel_buf(w, slot) else {
         close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
         enter_closing_stage(slot, now_ns);
         return;
     }
-    let bi = slot.h1_buf_idx as i64;
+    let tbi = slot.tunnel_buf_idx as i64;
     if slot.send_proxy_v2 {
-        guard bi >= 0 && bi < w.h1_bufs.len && dataplane::encode_proxy_protocol_v2(
-            slot.client_ip[..], slot.tcp_dst_port, w.h1_bufs[bi].upstream_tx,
+        guard tbi >= 0 && tbi < w.tunnel_bufs.len && dataplane::encode_proxy_protocol_v2(
+            slot.client_ip[..], slot.tcp_dst_port, w.tunnel_bufs[tbi].upstream_tx,
         ) else {
             emit_h1_slot_access_log(w, snap, slot, 502, "proxy_v2_overflow", now_ns);
             close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.AbortFailure, now_ns);
@@ -1117,6 +1117,8 @@ fn try_select_tcp_stream_retry(
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
 ) -> bool {
+    let tbi = slot.tunnel_buf_idx as i64;
+    if tbi >= 0 && tbi < w.tunnel_bufs.len { w.tunnel_bufs[tbi].upstream_tx.clear(); }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.clear(); }
     slot.target_idx = -1;
@@ -1386,8 +1388,7 @@ fn step_stage_send_upstream_head(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    let bi = slot.h1_buf_idx as i64;
-    let utx_len = if bi >= 0 && bi < w.h1_bufs.len { w.h1_bufs[bi].upstream_tx.len } else { 0 };
+    let utx_len = slot_upstream_tx_len(w, slot);
     let tls_pending = slot.has_upstream_tls && (
         tls_side_tx_len(w, slot.upstream_tls_buf_idx) > 0 || slot.upstream_tls_wire_pending
     );
@@ -1427,6 +1428,20 @@ fn fail_exchange_with_502(
     } else {
         emit_h1_slot_access_log(w, snap, slot, slot.last_resp_status, "upstream_abort", now_ns);
     }
+    enter_closing_stage(slot, now_ns);
+}
+
+// Aborts an exchange because writing to the client socket failed. The upstream target may be
+// healthy; never charge a client-side write failure to passive health or outlier counters.
+fn fail_exchange_client_write(
+    w:      dataplane::WorkerRuntime&,
+    snap:   state::RuntimeSnapshot&,
+    slot:   dataplane::ConnSlot&,
+    now_ns: u64,
+) {
+    close_slot_upstream(w, snap, slot, dataplane::UpstreamEndMode.CloseSocket, now_ns);
+    let sc = if slot.resp_head_sent { slot.last_resp_status } else { 0 };
+    emit_h1_slot_access_log(w, snap, slot, sc, "client_write_err", now_ns);
     enter_closing_stage(slot, now_ns);
 }
 
@@ -1685,7 +1700,7 @@ fn forward_interim_1xx_head(
     slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, raw_head_len as u64);
     h1.upstream_rx.compact_wire_buffer(raw_head_len);
     guard flush_client_tx(w, slot) else {
-        fail_exchange_with_502(w, snap, dec, slot, now_ns);
+        fail_exchange_client_write(w, snap, slot, now_ns);
         return false;
     }
     return true;

@@ -552,7 +552,8 @@ fn apply_telemetry_batch(
     }
 
     let skip_hard_down = pool.outlier_detection.enabled && !pool.health_check_enabled;
-    if batch.passive_failure && !skip_hard_down {
+    let keep_last_live = !state_internal::pool_has_other_live_target(pool, t_i);
+    if batch.passive_failure && !skip_hard_down && !keep_last_live {
         let prev_healthy = tgt.is_healthy;
         let prev_state = tgt.health_state;
         proxy::record_upstream_failure(pool.cluster, batch.target_idx);

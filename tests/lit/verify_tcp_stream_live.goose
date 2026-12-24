@@ -147,6 +147,9 @@ fn test_tcp_config_and_snapshot() {
     assert(!config::validate_config(cfg));
     assert(config::parse_config_json("{\"listeners\":[{\"name\":\"t\",\"bind_port\":1080,\"protocol\":\"tcp\",\"tcp_pool\":\"missing\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"chimera\",\"targets\":[{\"id\":\"c0\",\"host\":\"127.0.0.1\",\"port\":11001}]}]}", cfg));
     assert(!config::validate_config(cfg));
+    // TCP listener with sni_passthrough still requires tcp_pool (otherwise every connection closes).
+    assert(config::parse_config_json("{\"listeners\":[{\"name\":\"t\",\"bind_port\":1080,\"protocol\":\"tcp\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"chimera\",\"targets\":[{\"id\":\"c0\",\"host\":\"127.0.0.1\",\"port\":11001}]}],\"sni_passthrough\":[{\"listener_name\":\"t\",\"domain\":\"pt.example.com\",\"pool\":\"chimera\"}]}", cfg));
+    assert(!config::validate_config(cfg));
     assert(config::parse_config_json("{\"listeners\":[{\"name\":\"t\",\"bind_port\":1080,\"protocol\":\"tcp\",\"tcp_pool\":\"chimera\",\"tls\":{\"cert_file\":\"a.crt\",\"key_file\":\"a.key\"}}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"chimera\",\"targets\":[{\"id\":\"c0\",\"host\":\"127.0.0.1\",\"port\":11001}]}]}", cfg));
     assert(!config::validate_config(cfg));
     assert(config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"bind_port\":8080,\"protocol\":\"http\",\"proxy_protocol_v2\":true}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"chimera\",\"targets\":[{\"id\":\"c0\",\"host\":\"127.0.0.1\",\"port\":11001}]}],\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"chimera\"}]}", cfg));

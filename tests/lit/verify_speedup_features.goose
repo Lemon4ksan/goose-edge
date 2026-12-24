@@ -65,6 +65,11 @@ fn test_proxy_v2_roundtrip_and_errors() {
     bad[0] = 0x58;
     assert(dataplane::parse_proxy_protocol_v2(bad[..], out) == dataplane::ProxyV2ParseStatus.Invalid);
 
+    // DGRAM protocol over TCP listener -> Invalid (reject protocol smuggling).
+    var dgram = hdr4;
+    dgram[13] = 0x12;
+    assert(dataplane::parse_proxy_protocol_v2(dgram[..], out) == dataplane::ProxyV2ParseStatus.Invalid);
+
     // IPv6 roundtrip
     var hdr6: u8[..128] = [];
     assert(dataplane::encode_proxy_protocol_v2("2001:db8::42", 8443, hdr6));
@@ -544,6 +549,51 @@ fn test_trusted_proxy_and_client_hello_reasm() {
         ..
     };
     assert(dataplane_internal::evict_tier_for_slot(drain_slot) == 6);
+
+    // Idle completed keep-alive visitors must be evicted before unfinished handshakes.
+    let hs_slot = dataplane::ConnSlot {
+        in_use:      true,
+        stage:       dataplane::ConnStage.TlsHandshake,
+        upstream_fd: -1,
+        ..
+    };
+    let idle_slot = dataplane::ConnSlot {
+        in_use:         true,
+        stage:          dataplane::ConnStage.KeepAliveIdle,
+        upstream_fd:    -1,
+        completed_reqs: 2,
+        ..
+    };
+    assert(dataplane_internal::evict_tier_for_slot(idle_slot) <
+        dataplane_internal::evict_tier_for_slot(hs_slot));
+
+    // SSE/SNI/TCP tunnels use compact 16 KiB buffers instead of 64 KiB HTTP/1 buffers.
+    var tw = dataplane::WorkerRuntime { .. };
+    var tslot = dataplane::ConnSlot { in_use: true, .. };
+    assert(dataplane_internal::ensure_conn_tunnel_buf(tw, tslot));
+    let tb_idx = tslot.tunnel_buf_idx as i64;
+    assert(tb_idx >= 0 && tb_idx < tw.tunnel_bufs.len);
+    assert(tw.tunnel_bufs[tb_idx].client_rx.cap == 16384);
+    assert(tw.tunnel_bufs[tb_idx].upstream_tx.cap == 16384);
+    dataplane_internal::free_tunnel_buf(tw, tslot.tunnel_buf_idx);
+    assert(tslot.tunnel_buf_idx < 0 && tw.free_tunnel_bufs.len == 1);
+
+    // Never eject the last live target: a single-target pool stays routable.
+    var osnap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(osnap);
+    var opool = state::SnapshotPool { .. };
+    assert(proxy::add_upstream_target_tls(opool.cluster, "127.0.0.1", 9001, 1, false, ""));
+    osnap.pools.push(opool);
+    var ow = dataplane::WorkerRuntime { .. };
+    dataplane_internal::record_upstream_passive_failure(ow, osnap, 0, 0, 1000000000);
+    assert(osnap.pools[0].cluster.targets[0].is_healthy);
+    assert(osnap.pools[0].cluster.targets[0].fails == 0);
+
+    assert(proxy::add_upstream_target_tls(osnap.pools[0].cluster, "127.0.0.1", 9002, 1, false, ""));
+    osnap.pools[0].cluster.max_fails = 1;
+    dataplane_internal::record_upstream_passive_failure(ow, osnap, 0, 0, 2000000000);
+    assert(!osnap.pools[0].cluster.targets[0].is_healthy);
+    assert(osnap.pools[0].cluster.targets[1].is_healthy);
 }
 
 fn main() {

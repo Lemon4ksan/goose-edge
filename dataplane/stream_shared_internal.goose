@@ -678,7 +678,8 @@ inline fn is_valid_proxy_v2_fam_proto(fam: u8, proto: u8) -> bool {
     let valid_fam = fam == PROXY_V2_FAM_INET ||
         fam == PROXY_V2_FAM_INET6 ||
         fam == PROXY_V2_FAM_UNIX;
-    let valid_proto = proto == PROXY_V2_PROTO_STREAM || proto == PROXY_V2_PROTO_DGRAM;
+    // PROXY v2 headers on TCP listeners must use STREAM; reject DGRAM smuggling.
+    let valid_proto = proto == PROXY_V2_PROTO_STREAM;
     return valid_fam && valid_proto;
 }
 

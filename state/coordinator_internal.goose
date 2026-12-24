@@ -320,6 +320,20 @@ fn step_due_tcp_health_probes(pool: state::CoordinatorPool&, now_ms: u64) -> i32
     return executed;
 }
 
+fn pool_has_other_live_target(
+    pool:     const state::CoordinatorPool&,
+    skip_idx: i64,
+) -> bool {
+    let now_ms = (core::as_nanos(core::monotonic_now()) / 1000000) as! i64;
+    for &t, i in pool.cluster.targets {
+        if i == skip_idx || t.draining { continue; }
+        let routable = t.is_healthy || t.health_state == proxy::UpstreamHealthState.Probing;
+        let ejected = t.ejected_until_ms > 0 && now_ms < t.ejected_until_ms;
+        if routable && !ejected { return true; }
+    }
+    return false;
+}
+
 const PASSIVE_FAIL_RECOVERY_MS: i64 = 10000;
 
 fn step_passive_target_recovery(pool: state::CoordinatorPool&, now_ms: u64) -> bool {
