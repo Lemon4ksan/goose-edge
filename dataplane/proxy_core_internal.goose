@@ -397,12 +397,17 @@ fn match_inline_sni_cert(
     certs:     const config::SniCertConfig[:],
     clean:     const u8[:],
     best_wild: i64&,
+    best_len:  i64&,
 ) -> i64 {
     best_wild = -1;
+    best_len = -1;
     for &sc, i in certs {
         let dom = sc.domain[..].trim_end_byte('.');
         if dom.eq_ascii_fold(clean) { return i; }
-        if best_wild < 0 && server::sni_pattern_matches(dom, clean) { best_wild = i; }
+        if server::sni_pattern_matches(dom, clean) && dom.len > best_len {
+            best_wild = i;
+            best_len = dom.len;
+        }
     }
     return -1;
 }
@@ -412,20 +417,25 @@ fn match_extra_sni_cert(
     listener_idx: i32,
     clean:        const u8[:],
     best_wild:    i64&,
+    best_len:     i64&,
 ) -> i64 {
     best_wild = -1;
+    best_len = -1;
     guard listener_idx >= 0 else { return -1; }
     for &ex, i in extras {
         if ex.listener_idx != listener_idx { continue; }
         let dom = ex.domain[..].trim_end_byte('.');
         if dom.eq_ascii_fold(clean) { return i; }
-        if best_wild < 0 && server::sni_pattern_matches(dom, clean) { best_wild = i; }
+        if server::sni_pattern_matches(dom, clean) && dom.len > best_len {
+            best_wild = i;
+            best_len = dom.len;
+        }
     }
     return -1;
 }
 
 // Resolves the best matching SNI override across `lcfg.sni_certs` and `snap.extra_sni_certs`
-// for `listener_idx`. Exact matches win over wildcards across both lists.
+// for `listener_idx`. Exact matches win over wildcards; longest wildcard wins across both lists.
 fn resolve_matched_sni_cert_config(
     snap:         const state::RuntimeSnapshot&,
     lcfg:         const config::ListenerConfig&,
@@ -436,24 +446,28 @@ fn resolve_matched_sni_cert_config(
     out_sc = config::SniCertConfig { .. };
     let clean = sni.trim_end_byte('.');
     guard clean.len > 0 else { return false; }
-    var wild_inline: i64 = -1;
-    let exact_inline = match_inline_sni_cert(lcfg.sni_certs[..], clean, wild_inline);
+    var wild_inline:     i64 = -1;
+    var wild_inline_len: i64 = -1;
+    let exact_inline = match_inline_sni_cert(lcfg.sni_certs[..], clean, wild_inline, wild_inline_len);
     if exact_inline >= 0 && exact_inline < lcfg.sni_certs.len {
         out_sc = lcfg.sni_certs[exact_inline];
         return true;
     }
-    var wild_extra: i64 = -1;
-    let exact_extra = match_extra_sni_cert(snap.extra_sni_certs[..], listener_idx, clean, wild_extra);
+    var wild_extra:     i64 = -1;
+    var wild_extra_len: i64 = -1;
+    let exact_extra = match_extra_sni_cert(
+        snap.extra_sni_certs[..], listener_idx, clean, wild_extra, wild_extra_len,
+    );
     if exact_extra >= 0 && exact_extra < snap.extra_sni_certs.len {
         copy_extra_sni_to_cert_cfg(snap.extra_sni_certs[exact_extra], out_sc);
         return true;
     }
-    if wild_inline >= 0 && wild_inline < lcfg.sni_certs.len {
-        out_sc = lcfg.sni_certs[wild_inline];
+    if wild_extra >= 0 && wild_extra < snap.extra_sni_certs.len && wild_extra_len > wild_inline_len {
+        copy_extra_sni_to_cert_cfg(snap.extra_sni_certs[wild_extra], out_sc);
         return true;
     }
-    if wild_extra >= 0 && wild_extra < snap.extra_sni_certs.len {
-        copy_extra_sni_to_cert_cfg(snap.extra_sni_certs[wild_extra], out_sc);
+    if wild_inline >= 0 && wild_inline < lcfg.sni_certs.len {
+        out_sc = lcfg.sni_certs[wild_inline];
         return true;
     }
     return false;
@@ -1012,25 +1026,26 @@ inline fn resolve_request_preferred_encoding(
     return negotiate_response_encoding(cfg, ae);
 }
 
-// Finds the best matching non-default SNI cert index in `certs` for normalized `norm_name`.
+// Finds the best matching non-default SNI cert index in `certs` scoped to `listener_idx`.
+// Uses single-label TLS wildcard matching and prefers exact matches then longest wildcards.
 fn find_matching_sni_cert_idx(
-    certs:     const state::SniCertMeta[:],
-    norm_name: const u8[:],
+    certs:        const state::SniCertMeta[:],
+    listener_idx: i32,
+    norm_name:    const u8[:],
 ) -> i64 {
-    var best_idx:  i64 = -1;
-    var best_tier: i32 = router_internal::HOST_TIER_NONE;
+    var best_wild_idx: i64 = -1;
+    var best_wild_len: i64 = -1;
     for &meta, i in certs {
         if meta.is_default || meta.domain.len == 0 { continue; }
-        let tier = router_internal::classify_host_match(meta.domain[..], norm_name);
-        if tier > best_tier && tier >= router_internal::HOST_TIER_WILDCARD {
-            best_idx = i;
-            best_tier = tier;
-            if tier == router_internal::HOST_TIER_EXACT {
-                return best_idx;
-            }
+        if meta.listener_idx >= 0 && meta.listener_idx != listener_idx { continue; }
+        let dom = meta.domain[..].trim_end_byte('.');
+        if dom.eq_ascii_fold(norm_name) { return i; }
+        if server::sni_pattern_matches(dom, norm_name) && dom.len > best_wild_len {
+            best_wild_idx = i;
+            best_wild_len = dom.len;
         }
     }
-    return best_idx;
+    return best_wild_idx;
 }
 
 fn resolve_effective_mtls_req(
@@ -1082,10 +1097,9 @@ fn is_non_strict_mtls_host_allowed(
 }
 
 // Verifies strict TLS SNI vs HTTP `Host`/`:authority` alignment (RFC 9110 §15.5.22 / RFC 9113 §9.1.2).
-// Under `strict_sni_host`, rejects empty SNI and allows exact case-insensitive match or H2
-// coalescing when both names resolve to the same wildcard certificate entry in `snap.sni_certs`.
-// Even when `strict_sni_host` is disabled, blocks reaching a per-SNI `client_auth=required` host
-// over a TLS session whose SNI did not enforce client certificates with the same CA.
+// Always enforces effective per-SNI and listener-level mTLS/CA isolation across HTTPS requests.
+// Under `strict_sni_host`, also rejects empty SNI and allows exact case-insensitive match or H2
+// coalescing only when both names resolve to the same listener-scoped single-label wildcard cert.
 fn is_sni_host_allowed(
     snap:         const state::RuntimeSnapshot&,
     listener_cfg: const config::ListenerConfig&,
@@ -1097,10 +1111,18 @@ fn is_sni_host_allowed(
         return true;
     }
     let clean_sni = tls_sni.trim_end_byte('.');
+    let li = if listener_idx >= 0 {
+        listener_idx
+    } else {
+        resolve_listener_idx_in_snap(snap, listener_cfg)
+    };
+    // Defense(sni-mtls-bypass): Enforce effective mTLS and client CA equivalence unconditionally
+    // so wildcard coalescing or strict_sni_host=false cannot cross mTLS boundaries.
+    guard is_non_strict_mtls_host_allowed(snap, listener_cfg, li, clean_sni, norm_host) else {
+        return false;
+    }
     if !listener_cfg.strict_sni_host {
-        // Defense(sni-mtls-bypass): Prevent routing to an mTLS-protected Host/authority over a
-        // non-mTLS (or different-CA) TLS SNI session even when strict_sni_host is disabled.
-        return is_non_strict_mtls_host_allowed(snap, listener_cfg, listener_idx, clean_sni, norm_host);
+        return true;
     }
     // Defense(sni-host-421): Reject HTTPS requests without TLS SNI under strict_sni_host so
     // clients cannot omit SNI to bypass Host/authority alignment checks.
@@ -1108,8 +1130,8 @@ fn is_sni_host_allowed(
     if clean_sni.eq_ascii_fold(norm_host) {
         return true;
     }
-    let sni_idx = find_matching_sni_cert_idx(snap.sni_certs[..], clean_sni);
-    let host_idx = find_matching_sni_cert_idx(snap.sni_certs[..], norm_host);
+    let sni_idx = find_matching_sni_cert_idx(snap.sni_certs[..], li, clean_sni);
+    let host_idx = find_matching_sni_cert_idx(snap.sni_certs[..], li, norm_host);
     if sni_idx >= 0 && sni_idx < snap.sni_certs.len && sni_idx == host_idx {
         return snap.sni_certs[sni_idx].domain[..].starts_with("*.");
     }

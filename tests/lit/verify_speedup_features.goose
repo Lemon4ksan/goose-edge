@@ -237,6 +237,51 @@ fn test_sni_host_421_policy() {
     assert(dataplane::validate_sni_host_match(snap, l_req, "", "default.example.com"));
     assert(dataplane::validate_sni_host_match(snap, l_req, "other-ca.example.com", "other-ca.example.com"));
     assert(dataplane::validate_sni_host_match(snap, l_req, "noauth.example.com", "noauth.example.com"));
+
+    // strict_sni_host wildcard coalescing must enforce mTLS, single-label wildcards,
+    // longest-suffix precedence, and listener_idx scoping.
+    var w_snap = state::RuntimeSnapshot { .. };
+    var l_wild = config::ListenerConfig {
+        protocol:        config::ListenerProtocol.Https,
+        strict_sni_host: true,
+        client_auth:     config::ClientAuthMode.None,
+        ..
+    };
+    assert(l_wild.name.try_set("https-wild"));
+    var w_broad = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.None,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(w_broad.domain.try_set("*.example.com"));
+    var w_sub = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.Required,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(w_sub.domain.try_set("*.sub.example.com"));
+    assert(w_sub.client_ca_file.try_set("ca-sub.pem"));
+    assert(l_wild.sni_certs.try_push(w_broad));
+    assert(l_wild.sni_certs.try_push(w_sub));
+    w_snap.listeners.push(l_wild);
+    var wm0 = state::SniCertMeta { listener_idx: 0, .. };
+    assert(wm0.domain.try_set("*.example.com"));
+    var wm1 = state::SniCertMeta { listener_idx: 0, .. };
+    assert(wm1.domain.try_set("*.sub.example.com"));
+    var wm_other = state::SniCertMeta { listener_idx: 1, .. };
+    assert(wm_other.domain.try_set("*.other.example.com"));
+    w_snap.sni_certs.push(wm0);
+    w_snap.sni_certs.push(wm1);
+    w_snap.sni_certs.push(wm_other);
+    assert(dataplane::validate_sni_host_match(w_snap, l_wild, "a.example.com", "b.example.com"));
+    assert(!dataplane::validate_sni_host_match(w_snap, l_wild, "pub.example.com", "admin.sub.example.com"));
+    assert(!dataplane::validate_sni_host_match(w_snap, l_wild, "pub.example.com", "deep.sub.example.com"));
+    assert(!dataplane::validate_sni_host_match(w_snap, l_wild, "a.other.example.com", "b.other.example.com"));
+    w_snap.listeners[0].client_auth = config::ClientAuthMode.Required;
+    assert(w_snap.listeners[0].client_ca_file.try_set("ca-default.pem"));
+    assert(!dataplane::validate_sni_host_match(
+        w_snap, w_snap.listeners[0], "pub.example.com", "deep.sub.example.com",
+    ));
 }
 
 fn test_acme_tls_alpn01_cert_gen() {

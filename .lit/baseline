@@ -371,7 +371,7 @@ dataplane/conn_upstream_internal.goose 371 tlswing_tls::step_server_tls_handshak
 dataplane/conn_upstream_internal.goose 404 tlswing_tls::maybe_enter_h2_multiplex 25.00 0 0.00
 dataplane/conn_upstream_internal.goose 428 tlswing_tls::pump_server_tls_handshake_io 16.00 0 0.00
 dataplane/conn_upstream_internal.goose 439 tlswing_tls::capture_slot_verified_client_cert 25.00 0 0.00
-dataplane/conn_upstream_internal.goose 454 tlswing_tls::step_stage_tls_handshake 196.00 0 0.00
+dataplane/conn_upstream_internal.goose 454 tlswing_tls::step_stage_tls_handshake 289.00 0 0.00
 dataplane/conn_upstream_internal.goose 491 tlswing_tls::handle_non_forward_decision 49.00 0 0.00
 dataplane/conn_upstream_internal.goose 547 tlswing_tls::dispatch_forward_upstream 361.00 0 0.00
 dataplane/conn_upstream_internal.goose 683 tlswing_tls::reject_client_head_error 16.00 0 0.00
@@ -713,7 +713,7 @@ dataplane/proxy_core_internal.goose 765 wirewing_wire::try_handle_pre_route_poli
 dataplane/proxy_core_internal.goose 795 wirewing_wire::check_route_rate_limit_allowed 36.00 0 0.00
 dataplane/proxy_core_internal.goose 829 wirewing_wire::dispatch_matched_route 649.00 0 0.00
 dataplane/proxy_core_internal.goose 915 wirewing_wire::resolve_request_preferred_encoding 1.00 0 0.00
-dataplane/proxy_core_internal.goose 926 wirewing_wire::find_matching_sni_cert_idx 121.00 0 0.00
+dataplane/proxy_core_internal.goose 926 wirewing_wire::find_matching_sni_cert_idx 196.00 0 0.00
 dataplane/proxy_core_internal.goose 949 wirewing_wire::is_sni_host_allowed 86.00 1 0.00
 dataplane/proxy_core_internal.goose 979 wirewing_wire::evaluate_request_core_slices 531.00 0 0.00
 dataplane/proxy_core_internal.goose 1077 wirewing_wire::compute_upstream_keep_alive_spill 16.00 0 0.00
