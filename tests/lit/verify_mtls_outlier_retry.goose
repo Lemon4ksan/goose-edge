@@ -340,6 +340,7 @@ fn test_proxy_core_client_cert_strip_and_inject() {
     assert(l_https.bind_host.try_set("127.0.0.1"));
     assert(l_https.client_ca_file.try_set("ca.pem"));
     l_https.client_auth = config::ClientAuthMode.Required;
+    assert(h1.tls_sni.try_set("example.com"));
 
     assert(dataplane_internal::evaluate_request_core_slices(
         snap, limiters, l_https, h1, spill, 2000000000, dec, "verified-der",

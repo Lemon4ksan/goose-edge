@@ -714,7 +714,7 @@ dataplane/proxy_core_internal.goose 795 wirewing_wire::check_route_rate_limit_al
 dataplane/proxy_core_internal.goose 829 wirewing_wire::dispatch_matched_route 649.00 0 0.00
 dataplane/proxy_core_internal.goose 915 wirewing_wire::resolve_request_preferred_encoding 1.00 0 0.00
 dataplane/proxy_core_internal.goose 926 wirewing_wire::find_matching_sni_cert_idx 196.00 0 0.00
-dataplane/proxy_core_internal.goose 949 wirewing_wire::is_sni_host_allowed 86.00 1 0.00
+dataplane/proxy_core_internal.goose 949 wirewing_wire::is_sni_host_allowed 131.00 1 0.00
 dataplane/proxy_core_internal.goose 979 wirewing_wire::evaluate_request_core_slices 531.00 0 0.00
 dataplane/proxy_core_internal.goose 1077 wirewing_wire::compute_upstream_keep_alive_spill 16.00 0 0.00
 dataplane/proxy_core_internal.goose 1092 wirewing_wire::has_rogue_empty_status_framing_spill 36.00 0 0.00
