@@ -467,7 +467,7 @@ def main() -> int:
             wing_dir = sibling_wing
 
     edge_rev = git_short_rev(REPO_ROOT)
-    wing_rev = git_short_rev(wing_dir) if wing_dir else "v0.5.0"
+    wing_rev = git_short_rev(wing_dir) if wing_dir else "v0.6.0"
     edge_version = f"goose-edge {edge_rev} (goose-wing {wing_rev})"
 
     if not args.skip_build:

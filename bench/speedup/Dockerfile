@@ -62,8 +62,8 @@ RUN gcc -O3 -std=c11 -pthread /tmp/origin.c -lssl -lcrypto -o /out/speedup_origi
 # Optional local goose-wing package layer (cached independently of goose-edge edits)
 COPY --from=wing / /tmp/local_wing
 RUN if [ -f /tmp/local_wing/wing.goose ]; then \
-        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.5.0" && \
-        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.5.0/"; \
+        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.6.0" && \
+        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.6.0/"; \
     fi
 
 WORKDIR /src/goose-edge
@@ -78,7 +78,7 @@ COPY acme_mgr /src/goose-edge/acme_mgr
 COPY gateway /src/goose-edge/gateway
 COPY shim /src/goose-edge/shim
 
-RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.5.0/wing.goose" ]; then \
+RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.6.0/wing.goose" ]; then \
         goose build --offline -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
     else \
         goose build -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
