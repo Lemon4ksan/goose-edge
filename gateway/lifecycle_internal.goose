@@ -225,7 +225,7 @@ fn bind_gateway_sockets(cfg: const config::EdgeConfig&, gw: GatewayHandles&) -> 
             return false;
         }
         gw.listener_fds[li] = fd;
-        if config::listener_allows_h3(l) {
+        if config::listener_allows_h3(l, li as i32, cfg.extra_sni_certs[..]) {
             let ufd = net::udp_open_dual(l.bind_host[..], l.bind_port, 0);
             guard ufd > 0 else {
                 write_stderr("error: failed to bind dataplane HTTP/3 UDP listener socket\n");

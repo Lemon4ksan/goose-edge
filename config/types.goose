@@ -367,18 +367,35 @@ inline fn is_valid_query_param_name(name: const u8[:]) -> bool {
     return true;
 }
 
-inline fn listener_requires_mtls(l: const ListenerConfig&) -> bool {
+inline fn listener_requires_mtls(
+    l:     const ListenerConfig&,
+    l_idx: i32,
+    extra: const ExtraSniCertConfig[:],
+) -> bool {
     if l.client_auth == ClientAuthMode.Required { return true; }
     for &sc in l.sni_certs {
         if sc.has_client_auth_override && sc.client_auth == ClientAuthMode.Required {
             return true;
         }
     }
+    for &ex in extra {
+        if ex.listener_idx == l_idx &&
+            ex.has_client_auth_override &&
+            ex.client_auth == ClientAuthMode.Required {
+            return true;
+        }
+    }
     return false;
 }
 
-inline fn listener_allows_h3(l: const ListenerConfig&) -> bool {
-    return l.protocol == ListenerProtocol.Https && l.enable_h3 && !listener_requires_mtls(l);
+inline fn listener_allows_h3(
+    l:     const ListenerConfig&,
+    l_idx: i32,
+    extra: const ExtraSniCertConfig[:],
+) -> bool {
+    return l.protocol == ListenerProtocol.Https &&
+        l.enable_h3 &&
+        !listener_requires_mtls(l, l_idx, extra);
 }
 
 // Parses a consistent-hash key source (`"client_ip"`, `"header:<Name>"`, `"query:<Param>"`, `"path"`).

@@ -489,7 +489,7 @@ fn h3_reconcile_listeners_on_snapshot(w: dataplane::WorkerRuntime&, snap: state:
         guard l.in_use else { continue; }
         let new_li = dataplane_internal::find_snapshot_listener_idx(snap, l.listener_name[..]);
         let valid = new_li >= 0 && new_li < snap.listeners.len &&
-            config::listener_allows_h3(snap.listeners[new_li]);
+            config::listener_allows_h3(snap.listeners[new_li], new_li, snap.extra_sni_certs[..]);
         if !valid {
             close_h3_listener_slot(w, snap, ei as i32, rfc::H3_ERR_NO_ERROR, "listener_removed");
             continue;

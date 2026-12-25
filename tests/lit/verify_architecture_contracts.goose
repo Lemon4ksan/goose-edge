@@ -10,6 +10,7 @@ import edge from "../..";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
+namespace tls = wing_tls;
 
 fn test_config_diagnostics() {
     var cfg = config::EdgeConfig { .. };
@@ -97,10 +98,54 @@ fn test_last_live_target_guard() {
     assert(osnap.pools[0].cluster.targets[1].is_healthy);
 }
 
+fn test_h2_tls_drain_preserves_io_scratch() {
+    var w = dataplane::WorkerRuntime { .. };
+    assert(dataplane::worker_init(w, 0));
+    defer dataplane::worker_close(w);
+    let sentinel: const u8[:] = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nBODY_SENTINEL";
+    w.io_scratch[..sentinel.len].copy_from(sentinel);
+
+    var cfg = tls::TlsBackendConfig {
+        kind:                 tls::TlsBackendKind.PureGoose,
+        min_version:          tls::TlsMinVersion.Tls13,
+        insecure_skip_verify: true,
+        ..
+    };
+    let _ = cfg.server_name.try_set("localhost");
+    let ep, st = tls::tls_endpoint_open(cfg);
+    assert(st == tls::TlsBackendStatus.Ok);
+    let _ = tls::tls_endpoint_step_handshake(ep);
+
+    var slot = dataplane::ConnSlot {
+        in_use:                  true,
+        client_fd:               -1,
+        has_client_tls:          true,
+        client_tls:              ep,
+        client_tls_wire_pending: true,
+        ..
+    };
+    defer {
+        dataplane_internal::free_tls_side_buf(w, slot.client_tls_buf_idx);
+        tls::tls_endpoint_close(slot.client_tls);
+    };
+    let _ = dataplane_internal::flush_h2_client_tls_tx(w, slot);
+    let ti = slot.client_tls_buf_idx as i64;
+    assert(ti >= 0 && ti < w.tls_bufs.len && w.tls_bufs[ti].tx.len > 0);
+    assert(w.io_scratch[..sentinel.len] == sentinel);
+
+    // Alert #52: is_acme_alpn_session closes PureGoose acme-tls/1 slots and OpenSSL slots
+    // regardless of whether slot.is_acme_alpn_tls was set.
+    let plain_slot = dataplane::ConnSlot { is_acme_alpn_tls: false, client_tls: ep, .. };
+    assert(!dataplane_internal::is_acme_alpn_session(plain_slot));
+    let acme_slot = dataplane::ConnSlot { is_acme_alpn_tls: true, .. };
+    assert(dataplane_internal::is_acme_alpn_session(acme_slot));
+}
+
 fn main() {
     test_config_diagnostics();
     test_exchange_and_readiness_contracts();
     test_tunnel_buffers();
     test_last_live_target_guard();
+    test_h2_tls_drain_preserves_io_scratch();
     print("ARCHITECTURE_CONTRACTS_OK\n");
 }

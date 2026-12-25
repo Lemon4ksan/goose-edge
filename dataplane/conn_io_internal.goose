@@ -30,7 +30,7 @@ fn resolve_slot_altsvc_val(
     out.clear();
     let li = slot.listener_idx as i64;
     guard li >= 0 && li < snap.listeners.len else { return; }
-    format_listener_altsvc_value(snap.listeners[li], out);
+    format_listener_altsvc_value(snap, snap.listeners[li], slot.listener_idx, out);
 }
 
 fn queue_slot_local_error(
@@ -905,6 +905,7 @@ fn load_listener_sni_and_acme_certs(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
     has_default:  bool&,
+    acme_enabled: bool,
 ) -> bool {
     var loaded_any = has_default;
     for &meta in snap.sni_certs {
@@ -924,6 +925,7 @@ fn load_listener_sni_and_acme_certs(
             }
         }
     }
+    guard acme_enabled else { return loaded_any; }
     for &ameta in snap.acme_alpn_certs {
         let acreds, ok_a = state::extract_alpn_arena_creds(
             snap.sni_cert_arena[..], snap.sni_key_arena[..], ameta,
@@ -984,7 +986,9 @@ fn build_listener_openssl_server_ctx(
             has_default = true;
         }
     }
-    let loaded_any = load_listener_sni_and_acme_certs(ctx, snap, listener_idx, has_default);
+    let loaded_any = load_listener_sni_and_acme_certs(
+        ctx, snap, listener_idx, has_default, lcfg.acme_enabled,
+    );
     guard loaded_any && has_default else {
         tls::tls_server_ctx_close(ctx);
         return tls::TlsServerCtx { closed: true, .. }, false;
@@ -1020,15 +1024,29 @@ fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     return h;
 }
 
+fn tls_sig_mix_sni_fields(
+    h_in:           u64,
+    domain:         const u8[:],
+    cert_file:      const u8[:],
+    key_file:       const u8[:],
+    client_ca_file: const u8[:],
+    flags:          u64,
+) -> u64 {
+    var h = tls_sig_mix_slice(h_in, domain);
+    h = tls_sig_mix_slice(h, cert_file);
+    h = tls_sig_mix_slice(h, key_file);
+    h = tls_sig_mix_slice(h, client_ca_file);
+    return tls_sig_mix_u64(h, flags);
+}
+
 fn tls_sig_mix_sni_config(h_in: u64, sc: const config::SniCertConfig&) -> u64 {
-    var h = tls_sig_mix_slice(h_in, sc.domain[..]);
-    h = tls_sig_mix_slice(h, sc.cert_file[..]);
-    h = tls_sig_mix_slice(h, sc.key_file[..]);
-    h = tls_sig_mix_slice(h, sc.client_ca_file[..]);
-    h = tls_sig_mix_u64(h, tls_sig_flag(sc.client_auth == config::ClientAuthMode.Required));
-    h = tls_sig_mix_u64(h, tls_sig_flag(sc.has_client_auth_override));
-    h = tls_sig_mix_u64(h, tls_sig_flag(sc.has_client_cert_header_override));
-    return tls_sig_mix_u64(h, tls_sig_flag(sc.client_cert_header));
+    let flags = tls_sig_flag(sc.client_auth == config::ClientAuthMode.Required) |
+        (tls_sig_flag(sc.has_client_auth_override) << 1) |
+        (tls_sig_flag(sc.has_client_cert_header_override) << 2) |
+        (tls_sig_flag(sc.client_cert_header) << 3);
+    return tls_sig_mix_sni_fields(
+        h_in, sc.domain[..], sc.cert_file[..], sc.key_file[..], sc.client_ca_file[..], flags,
+    );
 }
 
 fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
@@ -1039,6 +1057,7 @@ fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     h = tls_sig_mix_u64(h, tls_sig_backend_rank(lcfg.tls_backend));
     h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.client_auth == config::ClientAuthMode.Required));
     h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.enable_h2));
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.acme_enabled));
     h = tls_sig_mix_slice(h, lcfg.client_ca_file[..]);
     h = tls_sig_mix_slice(h, lcfg.tls.cert_file[..]);
     h = tls_sig_mix_slice(h, lcfg.tls.key_file[..]);
@@ -1059,6 +1078,17 @@ fn calc_worker_tls_ctxs_sig(
     h = tls_sig_mix_u64(h, snap.listeners.len as u64);
     for &lcfg in snap.listeners {
         h = tls_sig_mix_listener(h, lcfg);
+    }
+    h = tls_sig_mix_u64(h, snap.extra_sni_certs.len as u64);
+    for &ex in snap.extra_sni_certs {
+        h = tls_sig_mix_u64(h, ex.listener_idx as u64);
+        let flags = tls_sig_flag(ex.client_auth == config::ClientAuthMode.Required) |
+            (tls_sig_flag(ex.has_client_auth_override) << 1) |
+            (tls_sig_flag(ex.has_client_cert_header_override) << 2) |
+            (tls_sig_flag(ex.client_cert_header) << 3);
+        h = tls_sig_mix_sni_fields(
+            h, ex.domain[..], ex.cert_file[..], ex.key_file[..], ex.client_ca_file[..], flags,
+        );
     }
     h = tls_sig_mix_u64(h, snap.sni_certs.len as u64);
     for &meta in snap.sni_certs {
@@ -1182,16 +1212,22 @@ fn try_open_openssl_server_for_slot(
 }
 
 fn open_sni_mtls_override_endpoint(
-    w:    dataplane::WorkerRuntime&,
-    lcfg: const config::ListenerConfig&,
-    sni:  const u8[:],
+    w:            dataplane::WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    lcfg:         const config::ListenerConfig&,
+    listener_idx: i32,
+    sni:          const u8[:],
 ) -> tls::TlsEndpoint, bool, bool {
-    let si = find_matching_listener_sni_idx(lcfg, sni);
-    guard si >= 0 && si < lcfg.sni_certs.len else {
-        return tls::TlsEndpoint { .. }, false, false;
+    if sni.len == 0 {
+        // Defense(sni-mtls-bypass): Refuse empty-SNI fallback to the non-mTLS listener default
+        // context when any inline or overflow SNI entry requires client certificates.
+        let blocked = lcfg.client_auth != config::ClientAuthMode.Required &&
+            config::listener_requires_mtls(lcfg, listener_idx, snap.extra_sni_certs[..]);
+        return tls::TlsEndpoint { .. }, false, blocked;
     }
-    let sc .= lcfg.sni_certs[si];
-    guard sc.has_client_auth_override else {
+    var sc = config::SniCertConfig { .. };
+    guard resolve_matched_sni_cert_config(snap, lcfg, listener_idx, sni, sc) &&
+        sc.has_client_auth_override else {
         return tls::TlsEndpoint { .. }, false, false;
     }
     let cfg .= w.tls_cfg_scratch;
@@ -1243,10 +1279,8 @@ fn open_server_tls_for_slot(
     guard !lcfg.tls_require_mlkem || lcfg.tls_enable_mlkem else {
         return tls::TlsEndpoint { .. }, false;
     }
-    if sni.len > 0 {
-        let oep, ook, matched = open_sni_mtls_override_endpoint(w, lcfg, sni);
-        if matched { return oep, ook; }
-    }
+    let oep, ook, matched = open_sni_mtls_override_endpoint(w, snap, lcfg, listener_idx, sni);
+    if matched { return oep, ook; }
     let nep, nok = try_open_openssl_server_for_slot(w, snap, lcfg, listener_idx);
     if nok { return nep, true; }
     if !w.force_pure_tls && lcfg.tls_backend == config::TlsBackendPolicy.OpenSsl {

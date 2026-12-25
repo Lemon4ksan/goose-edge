@@ -59,9 +59,27 @@ fn build_https_redirect_location(
     return true;
 }
 
-fn format_listener_altsvc_value(listener_cfg: const config::ListenerConfig&, out: u8[..64]&) {
+fn resolve_listener_idx_in_snap(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+) -> i32 {
+    guard listener_cfg.name.len > 0 else { return -1; }
+    for &l, i in snap.listeners {
+        if l.name[..] == listener_cfg.name[..] {
+            return i as i32;
+        }
+    }
+    return -1;
+}
+
+fn format_listener_altsvc_value(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    listener_idx: i32,
+    out:          u8[..64]&,
+) {
     out.clear();
-    guard config::listener_allows_h3(listener_cfg) else {
+    guard config::listener_allows_h3(listener_cfg, listener_idx, snap.extra_sni_certs[..]) else {
         return;
     }
     http::format_altsvc_header(out, "h3", listener_cfg.bind_port, H3_ALTSVC_MAX_AGE_SEC, false);
@@ -359,30 +377,112 @@ fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Con
     let _ = out_cfg.via_pseudonym.try_set(pol.via_name);
 }
 
-fn find_matching_listener_sni_idx(
-    lcfg: const config::ListenerConfig&,
-    sni:  const u8[:],
+fn copy_extra_sni_to_cert_cfg(
+    ex:     const config::ExtraSniCertConfig&,
+    out_sc: config::SniCertConfig&,
+) {
+    out_sc = config::SniCertConfig {
+        domain:                          ex.domain,
+        cert_file:                       ex.cert_file,
+        key_file:                        ex.key_file,
+        client_ca_file:                  ex.client_ca_file,
+        client_auth:                     ex.client_auth,
+        has_client_auth_override:        ex.has_client_auth_override,
+        client_cert_header:              ex.client_cert_header,
+        has_client_cert_header_override: ex.has_client_cert_header_override,
+    };
+}
+
+fn match_inline_sni_cert(
+    certs:     const config::SniCertConfig[:],
+    clean:     const u8[:],
+    best_wild: i64&,
+    best_len:  i64&,
 ) -> i64 {
-    let clean = sni.trim_end_byte('.');
-    guard clean.len > 0 else { return -1; }
-    var best_wild: i64 = -1;
-    for &sc, i in lcfg.sni_certs {
+    best_wild = -1;
+    best_len = -1;
+    for &sc, i in certs {
         let dom = sc.domain[..].trim_end_byte('.');
         if dom.eq_ascii_fold(clean) { return i; }
-        if best_wild < 0 && server::sni_pattern_matches(dom, clean) {
+        if server::sni_pattern_matches(dom, clean) && dom.len > best_len {
             best_wild = i;
+            best_len = dom.len;
         }
     }
-    return best_wild;
+    return -1;
+}
+
+fn match_extra_sni_cert(
+    extras:       const config::ExtraSniCertConfig[:],
+    listener_idx: i32,
+    clean:        const u8[:],
+    best_wild:    i64&,
+    best_len:     i64&,
+) -> i64 {
+    best_wild = -1;
+    best_len = -1;
+    guard listener_idx >= 0 else { return -1; }
+    for &ex, i in extras {
+        if ex.listener_idx != listener_idx { continue; }
+        let dom = ex.domain[..].trim_end_byte('.');
+        if dom.eq_ascii_fold(clean) { return i; }
+        if server::sni_pattern_matches(dom, clean) && dom.len > best_len {
+            best_wild = i;
+            best_len = dom.len;
+        }
+    }
+    return -1;
+}
+
+// Resolves the best matching SNI override across `lcfg.sni_certs` and `snap.extra_sni_certs`
+// for `listener_idx`. Exact matches win over wildcards; longest wildcard wins across both lists.
+fn resolve_matched_sni_cert_config(
+    snap:         const state::RuntimeSnapshot&,
+    lcfg:         const config::ListenerConfig&,
+    listener_idx: i32,
+    sni:          const u8[:],
+    out_sc:       config::SniCertConfig&,
+) -> bool {
+    out_sc = config::SniCertConfig { .. };
+    let clean = sni.trim_end_byte('.');
+    guard clean.len > 0 else { return false; }
+    var wild_inline:     i64 = -1;
+    var wild_inline_len: i64 = -1;
+    let exact_inline = match_inline_sni_cert(lcfg.sni_certs[..], clean, wild_inline, wild_inline_len);
+    if exact_inline >= 0 && exact_inline < lcfg.sni_certs.len {
+        out_sc = lcfg.sni_certs[exact_inline];
+        return true;
+    }
+    var wild_extra:     i64 = -1;
+    var wild_extra_len: i64 = -1;
+    let exact_extra = match_extra_sni_cert(
+        snap.extra_sni_certs[..], listener_idx, clean, wild_extra, wild_extra_len,
+    );
+    if exact_extra >= 0 && exact_extra < snap.extra_sni_certs.len {
+        copy_extra_sni_to_cert_cfg(snap.extra_sni_certs[exact_extra], out_sc);
+        return true;
+    }
+    if wild_extra >= 0 && wild_extra < snap.extra_sni_certs.len && wild_extra_len > wild_inline_len {
+        copy_extra_sni_to_cert_cfg(snap.extra_sni_certs[wild_extra], out_sc);
+        return true;
+    }
+    if wild_inline >= 0 && wild_inline < lcfg.sni_certs.len {
+        out_sc = lcfg.sni_certs[wild_inline];
+        return true;
+    }
+    return false;
 }
 
 fn resolve_effective_client_cert_header(
-    lcfg: const config::ListenerConfig&,
-    sni:  const u8[:],
+    snap:         const state::RuntimeSnapshot&,
+    lcfg:         const config::ListenerConfig&,
+    listener_idx: i32,
+    sni:          const u8[:],
 ) -> bool {
-    let si = find_matching_listener_sni_idx(lcfg, sni);
-    if si >= 0 && si < lcfg.sni_certs.len && lcfg.sni_certs[si].has_client_cert_header_override {
-        return lcfg.sni_certs[si].client_cert_header;
+    var sc = config::SniCertConfig { .. };
+    if resolve_matched_sni_cert_config(snap, lcfg, listener_idx, sni, sc) &&
+        sc.has_client_cert_header_override {
+        return sc.client_cert_header;
     }
     return lcfg.client_cert_header;
 }
@@ -765,13 +865,14 @@ fn try_match_acme_http01(
 fn try_handle_pre_route_policy(
     snap:         const state::RuntimeSnapshot&,
     listener_cfg: const config::ListenerConfig&,
+    listener_idx: i32,
     head:         const dataplane::ProxyRequestHead&,
     norm_host:    const u8[:],
     via_name:     const u8[:],
     altsvc_val:   const u8[:],
     out_dec:      dataplane::CoreDecision&,
 ) -> bool {
-    if !is_sni_host_allowed(snap, listener_cfg, head.tls_sni[..], norm_host) {
+    if !is_sni_host_allowed(snap, listener_cfg, head.tls_sni[..], norm_host, listener_idx) {
         emit_error_decision(
             out_dec, rfc::STATUS_MISDIRECTED_REQUEST, "misdirected request",
             head.keep_alive, via_name, 0, altsvc_val,
@@ -872,7 +973,10 @@ fn dispatch_matched_route(
         let eff_scheme: const u8[:] = if head.scheme.len > 0 { head.scheme[..] } else { fb };
         var hash_key: u8[..256] = [];
         build_retry_hash_key(pool, head.client_ip[..], head.uri[..], head.headers, spill, hash_key);
-        let fwd_cert = resolve_effective_client_cert_header(listener_cfg, head.tls_sni[..]);
+        let listener_idx = resolve_listener_idx_in_snap(snap, listener_cfg);
+        let fwd_cert = resolve_effective_client_cert_header(
+            snap, listener_cfg, listener_idx, head.tls_sni[..],
+        );
         let pol = RouteSerializePolicy {
             preserve_host:       rt.preserve_host,
             trust_incoming_xff:  snap.runtime.trust_xff,
@@ -922,48 +1026,112 @@ inline fn resolve_request_preferred_encoding(
     return negotiate_response_encoding(cfg, ae);
 }
 
-// Finds the best matching non-default SNI cert index in `certs` for normalized `norm_name`.
+// Finds the best matching non-default SNI cert index in `certs` scoped to `listener_idx`.
+// Uses single-label TLS wildcard matching and prefers exact matches then longest wildcards.
 fn find_matching_sni_cert_idx(
-    certs:     const state::SniCertMeta[:],
-    norm_name: const u8[:],
+    certs:        const state::SniCertMeta[:],
+    listener_idx: i32,
+    norm_name:    const u8[:],
 ) -> i64 {
-    var best_idx:  i64 = -1;
-    var best_tier: i32 = router_internal::HOST_TIER_NONE;
+    var best_wild_idx: i64 = -1;
+    var best_wild_len: i64 = -1;
     for &meta, i in certs {
         if meta.is_default || meta.domain.len == 0 { continue; }
-        let tier = router_internal::classify_host_match(meta.domain[..], norm_name);
-        if tier > best_tier && tier >= router_internal::HOST_TIER_WILDCARD {
-            best_idx = i;
-            best_tier = tier;
-            if tier == router_internal::HOST_TIER_EXACT {
-                return best_idx;
-            }
+        if meta.listener_idx >= 0 && meta.listener_idx != listener_idx { continue; }
+        let dom = meta.domain[..].trim_end_byte('.');
+        if dom.eq_ascii_fold(norm_name) { return i; }
+        if server::sni_pattern_matches(dom, norm_name) && dom.len > best_wild_len {
+            best_wild_idx = i;
+            best_wild_len = dom.len;
         }
     }
-    return best_idx;
+    return best_wild_idx;
+}
+
+fn resolve_effective_mtls_req(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    listener_idx: i32,
+    name:         const u8[:],
+    out_ca:       u8[..256]&,
+) -> bool {
+    out_ca.clear();
+    var sc = config::SniCertConfig { .. };
+    if resolve_matched_sni_cert_config(snap, listener_cfg, listener_idx, name, sc) &&
+        sc.has_client_auth_override {
+        if sc.client_auth != config::ClientAuthMode.Required { return false; }
+        let ca: const u8[:] = if sc.client_ca_file.len > 0 {
+            sc.client_ca_file[..]
+        } else {
+            listener_cfg.client_ca_file[..]
+        };
+        let _ = out_ca.try_set(ca);
+        return true;
+    }
+    if listener_cfg.client_auth != config::ClientAuthMode.Required { return false; }
+    let _ = out_ca.try_set(listener_cfg.client_ca_file[..]);
+    return true;
+}
+
+fn is_non_strict_mtls_host_allowed(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    listener_idx: i32,
+    clean_sni:    const u8[:],
+    norm_host:    const u8[:],
+) -> bool {
+    let li = if listener_idx >= 0 {
+        listener_idx
+    } else {
+        resolve_listener_idx_in_snap(snap, listener_cfg)
+    };
+    var host_ca: u8[..256] = [];
+    guard resolve_effective_mtls_req(snap, listener_cfg, li, norm_host, host_ca) else {
+        return true;
+    }
+    var sni_ca: u8[..256] = [];
+    guard resolve_effective_mtls_req(snap, listener_cfg, li, clean_sni, sni_ca) else {
+        return false;
+    }
+    return host_ca.len > 0 && sni_ca[..] == host_ca[..];
 }
 
 // Verifies strict TLS SNI vs HTTP `Host`/`:authority` alignment (RFC 9110 §15.5.22 / RFC 9113 §9.1.2).
-// Allows exact case-insensitive match or H2 coalescing when both names resolve to the same wildcard
-// certificate entry in `snap.sni_certs`.
+// Always enforces effective per-SNI and listener-level mTLS/CA isolation across HTTPS requests.
+// Under `strict_sni_host`, also rejects empty SNI and allows exact case-insensitive match or H2
+// coalescing only when both names resolve to the same listener-scoped single-label wildcard cert.
 fn is_sni_host_allowed(
     snap:         const state::RuntimeSnapshot&,
     listener_cfg: const config::ListenerConfig&,
     tls_sni:      const u8[:],
     norm_host:    const u8[:],
+    listener_idx: i32 = -1,
 ) -> bool {
-    guard listener_cfg.protocol == config::ListenerProtocol.Https &&
-        listener_cfg.strict_sni_host &&
-        tls_sni.len > 0 else {
+    guard listener_cfg.protocol == config::ListenerProtocol.Https else {
         return true;
     }
     let clean_sni = tls_sni.trim_end_byte('.');
-    guard clean_sni.len > 0 else { return true; }
+    let li = if listener_idx >= 0 {
+        listener_idx
+    } else {
+        resolve_listener_idx_in_snap(snap, listener_cfg)
+    };
+    // Defense(sni-mtls-bypass): Enforce effective mTLS and client CA equivalence unconditionally
+    // so wildcard coalescing or strict_sni_host=false cannot cross mTLS boundaries.
+    guard is_non_strict_mtls_host_allowed(snap, listener_cfg, li, clean_sni, norm_host) else {
+        return false;
+    }
+    if !listener_cfg.strict_sni_host {
+        return true;
+    }
+    // Defense(sni-host-421): Reject HTTPS requests without TLS SNI under strict_sni_host so
+    // clients cannot omit SNI to bypass Host/authority alignment checks.
+    guard clean_sni.len > 0 else { return false; }
     if clean_sni.eq_ascii_fold(norm_host) {
         return true;
     }
-    let sni_idx = find_matching_sni_cert_idx(snap.sni_certs[..], clean_sni);
-    let host_idx = find_matching_sni_cert_idx(snap.sni_certs[..], norm_host);
+    let sni_idx = find_matching_sni_cert_idx(snap.sni_certs[..], li, clean_sni);
+    let host_idx = find_matching_sni_cert_idx(snap.sni_certs[..], li, norm_host);
     if sni_idx >= 0 && sni_idx < snap.sni_certs.len && sni_idx == host_idx {
         return snap.sni_certs[sni_idx].domain[..].starts_with("*.");
     }
@@ -993,8 +1161,9 @@ fn evaluate_request_core_slices(
     } else {
         "goose-edge"
     };
+    let listener_idx = resolve_listener_idx_in_snap(snap, listener_cfg);
     var altsvc_buf: u8[..64] = [];
-    format_listener_altsvc_value(listener_cfg, altsvc_buf);
+    format_listener_altsvc_value(snap, listener_cfg, listener_idx, altsvc_buf);
     let altsvc = altsvc_buf[..];
 
     var norm_host_buf: u8[..255] = [];
@@ -1022,7 +1191,7 @@ fn evaluate_request_core_slices(
         norm_host_buf[..]
     };
     if try_handle_pre_route_policy(
-        snap, listener_cfg, head, eff_norm_host, via_name, altsvc, out_dec,
+        snap, listener_cfg, listener_idx, head, eff_norm_host, via_name, altsvc, out_dec,
     ) {
         return true;
     }

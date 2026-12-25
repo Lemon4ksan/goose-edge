@@ -69,7 +69,21 @@ fn listener_has_sni_mtls_override(
     for &sc in snap.listeners[li].sni_certs {
         if sc.has_client_auth_override { return true; }
     }
+    for &ex in snap.extra_sni_certs {
+        if ex.listener_idx == listener_idx && ex.has_client_auth_override { return true; }
+    }
     return false;
+}
+
+fn listener_has_required_sni_mtls_override(
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+) -> bool {
+    let li = listener_idx as i64;
+    guard li >= 0 && li < snap.listeners.len else { return false; }
+    let lcfg .= snap.listeners[li];
+    return lcfg.client_auth != config::ClientAuthMode.Required &&
+        config::listener_requires_mtls(lcfg, listener_idx, snap.extra_sni_certs[..]);
 }
 
 fn seed_tls_rx_from_head_bufs(
@@ -171,7 +185,7 @@ fn begin_post_proxy_v2_stage(
         return true;
     }
     if lcfg.protocol == config::ListenerProtocol.Https {
-        let need_acme_peek = snap.acme_alpn_certs.len > 0 &&
+        let need_acme_peek = lcfg.acme_enabled && snap.acme_alpn_certs.len > 0 &&
             !worker_has_openssl_server_ctx(w, listener_idx);
         if listener_has_sni_passthrough(snap, lcfg.name[..]) ||
             need_acme_peek ||
@@ -277,6 +291,53 @@ fn handle_sni_peek_need_more(
     }
 }
 
+fn listener_uses_pure_acme_alpn(
+    w:            const dataplane::WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+) -> bool {
+    let li = listener_idx as i64;
+    return li >= 0 && li < snap.listeners.len &&
+        snap.listeners[li].acme_enabled &&
+        snap.acme_alpn_certs.len > 0 &&
+        !worker_has_openssl_server_ctx(w, listener_idx);
+}
+
+fn finish_sni_peek_to_tls(
+    w:      dataplane::WorkerRuntime&,
+    snap:   const state::RuntimeSnapshot&,
+    slot:   dataplane::ConnSlot&,
+    raw:    const u8[:],
+    sni:    const u8[:],
+    ok_sni: bool,
+    now_ns: u64,
+) {
+    var is_acme = false;
+    if ok_sni && listener_uses_pure_acme_alpn(w, snap, slot.listener_idx) {
+        let alpn_st = dataplane::peek_client_hello_is_acme_alpn_reasm(raw, w.tx_wire_scratch[..]);
+        if alpn_st == dataplane::ClientHelloPeekStatus.NeedMore {
+            handle_sni_peek_need_more(w, slot, raw.len, now_ns);
+            return;
+        }
+        if alpn_st == dataplane::ClientHelloPeekStatus.Invalid {
+            enter_closing_stage(slot, now_ns);
+            return;
+        }
+        is_acme = alpn_st == dataplane::ClientHelloPeekStatus.Found;
+    }
+    if !ok_sni && !is_acme && listener_has_required_sni_mtls_override(snap, slot.listener_idx) {
+        // Defense(sni-mtls-bypass): Reject ClientHello omitting SNI when the listener defaults
+        // to non-mTLS but configures a per-SNI client_auth=required override.
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
+    if !begin_server_tls_stage(
+        w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni } else { "" },
+    ) {
+        enter_closing_stage(slot, now_ns);
+    }
+}
+
 fn step_stage_sni_peek(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -318,24 +379,7 @@ fn step_stage_sni_peek(
             return;
         }
     }
-    var is_acme = false;
-    if snap.acme_alpn_certs.len > 0 && !worker_has_openssl_server_ctx(w, slot.listener_idx) {
-        let alpn_st = dataplane::peek_client_hello_is_acme_alpn_reasm(raw, w.tx_wire_scratch[..]);
-        if alpn_st == dataplane::ClientHelloPeekStatus.NeedMore {
-            handle_sni_peek_need_more(w, slot, raw_len, now_ns);
-            return;
-        }
-        if alpn_st == dataplane::ClientHelloPeekStatus.Invalid {
-            enter_closing_stage(slot, now_ns);
-            return;
-        }
-        is_acme = alpn_st == dataplane::ClientHelloPeekStatus.Found;
-    }
-    if !begin_server_tls_stage(
-        w, snap, slot, slot.listener_idx, is_acme, now_ns, if ok_sni { sni_buf[..] } else { "" },
-    ) {
-        enter_closing_stage(slot, now_ns);
-    }
+    finish_sni_peek_to_tls(w, snap, slot, raw, sni_buf[..], ok_sni, now_ns);
 }
 
 fn resolve_server_sni_creds(
@@ -445,10 +489,18 @@ fn capture_slot_verified_client_cert(
     guard li >= 0 && li < snap.listeners.len else { return; }
     let lcfg .= snap.listeners[li];
     let sni = tls::tls_endpoint_client_sni(slot.client_tls);
-    guard resolve_effective_client_cert_header(lcfg, sni[..]) else { return; }
+    guard resolve_effective_client_cert_header(snap, lcfg, slot.listener_idx, sni[..]) else {
+        return;
+    }
     let der, ok_der = tls::tls_endpoint_peer_cert_der(slot.client_tls);
     guard ok_der && der.len > 0 && der.len <= http::CLIENT_CERT_MAX_DER_LEN else { return; }
     let _ = store_slot_client_cert_der(w, slot, der[..]);
+}
+
+inline fn is_acme_alpn_session(slot: const dataplane::ConnSlot&) -> bool {
+    if slot.is_acme_alpn_tls { return true; }
+    let sel_alpn = tls::tls_endpoint_selected_alpn(slot.client_tls);
+    return sel_alpn[..] == "acme-tls/1";
 }
 
 fn step_stage_tls_handshake(
@@ -465,6 +517,12 @@ fn step_stage_tls_handshake(
         let rc = step_server_tls_handshake_iter(w, snap, slot);
         if rc == 2 { continue; }
         if rc == 1 {
+            // RFC 8737 Section 3: acme-tls/1 connections (PureGoose or OpenSSL) are strictly
+            // for domain validation and must close without accepting HTTP/application traffic.
+            if is_acme_alpn_session(slot) {
+                enter_closing_stage(slot, now_ns);
+                return;
+            }
             slot.last_active_ns = now_ns;
             capture_slot_verified_client_cert(w, snap, slot);
             let sni = tls::tls_endpoint_client_sni(slot.client_tls);

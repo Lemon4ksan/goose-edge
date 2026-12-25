@@ -183,6 +183,18 @@ fn remove_pool_target_at(pool: state::CoordinatorPool&, target_idx: i32) -> bool
     return true;
 }
 
+fn copy_staged_listeners_and_sni(
+    st:     state::CoordinatorState&,
+    staged: const state::CoordinatorState&,
+) {
+    st.listeners.clear();
+    for &l in staged.listeners { st.listeners.push(l); }
+    st.extra_sni_certs.clear();
+    for &ex in staged.extra_sni_certs { st.extra_sni_certs.push(ex); }
+    st.sni_passthrough.clear();
+    for &pt in staged.sni_passthrough { st.sni_passthrough.push(pt); }
+}
+
 fn commit_staged_coordinator_state(
     st:     state::CoordinatorState&,
     staged: const state::CoordinatorState&,
@@ -210,11 +222,7 @@ fn commit_staged_coordinator_state(
     st.maintenance_html = staged.maintenance_html;
     st.acme_challenges = staged.acme_challenges;
 
-    st.listeners.clear();
-    for &l in staged.listeners { st.listeners.push(l); }
-
-    st.sni_passthrough.clear();
-    for &pt in staged.sni_passthrough { st.sni_passthrough.push(pt); }
+    copy_staged_listeners_and_sni(st, staged);
 
     st.pools.clear();
     for &p in staged.pools { st.pools.push(p); }

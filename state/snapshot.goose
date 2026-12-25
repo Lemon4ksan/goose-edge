@@ -33,6 +33,9 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
     for &l in st.listeners {
         out.listeners.push(l);
     }
+    for &ex in st.extra_sni_certs {
+        out.extra_sni_certs.push(ex);
+    }
     for &pt in st.sni_passthrough {
         out.sni_passthrough.push(pt);
     }
@@ -98,6 +101,7 @@ fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool 
     guard state_internal::encode_snapshot_sni_certs(out, snap) else { return false; }
     guard state_internal::encode_snapshot_sni_passthrough(out, snap) else { return false; }
     guard state_internal::encode_snapshot_acme_alpn_certs(out, snap) else { return false; }
+    guard state_internal::encode_snapshot_extra_sni_certs(out, snap) else { return false; }
     committed = true;
     return true;
 }
@@ -112,6 +116,7 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     core::secure_zeroize_slice(out.sni_key_arena[..]);
     out.acme_challenges.clear();
     out.route_pool_indices.clear();
+    out.extra_sni_certs.clear();
     out.sni_passthrough.clear();
     out.sni_certs.clear();
     out.acme_alpn_certs.clear();
@@ -129,6 +134,7 @@ fn decode_runtime_snapshot(raw: const u8[:], out: RuntimeSnapshot&) -> bool {
     guard state_internal::decode_snapshot_sni_certs(c, out) else { return false; }
     guard state_internal::decode_snapshot_sni_passthrough(c, out) else { return false; }
     guard state_internal::decode_snapshot_acme_alpn_certs(c, out) else { return false; }
+    guard state_internal::decode_snapshot_extra_sni_certs(c, out) else { return false; }
     guard core::cursor_len(c) == 0 else { return false; }
     committed = true;
     return true;

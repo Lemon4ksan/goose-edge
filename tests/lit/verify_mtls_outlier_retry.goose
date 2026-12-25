@@ -340,6 +340,7 @@ fn test_proxy_core_client_cert_strip_and_inject() {
     assert(l_https.bind_host.try_set("127.0.0.1"));
     assert(l_https.client_ca_file.try_set("ca.pem"));
     l_https.client_auth = config::ClientAuthMode.Required;
+    assert(h1.tls_sni.try_set("example.com"));
 
     assert(dataplane_internal::evaluate_request_core_slices(
         snap, limiters, l_https, h1, spill, 2000000000, dec, "verified-der",
@@ -926,8 +927,121 @@ fn test_live_retry_budget() {
     print("LIVE_RETRY_BUDGET_OK\n");
 }
 
+fn test_extra_sni_mtls_propagation_and_empty_sni_guard() {
+    let srv_c = "build/tmp_ex_mtls_srv.crt";
+    let srv_k = "build/tmp_ex_mtls_srv.key";
+    let sni_c = "build/tmp_ex_mtls_sni.crt";
+    let sni_k = "build/tmp_ex_mtls_sni.key";
+    let ca_c = "build/tmp_ex_mtls_ca.crt";
+    let ca_k = "build/tmp_ex_mtls_ca.key";
+    let files: const u8[:][6] = [srv_c, srv_k, sni_c, sni_k, ca_c, ca_k];
+    cleanup_files_if_exist(files[..]);
+    defer cleanup_files_if_exist(files[..]);
+
+    var der_tmp: u8[..2048] = [];
+    let seed0: u8[32] = [0x41; 32];
+    let seed1: u8[32] = [0x42; 32];
+    let seed2: u8[32] = [0x43; 32];
+    write_test_ed25519_pem_files(seed0, "localhost", srv_c, srv_k, der_tmp);
+    write_test_ed25519_pem_files(seed1, "mtls33.localhost", sni_c, sni_k, der_tmp);
+    write_test_ed25519_pem_files(seed2, "client-ca", ca_c, ca_k, der_tmp);
+
+    var j: u8[>..] = [];
+    j.append("{\"listeners\":[{\"name\":\"https-ex\",\"bind_host\":\"127.0.0.1\",");
+    j.append("\"bind_port\":8444,\"protocol\":\"https\",\"enable_h3\":true,");
+    j.append("\"strict_sni_host\":false,\"client_auth\":\"none\",");
+    j.append("\"tls\":{\"cert_file\":\"");
+    j.append(srv_c);
+    j.append("\",\"key_file\":\"");
+    j.append(srv_k);
+    j.append("\"},\"sni_certs\":[");
+    for i in 32 {
+        if i > 0 { j.push(','); }
+        j.append("{\"domain\":\"d");
+        i.format_i64_dec(j);
+        j.append(".localhost\",\"cert_file\":\"");
+        j.append(srv_c);
+        j.append("\",\"key_file\":\"");
+        j.append(srv_k);
+        j.append("\"}");
+    }
+    j.append(",{\"domain\":\"mtls33.localhost\",\"cert_file\":\"");
+    j.append(sni_c);
+    j.append("\",\"key_file\":\"");
+    j.append(sni_k);
+    j.append("\",\"client_ca_file\":\"");
+    j.append(ca_c);
+    j.append("\",\"client_auth\":\"required\",\"client_cert_header\":true}]}],");
+    j.append("\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
+    j.append("\"pools\":[{\"name\":\"app\",\"targets\":[");
+    j.append("{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    j.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"app\"}]}");
+
+    var cfg = config::EdgeConfig { .. };
+    assert(config::parse_config_json(j[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].sni_certs.len == 32);
+    assert(cfg.extra_sni_certs.len == 1);
+    assert(!config::listener_allows_h3(cfg.listeners[0], 0, cfg.extra_sni_certs[..]));
+
+    var st = state::CoordinatorState { .. };
+    defer state::zeroize_coordinator_state(st);
+    assert(state::init_coordinator_state(cfg, 1704067200, st));
+
+    var tx = state::RuntimeSnapshot { .. };
+    var rx = state::RuntimeSnapshot { .. };
+    defer {
+        state::zeroize_runtime_snapshot(tx);
+        state::zeroize_runtime_snapshot(rx);
+    };
+    assert(state::build_runtime_snapshot(st, tx));
+
+    var wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(tx, wire));
+    assert(state::decode_runtime_snapshot(wire[..], rx));
+    assert(rx.extra_sni_certs.len == 1);
+    assert(rx.extra_sni_certs[0].listener_idx == 0);
+    assert(rx.extra_sni_certs[0].domain[..] == "mtls33.localhost");
+    assert(rx.extra_sni_certs[0].client_ca_file[..] == ca_c);
+    assert(rx.extra_sni_certs[0].has_client_auth_override);
+    assert(rx.extra_sni_certs[0].client_auth == config::ClientAuthMode.Required);
+    assert(rx.extra_sni_certs[0].has_client_cert_header_override);
+    assert(rx.extra_sni_certs[0].client_cert_header);
+    assert(!config::listener_allows_h3(rx.listeners[0], 0, rx.extra_sni_certs[..]));
+    assert(dataplane_internal::listener_has_sni_mtls_override(rx, 0));
+    assert(dataplane_internal::listener_has_required_sni_mtls_override(rx, 0));
+    assert(dataplane_internal::resolve_effective_client_cert_header(
+        rx, rx.listeners[0], 0, "mtls33.localhost",
+    ));
+    assert(!dataplane_internal::resolve_effective_client_cert_header(
+        rx, rx.listeners[0], 0, "d0.localhost",
+    ));
+
+    var rw = dataplane::WorkerRuntime { .. };
+    assert(dataplane::worker_init(rw, 0));
+    defer dataplane::worker_close(rw);
+
+    let sig_before = dataplane_internal::calc_worker_tls_ctxs_sig(rw, rx);
+    rx.extra_sni_certs[0].client_cert_header = false;
+    let sig_after = dataplane_internal::calc_worker_tls_ctxs_sig(rw, rx);
+    assert(sig_before != sig_after);
+    rx.extra_sni_certs[0].client_cert_header = true;
+
+    let oep, ook, matched = dataplane_internal::open_sni_mtls_override_endpoint(
+        rw, rx, rx.listeners[0], 0, "mtls33.localhost",
+    );
+    assert(matched && ook);
+    tls::tls_endpoint_close(oep);
+
+    // Empty SNI must fail closed instead of falling back to the listener's non-mTLS default.
+    let eep, eok = dataplane_internal::open_server_tls_for_slot(rw, rx, 0, "");
+    assert(!eok);
+    if eok { tls::tls_endpoint_close(eep); }
+}
+
 fn main() {
     test_snapshot_wire_roundtrip();
+    test_extra_sni_mtls_propagation_and_empty_sni_guard();
     test_proxy_core_client_cert_strip_and_inject();
     test_live_mtls_dataplane();
     test_live_outlier_ejection_and_recovery();

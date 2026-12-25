@@ -16,7 +16,7 @@ const SPSC_MSG_SNAPSHOT:        u32 = 1;
 const SPSC_MSG_DRAIN_CHECK_REQ: u32 = 2;
 
 const SNAPSHOT_MAGIC:           u32 = 0x47455331; // "GES1"
-const SNAPSHOT_FORMAT_VERSION:  u16 = 5;
+const SNAPSHOT_FORMAT_VERSION:  u16 = 6;
 const MAX_ACME_CHALLENGES:      i64 = 32;
 const MAX_ACME_ALPN_CHALLENGES: i64 = 64;
 const MAX_SNI_CERT_ENTRIES:     i64 = 2048;
@@ -200,6 +200,7 @@ root struct RuntimeSnapshot {
     acme_challenges:    auth::AcmeChallenge[..32]        = [],
     route_pool_indices: i32[..64]                        = [],
     listeners:          config::ListenerConfig[>..]      = [],
+    extra_sni_certs:    config::ExtraSniCertConfig[>..]  = [],
     sni_passthrough:    config::SniPassthroughRoute[>..] = [],
     pools:              SnapshotPool[>..]                = [],
     routes:             config::RouteConfig[>..]         = [],
@@ -225,6 +226,7 @@ root struct CoordinatorState {
     sni:                server::SniRegistry              = server::SniRegistry { .. },
     acme_challenges:    auth::AcmeChallenge[..32]        = [],
     listeners:          config::ListenerConfig[>..]      = [],
+    extra_sni_certs:    config::ExtraSniCertConfig[>..]  = [],
     sni_passthrough:    config::SniPassthroughRoute[>..] = [],
     pools:              CoordinatorPool[>..]             = [],
     routes:             config::RouteConfig[>..]         = [],
@@ -261,6 +263,7 @@ fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
     snap.acme_challenges.clear();
     snap.route_pool_indices.clear();
     snap.listeners.clear();
+    snap.extra_sni_certs.clear();
     snap.sni_passthrough.clear();
     snap.pools.clear();
     snap.routes.clear();
@@ -289,6 +292,7 @@ fn zeroize_coordinator_state(st: CoordinatorState&) {
     st.maintenance_html.clear();
     st.acme_challenges.clear();
     st.listeners.clear();
+    st.extra_sni_certs.clear();
     st.sni_passthrough.clear();
     st.pools.clear();
     st.routes.clear();
