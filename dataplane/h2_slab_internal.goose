@@ -443,7 +443,7 @@ fn flush_h2_client_tls_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     let ttx .= w.tls_bufs[ti].tx;
     if slot.client_tls_wire_pending {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            slot.client_tls, ttx, w.io_scratch[..], slot.client_tls_wire_pending,
+            slot.client_tls, ttx, w.tx_wire_scratch[..], slot.client_tls_wire_pending,
         ) else { return false; }
     }
     return dataplane_internal::flush_raw_wire_buf(slot.client_fd, ttx);
@@ -460,7 +460,7 @@ fn handle_h2_tls_tx_want_write(
     let ttx .= w.tls_bufs[ti].tx;
     if slot.client_tls_wire_pending && (ttx.cap - ttx.len) >= 17000 {
         guard dataplane_internal::drain_tls_to_wire_buf(
-            slot.client_tls, ttx, w.io_scratch[..], slot.client_tls_wire_pending,
+            slot.client_tls, ttx, w.tx_wire_scratch[..], slot.client_tls_wire_pending,
         ) else { return -1; }
         if wn > 0 { return 1; }
     }

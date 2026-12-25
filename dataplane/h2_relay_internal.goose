@@ -324,7 +324,9 @@ fn append_h2_proxy_policy_headers(
     }
     var altsvc: u8[..64] = [];
     if listener_idx >= 0 && listener_idx < snap.listeners.len {
-        dataplane_internal::format_listener_altsvc_value(snap.listeners[listener_idx], altsvc);
+        dataplane_internal::format_listener_altsvc_value(
+            snap, snap.listeners[listener_idx], listener_idx, altsvc,
+        );
     }
     if !proxy::is_interim_1xx_status(status_code) && altsvc.len > 0 &&
        !http::has_header_spill(out_hdrs, out_arena, "alt-svc") {
@@ -1027,7 +1029,9 @@ fn append_h2_proxy_policy_headers_no_spill(
     if !proxy::is_interim_1xx_status(status_code) && !scan.has_altsvc &&
        listener_idx >= 0 && listener_idx < snap.listeners.len {
         var altsvc: u8[..64] = [];
-        dataplane_internal::format_listener_altsvc_value(snap.listeners[listener_idx], altsvc);
+        dataplane_internal::format_listener_altsvc_value(
+            snap, snap.listeners[listener_idx], listener_idx, altsvc,
+        );
         if altsvc.len > 0 {
             guard http::append_header(out_hdrs, "alt-svc", altsvc[..]) else { return false; }
         }

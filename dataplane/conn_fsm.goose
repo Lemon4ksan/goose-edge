@@ -72,7 +72,7 @@ fn select_retry_upstream_target(
     let li = slot.listener_idx as i64;
     if li >= 0 && li < snap.listeners.len {
         fwd_cert = dataplane_internal::resolve_effective_client_cert_header(
-            snap.listeners[li], h1.req_head.tls_sni[..],
+            snap, snap.listeners[li], slot.listener_idx, h1.req_head.tls_sni[..],
         );
     }
     let cert_der = dataplane_internal::slot_client_cert_der_slice(w, slot);

@@ -125,22 +125,62 @@ fn wire_to_enum<E>(raw: u8) -> E, bool {
     return default<E>(), false;
 }
 
+inline fn encode_sni_cert_fields(
+    out:            u8[>..]&,
+    domain:         const u8[:],
+    cert_file:      const u8[:],
+    key_file:       const u8[:],
+    client_ca_file: const u8[:],
+    sflags:         const u8[:],
+) -> bool {
+    guard put_str_u16(out, domain) &&
+        put_str_u16(out, cert_file) &&
+        put_str_u16(out, key_file) &&
+        put_str_u16(out, client_ca_file) else {
+        return false;
+    }
+    out.append(sflags);
+    return true;
+}
+
 inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
     out.append_u16_be(l.sni_certs.len as! u16);
     for &sc in l.sni_certs {
-        guard put_str_u16(out, sc.domain[..]) &&
-            put_str_u16(out, sc.cert_file[..]) &&
-            put_str_u16(out, sc.key_file[..]) &&
-            put_str_u16(out, sc.client_ca_file[..]) else {
-            return false;
-        }
         let sflags: u8[4] = [
             enum_to_wire(sc.client_auth),
             if sc.has_client_auth_override { 1 } else { 0 },
             if sc.client_cert_header { 1 } else { 0 },
             if sc.has_client_cert_header_override { 1 } else { 0 },
         ];
-        out.append(sflags[..]);
+        guard encode_sni_cert_fields(
+            out, sc.domain[..], sc.cert_file[..], sc.key_file[..], sc.client_ca_file[..], sflags[..],
+        ) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline fn encode_snapshot_extra_sni_certs(
+    out:  u8[>..]&,
+    snap: const state::RuntimeSnapshot&,
+) -> bool {
+    out.append_u16_be(snap.extra_sni_certs.len as! u16);
+    for &ex in snap.extra_sni_certs {
+        var li_buf: u8[4] = [0; 4];
+        core::write_be_u32_at(li_buf[..], 0, ex.listener_idx as! u32);
+        out.append(li_buf[..]);
+        let sflags: u8[4] = [
+            enum_to_wire(ex.client_auth),
+            if ex.has_client_auth_override { 1 } else { 0 },
+            if ex.client_cert_header { 1 } else { 0 },
+            if ex.has_client_cert_header_override { 1 } else { 0 },
+        ];
+        guard encode_sni_cert_fields(
+            out, ex.domain[..], ex.cert_file[..], ex.key_file[..], ex.client_ca_file[..], sflags[..],
+        ) else {
+            return false;
+        }
     }
     return true;
 }
@@ -401,6 +441,29 @@ inline fn encode_snapshot_routes_and_acme(out: u8[>..]&, snap: const state::Runt
     return true;
 }
 
+// Decodes one SNI certificate metadata entry's strings and mTLS flags from `c` into `sc`.
+// Advances `c` past the record or returns `false` on truncation or invalid enum ordinal.
+//
+// Example:
+//   decode_sni_cert_fields(c, sc) -> true
+inline fn decode_sni_cert_fields(c: core::ByteCursor&, sc: config::SniCertConfig&) -> bool {
+    guard read_str_u16_into(c, sc.domain) &&
+        read_str_u16_into(c, sc.cert_file) &&
+        read_str_u16_into(c, sc.key_file) &&
+        read_str_u16_into(c, sc.client_ca_file) else {
+        return false;
+    }
+    let sf, ok_sf = core::read_bytes(c, 4);
+    guard ok_sf && sf.len == 4 else { return false; }
+    let s_auth, ok_sa = wire_to_enum<config::ClientAuthMode>(sf[0]);
+    guard ok_sa else { return false; }
+    sc.client_auth = s_auth;
+    sc.has_client_auth_override = sf[1] != 0;
+    sc.client_cert_header = sf[2] != 0;
+    sc.has_client_cert_header_override = sf[3] != 0;
+    return true;
+}
+
 // Decodes listener SNI certificate records from `c`.
 // Advances `c` past the encoded SNI list or returns `false` on error.
 //
@@ -412,21 +475,7 @@ inline fn decode_listener_sni_certs(c: core::ByteCursor&, l: config::ListenerCon
     guard ok_sc && sni_cnt <= config::MAX_INLINE_SNI_CERTS else { return false; }
     for _ in (sni_cnt as i64) {
         var sc = config::SniCertConfig { .. };
-        guard read_str_u16_into(c, sc.domain) &&
-            read_str_u16_into(c, sc.cert_file) &&
-            read_str_u16_into(c, sc.key_file) &&
-            read_str_u16_into(c, sc.client_ca_file) else {
-            return false;
-        }
-        let sf, ok_sf = core::read_bytes(c, 4);
-        guard ok_sf && sf.len == 4 else { return false; }
-        let s_auth, ok_sa = wire_to_enum<config::ClientAuthMode>(sf[0]);
-        guard ok_sa else { return false; }
-        sc.client_auth = s_auth;
-        sc.has_client_auth_override = sf[1] != 0;
-        sc.client_cert_header = sf[2] != 0;
-        sc.has_client_cert_header_override = sf[3] != 0;
-        guard l.sni_certs.try_push(sc) else { return false; }
+        guard decode_sni_cert_fields(c, sc) && l.sni_certs.try_push(sc) else { return false; }
     }
     return true;
 }
@@ -881,6 +930,42 @@ fn decode_snapshot_acme_alpn_certs(
         meta.key_len = key_pem.len;
         out.sni_key_arena.append(key_pem);
         out.acme_alpn_certs.push(meta);
+    }
+    return true;
+}
+
+// Decodes overflow SNI certificate metadata and per-SNI mTLS overrides from `c`.
+// Advances `c` past the overflow SNI list or returns `false` on malformed or out-of-range fields.
+//
+// Example:
+//   c.buf = [0x00, 0x00] -> returns true, out.extra_sni_certs = [], c.buf = []
+fn decode_snapshot_extra_sni_certs(
+    c:   core::ByteCursor&,
+    out: state::RuntimeSnapshot&,
+) -> bool {
+    let ex_cnt, ok_cnt = core::read_u16(c);
+    guard ok_cnt && ex_cnt <= config::MAX_SNI_CERTS else { return false; }
+    for _ in (ex_cnt as i64) {
+        let li_bytes, ok_li = core::read_bytes(c, 4);
+        guard ok_li && li_bytes.len == 4 else { return false; }
+        let listener_idx = core::read_be_u32(li_bytes, 0) as! i32;
+        var sc = config::SniCertConfig { .. };
+        guard listener_idx >= 0 && listener_idx < out.listeners.len &&
+            decode_sni_cert_fields(c, sc) &&
+            sc.domain.len > 0 && sc.cert_file.len > 0 && sc.key_file.len > 0 else {
+            return false;
+        }
+        out.extra_sni_certs.push(config::ExtraSniCertConfig {
+            listener_idx:                    listener_idx,
+            domain:                          sc.domain,
+            cert_file:                       sc.cert_file,
+            key_file:                        sc.key_file,
+            client_ca_file:                  sc.client_ca_file,
+            client_auth:                     sc.client_auth,
+            has_client_auth_override:        sc.has_client_auth_override,
+            client_cert_header:              sc.client_cert_header,
+            has_client_cert_header_override: sc.has_client_cert_header_override,
+        });
     }
     return true;
 }

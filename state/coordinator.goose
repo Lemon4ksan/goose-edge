@@ -135,11 +135,14 @@ fn load_config_listeners_and_certs(cfg: const config::EdgeConfig&, out: Coordina
         }
     }
     for &ex in cfg.extra_sni_certs {
+        let li = ex.listener_idx as i64;
+        guard li >= 0 && li < cfg.listeners.len else { return false; }
         guard load_pem_pair_from_disk(
             out, ex.domain[..], ex.cert_file[..], ex.key_file[..], ex.listener_idx, false,
         ) else {
             return false;
         }
+        out.extra_sni_certs.push(ex);
     }
     for &pt in cfg.sni_passthrough {
         out.sni_passthrough.push(pt);

@@ -14,7 +14,7 @@ Completed:
   control/ACME, pools, routes/runtime; validation split into core helpers, listeners,
   control/ACME, pools, routes/runtime. Added `ConfigError` and
   `validate_config_detailed` with field paths and CLI error detail. Snapshot wire
-  format is versioned (`SNAPSHOT_FORMAT_VERSION = 5`) and round-trip tested.
+  format is versioned (`SNAPSHOT_FORMAT_VERSION = 6`) and round-trip tested.
 - Stage 3: `topology_version` and `health_version` are encoded in snapshots;
   coordinator bumps them by change kind; worker full reconcile is gated on topology
   changes; health-only updates skip remap/TLS/limiter rebuild.

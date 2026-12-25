@@ -135,6 +135,74 @@ fn test_sni_host_421_policy() {
     assert(dataplane::validate_sni_host_match(snap, lcfg, "dev.example.com", "dev.example.com"));
     assert(dataplane::validate_sni_host_match(snap, lcfg, "dev.example.com", "DEV.EXAMPLE.COM:443"));
     assert(!dataplane::validate_sni_host_match(snap, lcfg, "dev.example.com", "other.example.com"));
+    // Alert #46: empty or dot-only SNI must fail strict_sni_host alignment with 421.
+    assert(!dataplane::validate_sni_host_match(snap, lcfg, "", "dev.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, lcfg, ".", "dev.example.com"));
+
+    // Alert #47/#44/#48: per-SNI client_auth=required protects against empty, non-mTLS,
+    // and different-CA SNI even when strict_sni_host is false, including extra_sni_certs.
+    var l_mtls = config::ListenerConfig {
+        protocol:        config::ListenerProtocol.Https,
+        enable_h3:       true,
+        strict_sni_host: false,
+        client_auth:     config::ClientAuthMode.None,
+        ..
+    };
+    assert(l_mtls.name.try_set("https-mtls"));
+    var sc_pub = config::SniCertConfig { .. };
+    assert(sc_pub.domain.try_set("public.example.com"));
+    var sc_a = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.Required,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(sc_a.domain.try_set("mtls-a.example.com"));
+    assert(sc_a.client_ca_file.try_set("ca-a.pem"));
+    var sc_b = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.Required,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(sc_b.domain.try_set("mtls-b.example.com"));
+    assert(sc_b.client_ca_file.try_set("ca-b.pem"));
+    assert(l_mtls.sni_certs.try_push(sc_pub));
+    assert(l_mtls.sni_certs.try_push(sc_a));
+    assert(l_mtls.sni_certs.try_push(sc_b));
+    snap.listeners.push(l_mtls);
+
+    // Without extra_sni_certs, inline Required already blocks H3.
+    assert(!config::listener_allows_h3(l_mtls, 0, snap.extra_sni_certs[..]));
+    // Test extra_sni_certs-only listener for H3 gate (Alert #44).
+    var l_ex_only = config::ListenerConfig {
+        protocol:        config::ListenerProtocol.Https,
+        enable_h3:       true,
+        strict_sni_host: false,
+        client_auth:     config::ClientAuthMode.None,
+        ..
+    };
+    assert(l_ex_only.name.try_set("https-ex-only"));
+    var ex_req = config::ExtraSniCertConfig {
+        listener_idx:                    0,
+        client_auth:                     config::ClientAuthMode.Required,
+        has_client_auth_override:        true,
+        client_cert_header:              true,
+        has_client_cert_header_override: true,
+        ..
+    };
+    assert(ex_req.domain.try_set("mtls33.example.com"));
+    assert(ex_req.client_ca_file.try_set("ca-a.pem"));
+    snap.extra_sni_certs.push(ex_req);
+    assert(!config::listener_allows_h3(l_ex_only, 0, snap.extra_sni_certs[..]));
+    assert(config::listener_allows_h3(l_ex_only, 1, snap.extra_sni_certs[..]));
+
+    assert(!dataplane::validate_sni_host_match(snap, l_mtls, "", "mtls-a.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, l_mtls, "public.example.com", "mtls-a.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, l_mtls, "mtls-b.example.com", "mtls-a.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_mtls, "mtls-a.example.com", "mtls-a.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, l_mtls, "public.example.com", "mtls33.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_mtls, "mtls33.example.com", "mtls33.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_mtls, "", "public.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_mtls, "public.example.com", "public.example.com"));
 }
 
 fn test_acme_tls_alpn01_cert_gen() {
