@@ -497,6 +497,12 @@ fn capture_slot_verified_client_cert(
     let _ = store_slot_client_cert_der(w, slot, der[..]);
 }
 
+inline fn is_acme_alpn_session(slot: const dataplane::ConnSlot&) -> bool {
+    if slot.is_acme_alpn_tls { return true; }
+    let sel_alpn = tls::tls_endpoint_selected_alpn(slot.client_tls);
+    return sel_alpn[..] == "acme-tls/1";
+}
+
 fn step_stage_tls_handshake(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
@@ -511,9 +517,9 @@ fn step_stage_tls_handshake(
         let rc = step_server_tls_handshake_iter(w, snap, slot);
         if rc == 2 { continue; }
         if rc == 1 {
-            // RFC 8737 Section 3: acme-tls/1 connections are strictly for domain validation and
-            // must close after the TLS handshake without accepting HTTP/application traffic.
-            if slot.is_acme_alpn_tls {
+            // RFC 8737 Section 3: acme-tls/1 connections (PureGoose or OpenSSL) are strictly
+            // for domain validation and must close without accepting HTTP/application traffic.
+            if is_acme_alpn_session(slot) {
                 enter_closing_stage(slot, now_ns);
                 return;
             }

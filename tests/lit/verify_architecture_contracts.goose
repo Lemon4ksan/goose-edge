@@ -132,6 +132,13 @@ fn test_h2_tls_drain_preserves_io_scratch() {
     let ti = slot.client_tls_buf_idx as i64;
     assert(ti >= 0 && ti < w.tls_bufs.len && w.tls_bufs[ti].tx.len > 0);
     assert(w.io_scratch[..sentinel.len] == sentinel);
+
+    // Alert #52: is_acme_alpn_session closes PureGoose acme-tls/1 slots and OpenSSL slots
+    // regardless of whether slot.is_acme_alpn_tls was set.
+    let plain_slot = dataplane::ConnSlot { is_acme_alpn_tls: false, client_tls: ep, .. };
+    assert(!dataplane_internal::is_acme_alpn_session(plain_slot));
+    let acme_slot = dataplane::ConnSlot { is_acme_alpn_tls: true, .. };
+    assert(dataplane_internal::is_acme_alpn_session(acme_slot));
 }
 
 fn main() {

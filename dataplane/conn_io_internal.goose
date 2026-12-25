@@ -905,6 +905,7 @@ fn load_listener_sni_and_acme_certs(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
     has_default:  bool&,
+    acme_enabled: bool,
 ) -> bool {
     var loaded_any = has_default;
     for &meta in snap.sni_certs {
@@ -924,6 +925,7 @@ fn load_listener_sni_and_acme_certs(
             }
         }
     }
+    guard acme_enabled else { return loaded_any; }
     for &ameta in snap.acme_alpn_certs {
         let acreds, ok_a = state::extract_alpn_arena_creds(
             snap.sni_cert_arena[..], snap.sni_key_arena[..], ameta,
@@ -984,7 +986,9 @@ fn build_listener_openssl_server_ctx(
             has_default = true;
         }
     }
-    let loaded_any = load_listener_sni_and_acme_certs(ctx, snap, listener_idx, has_default);
+    let loaded_any = load_listener_sni_and_acme_certs(
+        ctx, snap, listener_idx, has_default, lcfg.acme_enabled,
+    );
     guard loaded_any && has_default else {
         tls::tls_server_ctx_close(ctx);
         return tls::TlsServerCtx { closed: true, .. }, false;
@@ -1053,6 +1057,7 @@ fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     h = tls_sig_mix_u64(h, tls_sig_backend_rank(lcfg.tls_backend));
     h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.client_auth == config::ClientAuthMode.Required));
     h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.enable_h2));
+    h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.acme_enabled));
     h = tls_sig_mix_slice(h, lcfg.client_ca_file[..]);
     h = tls_sig_mix_slice(h, lcfg.tls.cert_file[..]);
     h = tls_sig_mix_slice(h, lcfg.tls.key_file[..]);
