@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* **deps,dataplane,config,state:** upgrade to goose-wing@v0.5.0 and fix 0.3.0 bugs ([#9](https://github.com/Lemon4ksan/goose-edge/issues/9)) ([b20588c](https://github.com/Lemon4ksan/goose-edge/commit/b20588c1290e2773be8d08500f125c5341ecaa6b))
+
+
+### Bug Fixes
+
+* **dataplane,state,config:** fix remaining 0.5.0 gateway bugs ([#11](https://github.com/Lemon4ksan/goose-edge/issues/11)) ([009609e](https://github.com/Lemon4ksan/goose-edge/commit/009609e4272703e953625a8bb3e8b00e25b21b3d))
+
 ## [0.3.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.2.0...v0.3.0) (2026-12-17)
 
 
