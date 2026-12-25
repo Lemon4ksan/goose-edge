@@ -5,7 +5,7 @@ namespace dataplane;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import config.config;
 import router.router;
 import state.state;

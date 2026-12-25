@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -412,7 +412,7 @@ fn dispatch_h3_event_action(
     dec:       dataplane::CoreDecision&,
     ep_slot:   i32,
     conn_slot: i32,
-    act:       const H3PollAction&,
+    act:       const H3EvPostAction&,
     now_ns:    u64,
 ) -> bool {
     match act.kind {

@@ -44,9 +44,9 @@ RUN curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
     ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose && \
     goose --version
 
-# Pre-fetch SorinS/goose-crypto@v0.9.9 into GOOSE_HOME once so local --build-context wing works offline
+# Pre-fetch SorinS/goose-crypto@v1.0.0 into GOOSE_HOME once so local --build-context wing works offline
 RUN mkdir -p /tmp/prefetch /out && \
-    printf 'import crypto from "SorinS/goose-crypto@v0.9.9";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
+    printf 'import crypto from "SorinS/goose-crypto@v1.0.0";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
     goose fetch /tmp/prefetch/stub.goose && \
     rm -rf /tmp/prefetch
 

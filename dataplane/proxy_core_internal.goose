@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import config.config;
 import router.router;
 import state.state;
@@ -454,8 +454,13 @@ fn serialize_upstream_head_direct(
     var forward_arena = http::OverflowArena { .. };
     defer http::reset_overflow_arena(forward_arena);
     var host_buf: u8[..160] = [];
+    let up_scheme = if target.use_tls {
+        proxy_internal::UpstreamScheme.Https
+    } else {
+        proxy_internal::UpstreamScheme.Http
+    };
     guard proxy_internal::format_upstream_authority(
-        target.host[..], target.port, cfg.preserve_host, host_buf,
+        target.host[..], target.port, up_scheme, cfg.preserve_host, host_buf,
     ) else { return false; }
     guard proxy::filter_and_forward_headers_status_impl(
         in_headers, spill.entries, spill.raw, forward_headers, forward_arena,
@@ -652,8 +657,13 @@ fn try_fast_serialize_upstream_head(
     guard validate_fast_up_head_entries(head, host_ent_idx) else { return false; }
     var host_buf: u8[..160] = [];
     if !pol.preserve_host {
+        let up_scheme = if target.use_tls {
+            proxy_internal::UpstreamScheme.Https
+        } else {
+            proxy_internal::UpstreamScheme.Http
+        };
         guard proxy_internal::format_upstream_authority(
-            target.host[..], target.port, false, host_buf,
+            target.host[..], target.port, up_scheme, false, host_buf,
         ) && wire::is_valid_h1_host_value(host_buf[..]) else {
             return false;
         }

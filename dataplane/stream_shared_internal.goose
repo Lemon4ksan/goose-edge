@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import config.config;
 import state.state;
 import .types;
@@ -95,8 +95,13 @@ fn commit_slab_retry_up_head(
 ) -> bool {
     guard !preserve_host else { return true; }
     var host_buf: u8[..160] = [];
+    let up_scheme = if new_tgt.use_tls {
+        proxy_internal::UpstreamScheme.Https
+    } else {
+        proxy_internal::UpstreamScheme.Http
+    };
     guard proxy_internal::format_upstream_authority(
-        new_tgt.host[..], new_tgt.port, false, host_buf,
+        new_tgt.host[..], new_tgt.port, up_scheme, false, host_buf,
     ) else {
         return false;
     }

@@ -4,8 +4,8 @@
 // RUN: goose build --offline -O2 --include %prof_hook -o %t.exe %s
 // RUN: %t.exe
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.9";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import crypto from "SorinS/goose-crypto@v1.0.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "..";
 
