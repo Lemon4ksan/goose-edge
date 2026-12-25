@@ -1033,6 +1033,31 @@ fn find_matching_sni_cert_idx(
     return best_idx;
 }
 
+fn resolve_effective_mtls_req(
+    snap:         const state::RuntimeSnapshot&,
+    listener_cfg: const config::ListenerConfig&,
+    listener_idx: i32,
+    name:         const u8[:],
+    out_ca:       u8[..256]&,
+) -> bool {
+    out_ca.clear();
+    var sc = config::SniCertConfig { .. };
+    if resolve_matched_sni_cert_config(snap, listener_cfg, listener_idx, name, sc) &&
+        sc.has_client_auth_override {
+        if sc.client_auth != config::ClientAuthMode.Required { return false; }
+        let ca: const u8[:] = if sc.client_ca_file.len > 0 {
+            sc.client_ca_file[..]
+        } else {
+            listener_cfg.client_ca_file[..]
+        };
+        let _ = out_ca.try_set(ca);
+        return true;
+    }
+    if listener_cfg.client_auth != config::ClientAuthMode.Required { return false; }
+    let _ = out_ca.try_set(listener_cfg.client_ca_file[..]);
+    return true;
+}
+
 fn is_non_strict_mtls_host_allowed(
     snap:         const state::RuntimeSnapshot&,
     listener_cfg: const config::ListenerConfig&,
@@ -1040,36 +1065,20 @@ fn is_non_strict_mtls_host_allowed(
     clean_sni:    const u8[:],
     norm_host:    const u8[:],
 ) -> bool {
-    guard listener_cfg.client_auth != config::ClientAuthMode.Required else { return true; }
     let li = if listener_idx >= 0 {
         listener_idx
     } else {
         resolve_listener_idx_in_snap(snap, listener_cfg)
     };
-    var host_sc = config::SniCertConfig { .. };
-    guard resolve_matched_sni_cert_config(snap, listener_cfg, li, norm_host, host_sc) &&
-        host_sc.has_client_auth_override &&
-        host_sc.client_auth == config::ClientAuthMode.Required else {
+    var host_ca: u8[..256] = [];
+    guard resolve_effective_mtls_req(snap, listener_cfg, li, norm_host, host_ca) else {
         return true;
     }
-    var sni_sc = config::SniCertConfig { .. };
-    guard clean_sni.len > 0 &&
-        resolve_matched_sni_cert_config(snap, listener_cfg, li, clean_sni, sni_sc) &&
-        sni_sc.has_client_auth_override &&
-        sni_sc.client_auth == config::ClientAuthMode.Required else {
+    var sni_ca: u8[..256] = [];
+    guard resolve_effective_mtls_req(snap, listener_cfg, li, clean_sni, sni_ca) else {
         return false;
     }
-    let host_ca: const u8[:] = if host_sc.client_ca_file.len > 0 {
-        host_sc.client_ca_file[..]
-    } else {
-        listener_cfg.client_ca_file[..]
-    };
-    let sni_ca: const u8[:] = if sni_sc.client_ca_file.len > 0 {
-        sni_sc.client_ca_file[..]
-    } else {
-        listener_cfg.client_ca_file[..]
-    };
-    return host_ca.len > 0 && sni_ca == host_ca;
+    return host_ca.len > 0 && sni_ca[..] == host_ca[..];
 }
 
 // Verifies strict TLS SNI vs HTTP `Host`/`:authority` alignment (RFC 9110 §15.5.22 / RFC 9113 §9.1.2).

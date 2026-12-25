@@ -516,6 +516,7 @@ fn test_consistent_hash_distribution(
         k.format_i64_dec(req_k);
         assert(req_k.try_append("\r\n\r\n"));
         assert(dataplane::parse_http1_request_head(req_k[..], 8192, "192.0.2.10", true, head, body_off) == 1);
+        assert(head.tls_sni.try_set("edge.test"));
         assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000600, dec));
         let first_t = dec.target_idx;
         assert(first_t == 0 || first_t == 1);
@@ -541,6 +542,7 @@ fn test_consistent_hash_and_overflow_spill(
     assert(h2_head.uri.try_set("/strict"));
     assert(h2_head.host.try_set("edge.test"));
     assert(h2_head.scheme.try_set("https"));
+    assert(h2_head.tls_sni.try_set("edge.test"));
     assert(h2_head.client_ip.try_set("198.51.100.42"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], h2_head, 3000000800, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
@@ -555,6 +557,7 @@ fn test_consistent_hash_and_overflow_spill(
         assert(h3_stream.uri.try_set("/api/upload"));
         assert(h3_stream.host.try_set("edge.test"));
         assert(h3_stream.scheme.try_set("https"));
+        assert(h3_stream.tls_sni.try_set("edge.test"));
         assert(h3_stream.client_ip.try_set("198.51.100.43"));
         h3_stream.body_mode = proxy::StreamBodyMode.Chunked;
         assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], h3_stream, 3000000900, dec));
@@ -569,6 +572,7 @@ fn test_consistent_hash_and_overflow_spill(
     assert(big_head.uri.try_set("/strict"));
     assert(big_head.host.try_set("edge.test"));
     assert(big_head.scheme.try_set("https"));
+    assert(big_head.tls_sni.try_set("edge.test"));
     assert(big_head.client_ip.try_set("198.51.100.44"));
     var pad_val: u8[..240] = [];
     for _ in 230 { assert(pad_val.try_push('a')); }
@@ -686,6 +690,7 @@ fn test_ws_upgrade_policy(
 
     let raw_ws_allow: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_ws_allow, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000400, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(dec.is_ws_upgrade);
@@ -694,6 +699,7 @@ fn test_ws_upgrade_policy(
 
     let raw_ws_strip: const u8[:] = "GET /api/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_ws_strip, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000500, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(!dec.is_ws_upgrade);
@@ -701,6 +707,7 @@ fn test_ws_upgrade_policy(
 
     let raw_ws_body: const u8[:] = "GET /ws/chat HTTP/1.1\r\nHost: edge.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 5\r\n\r\nhello";
     assert(dataplane::parse_http1_request_head(raw_ws_body, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(!head.is_ws_upgrade);
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000550, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
@@ -722,6 +729,7 @@ fn test_retry_idempotent_methods(
         assert(r_idem.try_set(m));
         assert(r_idem.try_append(" /api/ping HTTP/1.1\r\nHost: edge.test\r\n\r\n"));
         assert(dataplane::parse_http1_request_head(r_idem[..], 8192, "192.0.2.10", true, head, body_off) == 1);
+        assert(head.tls_sni.try_set("edge.test"));
         assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000100, dec));
         assert(dec.action == dataplane::CoreAction.ForwardUpstream);
         assert(dec.allow_retry_connect);
@@ -770,6 +778,7 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
     // GET sets allow_retry_connect == true, strips /api, replaces spoofed XFF, injects Via.
     let raw_get: const u8[:] = "GET /api/v1/users?active=1 HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 9.9.9.9\r\nX-Key: user-a\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_get, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000000, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(dec.allow_retry_connect);
@@ -789,6 +798,7 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
 
     let raw_post: const u8[:] = "POST /api/orders HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 2\r\n\r\n{}";
     assert(dataplane::parse_http1_request_head(raw_post, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000200, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(!dec.allow_retry_connect);
@@ -796,6 +806,7 @@ fn test_retry_ws_preserve_host_and_consistent_hash() {
     // retry_idempotent_on_connect_fail == 0 disables connect retry even for GET; preserve_host keeps Host.
     let raw_strict: const u8[:] = "GET /strict HTTP/1.1\r\nHost: edge.test\r\n\r\n";
     assert(dataplane::parse_http1_request_head(raw_strict, 8192, "192.0.2.10", true, head, body_off) == 1);
+    assert(head.tls_sni.try_set("edge.test"));
     assert(dataplane::evaluate_request_core(snap, limiters, snap.listeners[0], head, 3000000300, dec));
     assert(dec.action == dataplane::CoreAction.ForwardUpstream);
     assert(!dec.allow_retry_connect);

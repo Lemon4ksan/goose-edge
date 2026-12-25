@@ -203,6 +203,40 @@ fn test_sni_host_421_policy() {
     assert(dataplane::validate_sni_host_match(snap, l_mtls, "mtls33.example.com", "mtls33.example.com"));
     assert(dataplane::validate_sni_host_match(snap, l_mtls, "", "public.example.com"));
     assert(dataplane::validate_sni_host_match(snap, l_mtls, "public.example.com", "public.example.com"));
+
+    // Alert #49: client_auth=required listener must still isolate per-SNI none overrides and
+    // distinct per-SNI client_ca_file entries when strict_sni_host is false.
+    var l_req = config::ListenerConfig {
+        protocol:        config::ListenerProtocol.Https,
+        enable_h3:       false,
+        strict_sni_host: false,
+        client_auth:     config::ClientAuthMode.Required,
+        ..
+    };
+    assert(l_req.name.try_set("https-req"));
+    assert(l_req.client_ca_file.try_set("ca-default.pem"));
+    var sc_noauth = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.None,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(sc_noauth.domain.try_set("noauth.example.com"));
+    var sc_other = config::SniCertConfig {
+        client_auth:              config::ClientAuthMode.Required,
+        has_client_auth_override: true,
+        ..
+    };
+    assert(sc_other.domain.try_set("other-ca.example.com"));
+    assert(sc_other.client_ca_file.try_set("ca-other.pem"));
+    assert(l_req.sni_certs.try_push(sc_noauth));
+    assert(l_req.sni_certs.try_push(sc_other));
+    snap.listeners.push(l_req);
+    assert(!dataplane::validate_sni_host_match(snap, l_req, "noauth.example.com", "default.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, l_req, "noauth.example.com", "other-ca.example.com"));
+    assert(!dataplane::validate_sni_host_match(snap, l_req, "", "other-ca.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_req, "", "default.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_req, "other-ca.example.com", "other-ca.example.com"));
+    assert(dataplane::validate_sni_host_match(snap, l_req, "noauth.example.com", "noauth.example.com"));
 }
 
 fn test_acme_tls_alpn01_cert_gen() {

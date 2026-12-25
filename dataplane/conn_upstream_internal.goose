@@ -185,7 +185,7 @@ fn begin_post_proxy_v2_stage(
         return true;
     }
     if lcfg.protocol == config::ListenerProtocol.Https {
-        let need_acme_peek = snap.acme_alpn_certs.len > 0 &&
+        let need_acme_peek = lcfg.acme_enabled && snap.acme_alpn_certs.len > 0 &&
             !worker_has_openssl_server_ctx(w, listener_idx);
         if listener_has_sni_passthrough(snap, lcfg.name[..]) ||
             need_acme_peek ||
@@ -291,6 +291,18 @@ fn handle_sni_peek_need_more(
     }
 }
 
+fn listener_uses_pure_acme_alpn(
+    w:            const dataplane::WorkerRuntime&,
+    snap:         const state::RuntimeSnapshot&,
+    listener_idx: i32,
+) -> bool {
+    let li = listener_idx as i64;
+    return li >= 0 && li < snap.listeners.len &&
+        snap.listeners[li].acme_enabled &&
+        snap.acme_alpn_certs.len > 0 &&
+        !worker_has_openssl_server_ctx(w, listener_idx);
+}
+
 fn finish_sni_peek_to_tls(
     w:      dataplane::WorkerRuntime&,
     snap:   const state::RuntimeSnapshot&,
@@ -301,7 +313,7 @@ fn finish_sni_peek_to_tls(
     now_ns: u64,
 ) {
     var is_acme = false;
-    if snap.acme_alpn_certs.len > 0 && !worker_has_openssl_server_ctx(w, slot.listener_idx) {
+    if ok_sni && listener_uses_pure_acme_alpn(w, snap, slot.listener_idx) {
         let alpn_st = dataplane::peek_client_hello_is_acme_alpn_reasm(raw, w.tx_wire_scratch[..]);
         if alpn_st == dataplane::ClientHelloPeekStatus.NeedMore {
             handle_sni_peek_need_more(w, slot, raw.len, now_ns);
@@ -499,6 +511,12 @@ fn step_stage_tls_handshake(
         let rc = step_server_tls_handshake_iter(w, snap, slot);
         if rc == 2 { continue; }
         if rc == 1 {
+            // RFC 8737 Section 3: acme-tls/1 connections are strictly for domain validation and
+            // must close after the TLS handshake without accepting HTTP/application traffic.
+            if slot.is_acme_alpn_tls {
+                enter_closing_stage(slot, now_ns);
+                return;
+            }
             slot.last_active_ns = now_ns;
             capture_slot_verified_client_cert(w, snap, slot);
             let sni = tls::tls_endpoint_client_sni(slot.client_tls);
