@@ -4,8 +4,8 @@
 // CHECK: ARCHITECTURE_CONTRACTS_OK
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.9";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import crypto from "SorinS/goose-crypto@v1.0.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import edge from "../..";
 
 namespace core = wing_core;

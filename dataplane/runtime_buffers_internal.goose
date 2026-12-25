@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 import .types;
 import .runtime_types;
 

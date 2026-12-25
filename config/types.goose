@@ -4,7 +4,7 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.5.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
