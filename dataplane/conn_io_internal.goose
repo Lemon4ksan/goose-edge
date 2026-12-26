@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .types;
@@ -62,7 +63,7 @@ fn queue_slot_local_error(
     }
     let ok = buf.client_tx.try_append(dec.response_wire[..]);
     if ok {
-        slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
+        slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
     }
     return ok;
 }
@@ -114,7 +115,7 @@ inline fn append_until_eof_preamble<B>(
     out:     B&,
 ) -> bool {
     guard out.try_append("HTTP/1.1 ") else { return false; };
-    guard core::sub_sat_i64(out.cap, out.len) >= 24 else { return false; };
+    guard goose_core::sub_sat_i64(out.cap, out.len) >= 24 else { return false; };
     (up_res.status_code as u64).format_u64_dec(out);
     guard out.try_push(' ') else { return false; };
     guard out.try_append(rfc::status_phrase(up_res.status_code)) else { return false; };
@@ -158,7 +159,7 @@ inline fn append_h1_status_line_fast<B>(status_code: i32, out: B&) -> bool {
         return out.try_append(sl);
     }
     guard out.try_append("HTTP/1.1 ") else { return false; }
-    guard core::sub_sat_i64(out.cap, out.len) >= 16 else { return false; }
+    guard goose_core::sub_sat_i64(out.cap, out.len) >= 16 else { return false; }
     (status_code as u64).format_u64_dec(out);
     return out.try_push(' ') && out.try_append(rfc::status_phrase(status_code)) &&
         out.try_append("\r\n");
@@ -216,7 +217,7 @@ fn serialize_framed_proxy_head<B>(
     if !is_empty && !is_head && !emit_chunked && !pres.has_cl {
         let eff_len = if up_res.content_length >= 0 { up_res.content_length } else { 0 };
         guard out.try_append("Content-Length: ") &&
-            core::sub_sat_i64(out.cap, out.len) >= 24 else {
+            goose_core::sub_sat_i64(out.cap, out.len) >= 24 else {
             return false;
         }
         (eff_len as u64).format_u64_dec(out);
@@ -882,6 +883,7 @@ fn reset_worker_tls_cfg_scratch(cfg: tls::TlsBackendConfig&) {
     cfg.enable_session_tickets = false;
     cfg.trust_store = tls::TrustStoreHandle { .. };
     cfg.crl = tls::CrlHandle { .. };
+    cfg.allowed_groups.clear();
 }
 
 fn release_worker_tls_ctxs(w: dataplane::WorkerRuntime&) {
@@ -1501,9 +1503,9 @@ fn commit_retry_upstream_target(
     let tid .= pool_cfg.target_ids[ni];
     let _ = slot.target_id.try_set(tid[..]);
     slot.counted_target_active = true;
-    slot.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
+    slot.tried_target_mask |= goose_core::shl_sat_u64(1, new_idx as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ni < dataplane::TARGET_INDEX_CAP {
         let cur = w.target_active_conns[pi][ni];
-        w.target_active_conns[pi][ni] = core::add_sat_i64(cur, 1) as i32;
+        w.target_active_conns[pi][ni] = goose_core::add_sat_i64(cur, 1) as i32;
     }
 }

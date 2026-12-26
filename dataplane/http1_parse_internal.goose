@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import router.router;
 import .types;
@@ -60,7 +61,7 @@ fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 
     }
 
     let active = raw[start_off..];
-    let hdr_rel = core::fast_find_crlfcrlf(active);
+    let hdr_rel = goose_core::fast_find_crlfcrlf(active);
     let measured = if hdr_rel >= 0 { hdr_rel + dataplane::H1_CRLF_TERM_LEN } else { active.len };
     guard measured <= max_hdr else {
         return 0, -1, dataplane::H1_PARSE_ERROR, rfc::STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE;
@@ -163,9 +164,9 @@ fn scan_h1_connection_flags(headers: const http::HeaderMap&, mask: u32) -> u8 {
     for &entry in headers.entries {
         let name = http::entry_name(headers, entry);
         if name.len != 10 || !name.eq_ascii_fold("connection") { continue; }
-        var tok = core::make_byte_tokenizer(http::entry_value(headers, entry), ',');
+        var tok = goose_core::make_byte_tokenizer(http::entry_value(headers, entry), ',');
         while true {
-            let item, more = core::token_next(tok);
+            let item, more = goose_core::token_next(tok);
             if !more { break; }
             flags |= classify_h1_conn_token(item.trim_lws());
         }
@@ -193,9 +194,9 @@ fn scan_h1_connection_flags_spill(
         if !ok_e { continue; }
         let name = http::entry_name_spill(headers, arena, entry);
         if name.len != 10 || !name.eq_ascii_fold("connection") { continue; }
-        var tok = core::make_byte_tokenizer(http::entry_value_spill(headers, arena, entry), ',');
+        var tok = goose_core::make_byte_tokenizer(http::entry_value_spill(headers, arena, entry), ',');
         while true {
-            let item, more = core::token_next(tok);
+            let item, more = goose_core::token_next(tok);
             if !more { break; }
             flags |= classify_h1_conn_token(item.trim_lws());
         }
@@ -298,9 +299,9 @@ fn validate_h1_framing_headers_spill(
 }
 
 inline fn header_val_has_ws_token(val: const u8[:]) -> bool {
-    var tok = core::make_byte_tokenizer(val, ',');
+    var tok = goose_core::make_byte_tokenizer(val, ',');
     while true {
-        let item, more = core::token_next(tok);
+        let item, more = goose_core::token_next(tok);
         if !more { break; }
         if item.trim_lws().eq_ascii_fold("websocket") { return true; }
     }
@@ -453,7 +454,7 @@ fn parse_h1_request_line_limited(
 
     let ver_off = sp1 + 1 + sp2_rel + 1;
     guard req_line.len - ver_off == 8 else { return rfc::STATUS_BAD_REQUEST; }
-    let proto_u64 = core::read_le_u64(req_line, ver_off);
+    let proto_u64 = goose_core::read_le_u64(req_line, ver_off);
     guard proto_u64 == rfc::HTTP_VERSION_1_1_U64 || proto_u64 == rfc::HTTP_VERSION_1_0_U64 else {
         return rfc::STATUS_BAD_REQUEST;
     }
@@ -544,7 +545,7 @@ fn parse_h1_head_into(
     out_head:   dataplane::ProxyRequestHead&,
     tracker:    http::HeaderPresenceTracker&,
 ) -> bool {
-    let line_end = core::find_crlf(head_block);
+    let line_end = goose_core::find_crlf(head_block);
     guard line_end > 0 && line_end <= head_block.len - 2 else { return false; }
     guard parse_h1_request_line_into(head_block[..line_end], out_head) else { return false; }
     let hdr_off = line_end + 2;
@@ -568,7 +569,7 @@ fn parse_h1_head_spill_into(
     out_arena:     http::OverflowArena&,
     tracker:       http::HeaderPresenceTracker&,
 ) -> i32 {
-    let line_end = core::find_crlf(head_block);
+    let line_end = goose_core::find_crlf(head_block);
     guard line_end > 0 && line_end <= head_block.len - 2 else { return rfc::STATUS_BAD_REQUEST; }
     let line_rc = parse_h1_request_line_limited(head_block[..line_end], max_uri_bytes, out_head);
     guard line_rc == 0 else { return line_rc; }

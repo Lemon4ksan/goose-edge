@@ -4,7 +4,8 @@
 namespace acme_mgr;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .storage_internal;
 
 namespace core = wing_core;
@@ -146,8 +147,8 @@ fn assemble_alpn01_tbs_der(
 
     let eff_now = if now_unix > 0 { now_unix } else { core::now().unix() };
     var validity_body: u8[>..] = [];
-    guard append_x509_time_tlv(validity_body, core::sub_sat_i64(eff_now, ALPN01_VALID_BACKDATE_SEC)) &&
-        append_x509_time_tlv(validity_body, core::add_sat_i64(eff_now, ALPN01_VALID_DURATION_SEC)) else {
+    guard append_x509_time_tlv(validity_body, goose_core::sub_sat_i64(eff_now, ALPN01_VALID_BACKDATE_SEC)) &&
+        append_x509_time_tlv(validity_body, goose_core::add_sat_i64(eff_now, ALPN01_VALID_DURATION_SEC)) else {
         return false;
     }
     var name_tlv: u8[>..] = [];

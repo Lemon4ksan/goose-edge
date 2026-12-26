@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core;
@@ -82,7 +83,7 @@ fn init_h2_stream_from_decision(
     if dpi >= 0 && dpi < dataplane::TARGET_INDEX_CAP &&
        dti >= 0 && dti < dataplane::TARGET_INDEX_CAP {
         w.target_active_conns[dpi][dti] =
-            core::add_sat_i64(w.target_active_conns[dpi][dti], 1) as i32;
+            goose_core::add_sat_i64(w.target_active_conns[dpi][dti], 1) as i32;
         stream.counted_target_active = true;
         let live_cur = dataplane::worker_live_target_conns(w, dec.pool_idx, dec.target_idx);
         dataplane_internal::sync_pool_target_active_count(snap, dec.pool_idx, dec.target_idx, live_cur);
@@ -285,7 +286,7 @@ fn try_direct_h2_req_data_write(
         let n = net::tcp_send(stream.upstream_fd, data);
         if n > 0 {
             stream.upstream_wrote_any = true;
-            stream.req_remaining = core::sub_sat_i64(stream.req_remaining, n);
+            stream.req_remaining = goose_core::sub_sat_i64(stream.req_remaining, n);
             if stream.req_remaining == 0 { stream.req_done = true; }
             return n, true;
         }
@@ -295,7 +296,7 @@ fn try_direct_h2_req_data_write(
     if wn > 0 {
         stream.upstream_wrote_any = true;
         stream.upstream_tls_wire_pending = true;
-        stream.req_remaining = core::sub_sat_i64(stream.req_remaining, wn);
+        stream.req_remaining = goose_core::sub_sat_i64(stream.req_remaining, wn);
         if stream.req_remaining == 0 { stream.req_done = true; }
         let _ = flush_stream_upstream_tls_tx(w, stream);
         return wn, true;
@@ -320,7 +321,7 @@ fn queue_h2_req_data_remainder(
     }
     if was_empty && conn_idx >= 0 && conn_idx < w.conns.len && w.conns[conn_idx].in_use {
         w.conns[conn_idx].h2_req_body_streams =
-            core::add_sat_i64(w.conns[conn_idx].h2_req_body_streams, 1) as i32;
+            goose_core::add_sat_i64(w.conns[conn_idx].h2_req_body_streams, 1) as i32;
     }
     return true;
 }
@@ -336,7 +337,7 @@ fn handle_h2_request_data_event(
     let sidx = find_h2_stream_slot(w, conn_idx, ev.stream_id);
     guard sidx >= 0 && sidx < w.h2_streams.len else { return; }
     let stream .= w.h2_streams[sidx];
-    let next_total = core::add_sat_i64(stream.req_body_bytes_relayed, ev.data.len);
+    let next_total = goose_core::add_sat_i64(stream.req_body_bytes_relayed, ev.data.len);
     if stream.max_body_bytes > 0 && next_total > stream.max_body_bytes {
         fail_h2_stream_upstream(
             w, snap, dec, sidx, rfc::STATUS_CONTENT_TOO_LARGE, "Content Too Large",
@@ -354,7 +355,7 @@ fn handle_h2_request_data_event(
         return;
     }
     stream.req_body_bytes_relayed = next_total;
-    stream.req_body_window_bytes = core::add_sat_i64(stream.req_body_window_bytes, ev.data.len);
+    stream.req_body_window_bytes = goose_core::add_sat_i64(stream.req_body_window_bytes, ev.data.len);
     if ev.data.len > 0 {
         let written, can_spill = try_direct_h2_req_data_write(w, stream, ev.data);
         if written >= 0 && written < ev.data.len && can_spill &&
@@ -513,7 +514,7 @@ fn h2_stream_resp_head_work(
     if rbi >= 0 && rbi < w.io_16k_bufs.len {
         let urx .= w.io_16k_bufs[rbi].data;
         urx_len = urx.len;
-        has_crlf = urx_len >= 4 && core::fast_find_crlfcrlf(urx[..]) >= 0;
+        has_crlf = urx_len >= 4 && goose_core::fast_find_crlfcrlf(urx[..]) >= 0;
     }
     if hs.upstream_eof && !tls_pending && !has_crlf {
         return true;
@@ -653,7 +654,7 @@ fn sync_h2_stream_upstream_poll(
         return true;
     }
     let interest = h2_stream_poll_interest(w, stream, tx_pressured);
-    let tag = core::shl_sat_u64(stream_idx as u64, 3) | dataplane::POLL_TAG_H2_STREAM_UPSTREAM;
+    let tag = goose_core::shl_sat_u64(stream_idx as u64, 3) | dataplane::POLL_TAG_H2_STREAM_UPSTREAM;
     return dataplane_internal::sync_slot_upstream_poll(w, stream, tag, interest);
 }
 
@@ -678,7 +679,7 @@ fn sync_h2_conn_poll_interests(
     } else if want_write {
         c_interest = core::PollInterest.Write;
     }
-    let c_tag = core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_CLIENT;
+    let c_tag = goose_core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_CLIENT;
     let ok_c = dataplane_internal::sync_one_poll_fd(
         w.epoll_fd, slot.client_fd, c_tag, c_interest,
         slot.client_registered, slot.client_interest,

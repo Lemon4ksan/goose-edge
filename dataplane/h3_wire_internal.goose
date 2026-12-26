@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -147,7 +148,7 @@ fn pump_one_h3_tx_slab_chunk(
     let wn, ok = quic::quic_server_stream_write(ep, stream.conn_id, stream.stream_id, chunk, is_last);
     guard ok else { return -1; }
     if wn > 0 {
-        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, wn as u64);
+        stream.bytes_sent = goose_core::add_sat_u64(stream.bytes_sent, wn as u64);
         h2_slab_consume(w, stream.tx_head_slab, stream.tx_tail_slab, stream.tx_slab_bytes, wn);
         stream.h3_send_stalled = false;
     }

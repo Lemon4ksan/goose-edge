@@ -5,7 +5,9 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -35,7 +37,7 @@ const HTTP_TAG_STOP:       u32         = 99;
 const WAIT_TIMEOUT_NS:     u64         = 10000000000;
 
 fn wait_deadline_ns() -> u64 {
-    return core::add_sat_u64(core::as_nanos(core::monotonic_now()), WAIT_TIMEOUT_NS);
+    return goose_core::add_sat_u64(core::as_nanos(core::monotonic_now()), WAIT_TIMEOUT_NS);
 }
 
 fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[>..]&) {
@@ -195,7 +197,7 @@ fn parse_dec_line_value(raw: const u8[:], idx: i64&) -> i64, bool {
     let saved = idx;
     var val:    i64 = 0;
     var digits: i64 = 0;
-    while idx < raw.len && core::is_ascii_digit(raw[idx]) {
+    while idx < raw.len && goose_core::is_ascii_digit(raw[idx]) {
         val = val * 10 + (raw[idx] - '0');
         digits += 1;
         idx += 1;
@@ -219,7 +221,7 @@ fn inspect_request_headers(
     let cl_pos = head.index_of_fold("content-length:");
     if cl_pos >= 0 {
         var pos = cl_pos + 15;
-        while pos < head.len && core::is_lws(head[pos]) { pos += 1; }
+        while pos < head.len && goose_core::is_lws(head[pos]) { pos += 1; }
         let v, ok = parse_dec_line_value(head, pos);
         if ok { out_cl = v; }
     }
@@ -229,8 +231,8 @@ fn inspect_request_headers(
     let big_pos = head.index_of_fold("x-big-hdr:");
     if big_pos >= 0 {
         var pos = big_pos + 10;
-        while pos < head.len && core::is_lws(head[pos]) { pos += 1; }
-        let end_eol = core::find(head[pos..], "\r\n");
+        while pos < head.len && goose_core::is_lws(head[pos]) { pos += 1; }
+        let end_eol = goose_core::find(head[pos..], "\r\n");
         out_big_len = if end_eol >= 0 { end_eol } else { head.len - pos };
     }
 }
@@ -286,7 +288,7 @@ fn queue_mock_simple_reply(c: MockUpstreamConn&, path: const u8[:]) {
 }
 
 fn step_mock_read_head(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
-    let hdr_end = core::fast_find_crlfcrlf(c.rx[..]);
+    let hdr_end = goose_core::fast_find_crlfcrlf(c.rx[..]);
     guard hdr_end >= 0 else { return; }
     let body_off = hdr_end + 4;
     let head = c.rx[..hdr_end];
@@ -417,7 +419,7 @@ fn step_mock_cl_body(c: MockUpstreamConn&) {
 
 fn step_mock_chunked_body(c: MockUpstreamConn&) {
     while c.chunk_cursor < c.rx.len {
-        let crlf = core::find(c.rx[c.chunk_cursor..], "\r\n");
+        let crlf = goose_core::find(c.rx[c.chunk_cursor..], "\r\n");
         guard crlf >= 0 else { return; }
         let hex_slice = c.rx[c.chunk_cursor..(c.chunk_cursor + crlf)];
         let chunk_len_u64, ok_hex = hex_slice.parse_u64_hex();
@@ -702,7 +704,7 @@ fn pump_tls_drain_rx(
             break;
         }
     }
-    let space = core::sub_sat_i64(tls_rx.cap, tls_rx.len);
+    let space = goose_core::sub_sat_i64(tls_rx.cap, tls_rx.len);
     if space > 0 {
         var tmp: u8[16384] = [0; 16384];
         let rn = net::tcp_recv_nonblocking_slice(fd, tmp[..space]);
@@ -952,19 +954,19 @@ fn process_h2_frame(cli: H2TestClient&, fh: const wire::WireFrameHeader&, payloa
     }
     if fh.frame_type == rfc::H2_FRAME_GOAWAY && payload.len >= 8 {
         cli.got_goaway = true;
-        cli.goaway_err = core::read_be_u32(payload, 4);
+        cli.goaway_err = goose_core::read_be_u32(payload, 4);
         return;
     }
     if fh.frame_type == rfc::H2_FRAME_RST_STREAM && payload.len == 4 && fh.stream_id > 0 {
         let idx = find_or_add_h2_stream(cli, fh.stream_id);
         let st .= cli.streams[idx];
         st.got_rst = true;
-        st.rst_err = core::read_be_u32(payload, 0);
+        st.rst_err = goose_core::read_be_u32(payload, 0);
         st.got_end = true;
         return;
     }
     if fh.frame_type == rfc::H2_FRAME_WINDOW_UPDATE && payload.len == 4 {
-        let inc = (core::read_be_u32(payload, 0) & 0x7FFFFFFF) as i64;
+        let inc = (goose_core::read_be_u32(payload, 0) & 0x7FFFFFFF) as i64;
         if fh.stream_id == 0 {
             cli.conn_send_win += inc;
         } else {
@@ -1140,13 +1142,13 @@ fn serve_one_tls_mock_conn(fd: i64, cert_pem: const u8[:], key_pem: const u8[:])
         guard pump_tls_drain_rx(fd, ep, tls_rx, saw_eof) else { return; }
         let rn, rst = tls::tls_endpoint_read_app(ep, atmp[..]);
         if rn > 0 { guard app_rx.try_append(atmp[..rn]) else { return; } }
-        if core::fast_find_crlfcrlf(app_rx[..]) >= 0 { break; }
+        if goose_core::fast_find_crlfcrlf(app_rx[..]) >= 0 { break; }
         if saw_eof && rst == tls::TlsBackendStatus.Closed { return; }
         core::sleep(core::millis(1));
     }
-    if core::contains(app_rx[..], "/tls-large-384k") {
+    if goose_core::contains(app_rx[..], "/tls-large-384k") {
         send_tls_mock_large_response(fd, ep, tls_rx);
-    } else if !core::contains(app_rx[..], "/tls-post-eof") {
+    } else if !goose_core::contains(app_rx[..], "/tls-post-eof") {
         let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ntls-ok";
         let _ = tls_send_app_all(fd, ep, tls_rx, resp);
     }
@@ -1243,7 +1245,7 @@ fn tls_h1_roundtrip(
         let n, _ = tls::tls_endpoint_read_app(ep, app_tmp[..]);
         if n > 0 {
             let _ = out_resp.try_append(app_tmp[..n]);
-            if core::contains(out_resp[..], needle) { return true; }
+            if goose_core::contains(out_resp[..], needle) { return true; }
         }
         core::sleep(core::millis(1));
     }
@@ -1259,8 +1261,8 @@ fn run_concurrent_h1_and_ws_over_tls(fe_port: u16, ca_der: const u8[:], expected
         "alpha",
         h1_resp,
     ));
-    assert(core::contains(h1_resp[..], "HTTP/1.1 200 OK"));
-    assert(core::contains(h1_resp[..], expected_altsvc));
+    assert(goose_core::contains(h1_resp[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::contains(h1_resp[..], expected_altsvc));
 
     var ws_fd: i64 = -1;
     var ws_ep = tls::TlsEndpoint { .. };
@@ -1281,11 +1283,11 @@ fn run_concurrent_h1_and_ws_over_tls(fe_port: u16, ca_der: const u8[:], expected
         let n, _ = tls::tls_endpoint_read_app(ws_ep, app_tmp[..]);
         if n > 0 {
             let _ = ws_rx.try_append(app_tmp[..n]);
-            if core::contains(ws_rx[..], "\r\n\r\n") { break; }
+            if goose_core::contains(ws_rx[..], "\r\n\r\n") { break; }
         }
         core::sleep(core::millis(1));
     }
-    assert(core::contains(ws_rx[..], "HTTP/1.1 101 Switching Protocols"));
+    assert(goose_core::contains(ws_rx[..], "HTTP/1.1 101 Switching Protocols"));
     assert(tls_send_app_all(ws_fd, ws_ep, ws_tls_rx, "ping-ws-echo"));
     ws_rx.clear();
     for _ in 3000 {
@@ -1293,11 +1295,11 @@ fn run_concurrent_h1_and_ws_over_tls(fe_port: u16, ca_der: const u8[:], expected
         let n, _ = tls::tls_endpoint_read_app(ws_ep, app_tmp[..]);
         if n > 0 {
             let _ = ws_rx.try_append(app_tmp[..n]);
-            if core::contains(ws_rx[..], "ping-ws-echo") { break; }
+            if goose_core::contains(ws_rx[..], "ping-ws-echo") { break; }
         }
         core::sleep(core::millis(1));
     }
-    assert(core::contains(ws_rx[..], "ping-ws-echo"));
+    assert(goose_core::contains(ws_rx[..], "ping-ws-echo"));
 }
 
 struct H2TestConfigOpts {
@@ -1315,22 +1317,22 @@ fn append_tls_test_pools_and_routes(opts: H2TestConfigOpts, j: u8[>..]&) {
     if opts.up_tls_port > 0 {
         j.append(",{\"name\":\"up_tls\",\"max_fails\":5,\"targets\":[");
         j.append("{\"id\":\"t_tls\",\"host\":\"127.0.0.1\",\"port\":");
-        core::format_u64_dec(opts.up_tls_port, j);
+        goose_core::format_u64_dec(opts.up_tls_port, j);
         j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"}]}");
     }
     if opts.up_tlseof_port > 0 {
         j.append(",{\"name\":\"up_tlseof\",\"max_fails\":5,\"targets\":[");
         j.append("{\"id\":\"t_eof\",\"host\":\"127.0.0.1\",\"port\":");
-        core::format_u64_dec(opts.up_tlseof_port, j);
+        goose_core::format_u64_dec(opts.up_tlseof_port, j);
         j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"}]}");
     }
     if opts.up_tls_port > 0 && opts.up_tlseof_port > 0 {
         j.append(",{\"name\":\"up_tls_retry\",\"policy\":\"round_robin\",\"max_fails\":5,");
         j.append("\"targets\":[{\"id\":\"tr0\",\"host\":\"127.0.0.1\",\"port\":");
-        core::format_u64_dec(opts.up_tlseof_port, j);
+        goose_core::format_u64_dec(opts.up_tlseof_port, j);
         j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"},");
         j.append("{\"id\":\"tr1\",\"host\":\"127.0.0.1\",\"port\":");
-        core::format_u64_dec(opts.up_tls_port, j);
+        goose_core::format_u64_dec(opts.up_tls_port, j);
         j.append(",\"use_tls\":true,\"sni_host\":\"edge.local\"}]}");
     }
 }
@@ -1359,7 +1361,7 @@ fn build_test_config_json(opts: H2TestConfigOpts, out_cfg: config::EdgeConfig&) 
     j.append("{\"listeners\":[{\"name\":\"");
     j.append(opts.listener_name);
     j.append("\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(opts.fe_port, j);
+    goose_core::format_u64_dec(opts.fe_port, j);
     j.append(",\"protocol\":\"https\",\"acme_enabled\":true,\"enable_h2\":");
     j.append(if opts.enable_h2 { "true" } else { "false" });
     j.append(",\"enable_h3\":");
@@ -1371,7 +1373,7 @@ fn build_test_config_json(opts: H2TestConfigOpts, out_cfg: config::EdgeConfig&) 
     j.append("\"pools\":[{\"name\":\"up\",\"max_fails\":5,\"max_conns_per_target\":64,");
     j.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":10000},");
     j.append("\"targets\":[{\"id\":\"t0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(opts.up_port, j);
+    goose_core::format_u64_dec(opts.up_port, j);
     j.append("}]}");
     append_tls_test_pools_and_routes(opts, j);
     j.append("],\"routes\":[");
@@ -1501,7 +1503,7 @@ fn pump_h2_until_body_substr(cli: H2TestClient&, sid: u32, sub: const u8[:]) {
     while core::as_nanos(core::monotonic_now()) < dl {
         assert(h2_client_pump_once(cli));
         let idx = find_or_add_h2_stream(cli, sid);
-        if core::contains(cli.streams[idx].body_head[..], sub) { return; }
+        if goose_core::contains(cli.streams[idx].body_head[..], sub) { return; }
         core::sleep(core::millis(1));
     }
     assert(false);
@@ -1771,7 +1773,7 @@ fn run_h2_reload_and_delete_target_conflict(
     assert(state::spsc_send_framed_msg(sse_free_ring, HTTP_TAG_SSE_FREE, "go"));
     pump_h2_until_stream_end(cli, 3);
     let s3 .= cli.streams[find_or_add_h2_stream(cli, 3)];
-    assert(s3.status == rfc::STATUS_OK && core::contains(s3.body_head[..], "tick-2"));
+    assert(s3.status == rfc::STATUS_OK && goose_core::contains(s3.body_head[..], "tick-2"));
     assert(s3.alt_svc[..] == expected_altsvc);
 
     assert(wait_worker_live_target_conns(w_stop_ring, live_ring, 0) == 0);
@@ -1863,11 +1865,11 @@ fn run_h2_downgrade_check(
         let rn, _ = tls::tls_endpoint_read_app(dow_ep, atmp[..]);
         if rn > 0 {
             let _ = dow_resp.try_append(atmp[..rn]);
-            if core::contains(dow_resp[..], "alpha") { break; }
+            if goose_core::contains(dow_resp[..], "alpha") { break; }
         }
         core::sleep(core::millis(1));
     }
-    assert(core::contains(dow_resp[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::contains(dow_resp[..], "HTTP/1.1 200 OK"));
     assert(!dow_resp[..].contains_fold("alt-svc:"));
 }
 

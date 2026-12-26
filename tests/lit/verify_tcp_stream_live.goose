@@ -8,7 +8,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -40,7 +42,7 @@ fn send_all_nb(fd: i64, data: const u8[:]) -> bool {
     while off < data.len {
         let n = net::tcp_send(fd, data[off..]);
         if n > 0 {
-            off = core::add_sat_i64(off, n);
+            off = goose_core::add_sat_i64(off, n);
         } else if n == -2 {
             core::sleep(core::millis(1));
         } else {
@@ -413,7 +415,7 @@ fn run_live_tcp_test() {
     assert(send_all_nb(hold_fd, "HOLD1\n"));
     var hold_rx: u8[..4096] = [];
     assert(recv_until_byte(hold_fd, hold_rx, '\n'));
-    let held_is_n1 = core::starts_with(hold_rx[..], "n1:HOLD1\n");
+    let held_is_n1 = goose_core::starts_with(hold_rx[..], "n1:HOLD1\n");
     let held_tid:  const u8[:] = if held_is_n1 { "n1" } else { "n2" };
     let other_tid: const u8[:] = if held_is_n1 { "n2" } else { "n1" };
 
@@ -421,11 +423,11 @@ fn run_live_tcp_test() {
     var ctrl_rx: u8[..65536] = [];
     let drain_path = str("/_lb/pools/tcp_app/targets/", held_tid, "/drain");
     assert(send_ctrl_req(ctrl_port, "POST", drain_path[..], "{\"drain\":true}", ctrl_rx));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     let del_path = str("/_lb/pools/tcp_app/targets/", held_tid);
     assert(send_ctrl_req(ctrl_port, "DELETE", del_path[..], "", ctrl_rx));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
 
     // 3. New TCP half-closed echo goes strictly to the remaining healthy target.
     let half_fd = net::tcp_connect_ip("127.0.0.1", fe_port, 3000, net::IpFamily.Ipv4Only);
@@ -435,7 +437,7 @@ fn run_live_tcp_test() {
     let _ = net::tcp_shutdown(half_fd, net::SHUT_WR);
     var half_rx: u8[..4096] = [];
     assert(recv_until_byte(half_fd, half_rx, '\n'));
-    assert(core::starts_with(half_rx[..], echo_tag_name(if held_is_n1 { 1 } else { 0 })));
+    assert(goose_core::starts_with(half_rx[..], echo_tag_name(if held_is_n1 { 1 } else { 0 })));
     net::tcp_close(half_fd);
 
     // 4. Close held tunnel and confirm DELETE returns 200 OK.
@@ -443,7 +445,7 @@ fn run_live_tcp_test() {
     var deleted = false;
     for _ in 100 {
         assert(send_ctrl_req(ctrl_port, "DELETE", del_path[..], "", ctrl_rx));
-        if core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK") {
+        if goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK") {
             deleted = true;
             break;
         }
@@ -457,10 +459,10 @@ fn run_live_tcp_test() {
     n3_port.format_u64_dec(add_body);
     add_body.append(",\"weight\":1}");
     assert(send_ctrl_req(ctrl_port, "POST", "/_lb/pools/tcp_app/targets", add_body[..], ctrl_rx));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     assert(send_ctrl_req(ctrl_port, "POST", str("/_lb/pools/tcp_app/targets/", other_tid, "/drain")[..], "{\"drain\":true}", ctrl_rx));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     let fd3 = net::tcp_connect_ip("127.0.0.1", fe_port, 3000, net::IpFamily.Ipv4Only);
     assert(fd3 > 0);
@@ -468,7 +470,7 @@ fn run_live_tcp_test() {
     assert(send_all_nb(fd3, "THREE\n"));
     var rx3: u8[..4096] = [];
     assert(recv_until_byte(fd3, rx3, '\n'));
-    assert(core::starts_with(rx3[..], "n3:THREE\n"));
+    assert(goose_core::starts_with(rx3[..], "n3:THREE\n"));
     net::tcp_close(fd3);
 
     // Kill n3 listener and wait for active TCP health probes to mark n3 unhealthy.
@@ -476,7 +478,7 @@ fn run_live_tcp_test() {
     var marked_down = false;
     for _ in 100 {
         assert(send_ctrl_req(ctrl_port, "GET", "/_lb/status", "", ctrl_rx));
-        let sep = core::fast_find_crlfcrlf(ctrl_rx[..]);
+        let sep = goose_core::fast_find_crlfcrlf(ctrl_rx[..]);
         if sep > 0 {
             let found, h = status_target_healthy(ctrl_rx[(sep + 4)..], "n3");
             if found && !h {

@@ -4,7 +4,8 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import dataplane.dataplane;
@@ -25,7 +26,7 @@ fn dispatch_accepted_conn(
         return;
     }
     let w_idx = (rr_cursor % (args.num_workers as u64)) as i64;
-    rr_cursor = core::add_sat_u64(rr_cursor, 1);
+    rr_cursor = goose_core::add_sat_u64(rr_cursor, 1);
     guard w_idx >= 0 && w_idx < config::MAX_WORKERS else {
         net::tcp_close(cfd);
         return;
@@ -167,7 +168,7 @@ inline fn handle_worker_drain_check(
         accept_worker_connections(w, snap, args, ACCEPTOR_RING_CAP);
         let inflight = count_worker_inflight_conns(w) as i64;
         let pending = count_pending_accept_fds(args) as i64;
-        live = min(core::add_sat_i64(inflight, pending), 0x7FFFFFFF) as! i32;
+        live = min(goose_core::add_sat_i64(inflight, pending), 0x7FFFFFFF) as! i32;
     }
     let _ = qput(state::DrainCheckAck {
         req_id:       dreq.req_id,

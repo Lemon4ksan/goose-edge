@@ -4,7 +4,9 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .validate_core_internal;
 
@@ -44,8 +46,8 @@ fn validate_listener(
             return false;
         }
         for &tp in l.trusted_proxies {
-            let _, ok_cidr = core::parse_cidr(tp[..]);
-            let _, ok_ip = core::parse_ip_addr(tp[..]);
+            let _, ok_cidr = url::parse_cidr(tp[..]);
+            let _, ok_ip = url::parse_ip_addr(tp[..]);
             guard ok_cidr || ok_ip else { return false; }
         }
         return !has_cert && l.sni_certs.len == 0 && !has_ex;
@@ -60,8 +62,8 @@ fn validate_listener(
         return false;
     }
     for &tp in l.trusted_proxies {
-        let _, ok_cidr = core::parse_cidr(tp[..]);
-        let _, ok_ip = core::parse_ip_addr(tp[..]);
+        let _, ok_cidr = url::parse_cidr(tp[..]);
+        let _, ok_ip = url::parse_ip_addr(tp[..]);
         guard ok_cidr || ok_ip else { return false; }
     }
     guard validate_listener_https_creds(l, cfg, has_pt) else { return false; }
@@ -90,7 +92,7 @@ fn validate_listeners(cfg: const config::EdgeConfig&) -> bool {
     var total_sni = cfg.extra_sni_certs.len;
     for i in listeners.len {
         let l .= listeners[i];
-        total_sni = core::add_sat_i64(total_sni, l.sni_certs.len);
+        total_sni = goose_core::add_sat_i64(total_sni, l.sni_certs.len);
         guard validate_listener(l, i as i32, cfg) else { return false; }
         for j in i {
             let prev .= listeners[j];

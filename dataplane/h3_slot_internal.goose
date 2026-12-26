@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .types;
@@ -78,7 +79,7 @@ fn h3_stream_wants_upstream_write(
         stream.upstream_tls_wire_pending ||
         dataplane_internal::tls_side_tx_len(w, stream.upstream_tls_buf_idx) > 0
     );
-    let head_unsent = core::sub_sat_i64(stream.up_head_bytes, stream.up_head_sent_off) > 0;
+    let head_unsent = goose_core::sub_sat_i64(stream.up_head_bytes, stream.up_head_sent_off) > 0;
     let body_eof_pend = stream.req_end_seen && !stream.req_end_flushed &&
         stream.req_body_bytes_queued == 0;
     let ri = stream.relay_buf_idx as i64;
@@ -228,13 +229,13 @@ fn alloc_h3_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         let ci: i64 = idx;
         guard ci >= 0 && ci < w.h3_conns.len else { return -1, false; }
         w.h3_conns[ci] = dataplane::H3ConnSlot { in_use: true, .. };
-        w.h3_active_conn_count = core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
+        w.h3_active_conn_count = goose_core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
         return idx, true;
     }
     guard w.h3_conns.len < H3_CONN_MAX_PER_WORKER else { return -1, false; }
     let idx = w.h3_conns.len as i32;
     w.h3_conns.push(dataplane::H3ConnSlot { in_use: true, .. });
-    w.h3_active_conn_count = core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
+    w.h3_active_conn_count = goose_core::add_sat_i64(w.h3_active_conn_count, 1) as i32;
     return idx, true;
 }
 
@@ -367,7 +368,7 @@ fn close_h3_stream_slot(
         }
         if stream.req_start_ns > 0 {
             w.h3_conns[c_idx].completed_reqs =
-                core::add_sat_u64(w.h3_conns[c_idx].completed_reqs, 1) as u32;
+                goose_core::add_sat_u64(w.h3_conns[c_idx].completed_reqs, 1) as u32;
         }
     }
     reset_h3_stream_slot(w, stream);

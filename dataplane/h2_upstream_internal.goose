@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -117,7 +118,7 @@ fn fail_h2_stream_upstream(
     } else {
         "h2_tx_err"
     };
-    let total_bytes = core::add_sat_u64(st.bytes_sent, extra_b);
+    let total_bytes = goose_core::add_sat_u64(st.bytes_sent, extra_b);
     st.access_logged = true;
     dataplane_internal::emit_access_log(
         w, snap, state::AccessLogProto.Http2, l_name[..], cip[..],
@@ -172,7 +173,7 @@ fn handle_h2_stream_connect_failure(
                 w, failed_pool, failed_target, stream.req_start_ns, 0,
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
             );
-            stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
+            stream.retry_count = goose_core::add_sat_i64(stream.retry_count, 1) as u8;
             let c_ms = dataplane_internal::resolve_pool_timeout_ms(
                 snap, stream, dataplane::PoolTimeoutKind.Connect,
             );

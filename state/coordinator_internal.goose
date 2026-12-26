@@ -4,7 +4,8 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .types;
 
@@ -25,7 +26,7 @@ fn parse_leaf_cert_expiry_unix(cert_pem: const u8[:]) -> i64, bool {
     var der:   u8[..4096] = [];
     for _ in 64 {
         guard idx >= 0 && idx < cert_pem.len else { break; }
-        let rel = core::find(cert_pem[idx..], "-----BEGIN ");
+        let rel = goose_core::find(cert_pem[idx..], "-----BEGIN ");
         if rel < 0 { break; }
         guard tls::pem_next_block(cert_pem, idx, label, der) else { return 0, false; }
         if label[..] == "CERTIFICATE" {
@@ -120,10 +121,10 @@ fn generate_edge_node_id(out_id: u8[..64]&) {
     let seed = ((wall.unix() as! u64) << 32) ^
         ((wall.nsec as! u64) << 16) ^
         core::as_nanos(mono);
-    var rng = core::new_wyrand(seed);
-    let rand_val = core::next_u64(rng) & 0x0000FFFFFFFFFFFF;
+    var rng = goose_core::new_wyrand(seed);
+    let rand_val = goose_core::next_u64(rng) & 0x0000FFFFFFFFFFFF;
     let _ = out_id.try_append("edge-");
-    core::format_u64_hex_fixed(rand_val, 12, out_id, false);
+    goose_core::format_u64_hex_fixed(rand_val, 12, out_id, false);
 }
 
 inline fn set_json_reply(
@@ -139,11 +140,11 @@ inline fn set_json_reply(
     out.body.clear();
     out.body.push('{');
     if is_ok {
-        core::format_json_key(out.body, "ok");
+        goose_core::format_json_key(out.body, "ok");
         out.body.append("true");
     } else {
-        core::format_json_key(out.body, "error");
-        core::format_json_string(out.body, msg);
+        goose_core::format_json_key(out.body, "error");
+        goose_core::format_json_string(out.body, msg);
     }
     out.body.push('}');
 }
@@ -251,11 +252,11 @@ inline fn add_target_telemetry_deltas(
     ts:    state::TargetStats&,
     batch: const state::TelemetryBatch&,
 ) {
-    ts.requests_total = core::add_sat_u64(ts.requests_total, batch.requests_delta);
-    ts.status_2xx_total = core::add_sat_u64(ts.status_2xx_total, batch.status_2xx_delta);
-    ts.status_4xx_total = core::add_sat_u64(ts.status_4xx_total, batch.status_4xx_delta);
-    ts.status_5xx_total = core::add_sat_u64(ts.status_5xx_total, batch.status_5xx_delta);
-    ts.rate_limited_total = core::add_sat_u64(ts.rate_limited_total, batch.rate_limited_delta);
+    ts.requests_total = goose_core::add_sat_u64(ts.requests_total, batch.requests_delta);
+    ts.status_2xx_total = goose_core::add_sat_u64(ts.status_2xx_total, batch.status_2xx_delta);
+    ts.status_4xx_total = goose_core::add_sat_u64(ts.status_4xx_total, batch.status_4xx_delta);
+    ts.status_5xx_total = goose_core::add_sat_u64(ts.status_5xx_total, batch.status_5xx_delta);
+    ts.rate_limited_total = goose_core::add_sat_u64(ts.rate_limited_total, batch.rate_limited_delta);
     if batch.last_rtt_us > 0 {
         ts.last_rtt_us = batch.last_rtt_us;
     }
@@ -281,7 +282,7 @@ fn step_single_tcp_probe(
     let ti = target_idx as i64;
     guard ti >= 0 && ti < cluster.targets.len else { return; }
 
-    checker.total_checks_dispatched = core::add_sat_u64(checker.total_checks_dispatched, 1);
+    checker.total_checks_dispatched = goose_core::add_sat_u64(checker.total_checks_dispatched, 1);
     checker.slots[slot_idx].health.last_probe_time_ms = now_ms;
     let eff_timeout = min(max(timeout_ms, 1), 0xFFFFFFFF) as u32;
     let tgt .= cluster.targets[ti];
@@ -292,7 +293,7 @@ fn step_single_tcp_probe(
     if fd > 0 {
         net::tcp_close(fd);
         let end_ns = core::as_nanos(core::monotonic_now());
-        let elapsed_us = core::sub_sat_u64(end_ns, start_ns) >> 10;
+        let elapsed_us = goose_core::sub_sat_u64(end_ns, start_ns) >> 10;
         let rtt_us = min(max(elapsed_us, 1), 0xFFFFFFFF) as u32;
         let _ = proxy::on_probe_success(checker, cluster, target_idx, rtt_us);
     } else {
@@ -340,7 +341,7 @@ const PASSIVE_FAIL_RECOVERY_MS: i64 = 10000;
 
 fn step_passive_target_recovery(pool: state::CoordinatorPool&, now_ms: u64) -> bool {
     let eff_ms = max(1, now_ms as! i64);
-    let eject_until = core::add_sat_i64(eff_ms, PASSIVE_FAIL_RECOVERY_MS);
+    let eject_until = goose_core::add_sat_i64(eff_ms, PASSIVE_FAIL_RECOVERY_MS);
     var changed = false;
     for ti in pool.cluster.targets.len {
         guard ti < pool.cluster.targets.len else { break; }
@@ -476,7 +477,7 @@ fn prune_stale_dns_targets(
         let i = total - 1 - step;
         guard i >= 0 && i < pool.target_ids.len else { break; }
         let tid .= pool.target_ids[i];
-        if !core::starts_with(tid[..], "dns:") { continue; }
+        if !goose_core::starts_with(tid[..], "dns:") { continue; }
         if match_existing_dns_target(pool, i, unique_ips, unique_ids, upd, eff_weight, matched) {
             continue;
         }

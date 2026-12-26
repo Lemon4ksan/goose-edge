@@ -4,7 +4,8 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .types_internal;
@@ -23,7 +24,7 @@ fn send_framed_with_retry(
     payload: const u8[:],
 ) -> bool {
     let data_words = ((payload.len as u64) + 7) >> 3;
-    let total_words = core::add_sat_u64(1, data_words);
+    let total_words = goose_core::add_sat_u64(1, data_words);
     guard total_words <= ring.capacity else { return false; }
 
     for _ in SNAPSHOT_SEND_RETRIES {
@@ -75,7 +76,7 @@ fn broadcast_snapshot_to_workers(
     guard state::encode_runtime_snapshot(snap, wire) else { return false; }
 
     let data_words = ((wire.len as u64) + 7) >> 3;
-    let total_words = core::add_sat_u64(1, data_words);
+    let total_words = goose_core::add_sat_u64(1, data_words);
     guard wait_for_all_workers_space(gw, total_words) else { return false; }
 
     for wi in (config::MAX_WORKERS as i64) {
@@ -163,7 +164,7 @@ fn query_workers_live_conns(
     pool_idx:   i32,
     target_idx: i32,
 ) -> i32, bool {
-    drain_seq = core::add_sat_u64(drain_seq, 1);
+    drain_seq = goose_core::add_sat_u64(drain_seq, 1);
     let req_id = DRAIN_SEQ_TAG_BIT | (drain_seq & 0x0FFFFFFFFFFFFFFF);
     let payload = pack_drain_check_req(state::DrainCheckReq {
         req_id:     req_id,
@@ -234,8 +235,8 @@ fn set_gateway_error_reply(
     let _ = reply.content_type.try_set("application/json");
     reply.body.clear();
     reply.body.push('{');
-    core::format_json_key(reply.body, "error");
-    core::format_json_string(reply.body, msg);
+    goose_core::format_json_key(reply.body, "error");
+    goose_core::format_json_string(reply.body, msg);
     reply.body.push('}');
 }
 
@@ -272,7 +273,7 @@ fn preflight_reload_snapshot_fits(
     guard state::encode_runtime_snapshot(snap, wire) else { return false; }
 
     let data_words = ((wire.len as u64) + 7) >> 3;
-    let total_words = core::add_sat_u64(1, data_words);
+    let total_words = goose_core::add_sat_u64(1, data_words);
     return wait_for_all_workers_space(gw, total_words);
 }
 

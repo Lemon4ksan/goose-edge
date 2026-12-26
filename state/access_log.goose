@@ -4,7 +4,8 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 
 namespace core = wing_core;
 
@@ -81,10 +82,10 @@ inline fn access_log_proto_to_ip_prefix(p: AccessLogProto) -> const u8[:] {
 
 inline fn push_log_kv_str(out: u8[>..]&, pre_key: const u8[:], val: const u8[:]) {
     out.append(pre_key);
-    if core::is_json_plain_string(val) {
+    if goose_core::is_json_plain_string(val) {
         out.append(val);
     } else {
-        core::escape_json_string(val, out);
+        goose_core::escape_json_string(val, out);
     }
 }
 

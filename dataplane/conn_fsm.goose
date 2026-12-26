@@ -4,7 +4,9 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import router.router;
 import state.state;
 import .types;
@@ -116,8 +118,8 @@ fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -
     defer if !committed { out.resize(saved_len); };
 
     guard out.try_append(PROXY_V2_SIG[..]) else { return false; }
-    let ip, ok_ip = core::parse_ip_addr(client_ip);
-    if ok_ip && ip.family == core::IpFamily.V4 {
+    let ip, ok_ip = url::parse_ip_addr(client_ip);
+    if ok_ip && ip.family == url::IpFamily.V4 {
         let local4: u8[4] = [127, 0, 0, 1];
         guard out.try_push(0x21) && out.try_push(0x11) &&
             dataplane_internal::try_push_be_u16(out, 12) &&
@@ -129,7 +131,7 @@ fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -
         committed = true;
         return true;
     }
-    if ok_ip && ip.family == core::IpFamily.V6 {
+    if ok_ip && ip.family == url::IpFamily.V6 {
         let local6: u8[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         guard out.try_push(0x21) && out.try_push(0x21) &&
             dataplane_internal::try_push_be_u16(out, 36) &&
@@ -178,7 +180,7 @@ fn parse_proxy_protocol_v2(raw: const u8[:], out: ProxyV2Header&) -> ProxyV2Pars
         return ProxyV2ParseStatus.Invalid;
     }
 
-    let payload_len = core::read_be_u16(raw, 14) as i64;
+    let payload_len = goose_core::read_be_u16(raw, 14) as i64;
     let total_len = dataplane_internal::PROXY_V2_FIXED_HDR_LEN + payload_len;
     guard total_len >= dataplane_internal::PROXY_V2_FIXED_HDR_LEN &&
         total_len <= MAX_PROXY_V2_HEADER_BYTES else {

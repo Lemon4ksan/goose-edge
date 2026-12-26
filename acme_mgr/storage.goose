@@ -5,7 +5,8 @@ namespace acme_mgr;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .storage_internal;
 
 namespace core = wing_core;
@@ -122,7 +123,7 @@ fn is_valid_acme_challenge_token(tok: const u8[:]) -> bool {
         return false;
     }
     for b in tok {
-        guard core::is_ascii_alphanumeric(b) || b == '_' || b == '-' else { return false; }
+        guard goose_core::is_ascii_alphanumeric(b) || b == '_' || b == '-' else { return false; }
     }
     return true;
 }
@@ -265,7 +266,7 @@ fn try_acquire_acme_leader_lock(
 
     guard acme_mgr_internal::ensure_dir_recursive(storage_dir) else { return false; }
     var payload: u8[..128] = [];
-    let expires_unix = core::add_sat_i64(now_unix, ttl_sec);
+    let expires_unix = goose_core::add_sat_i64(now_unix, ttl_sec);
     guard payload.try_append(node_id) && payload.try_push('\n') else { return false; }
     expires_unix.format_i64_dec(payload);
     guard payload.try_push('\n') else { return false; }

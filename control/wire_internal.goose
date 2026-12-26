@@ -4,7 +4,8 @@
 namespace control_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .handler_parse_internal;
 
@@ -239,7 +240,7 @@ fn admit_control_conn(
     slot.fd = conn_fd;
     slot.use_tls = use_tls;
     slot.accepted_ms = now_ms;
-    slot.deadline_ms = core::add_sat_i64(now_ms, CONTROL_AUTH_TIMEOUT_MS);
+    slot.deadline_ms = goose_core::add_sat_i64(now_ms, CONTROL_AUTH_TIMEOUT_MS);
     slot.needs_step = true;
 }
 

@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -51,7 +52,7 @@ fn abort_connecting_tcp_slot_for_reselect(
     slot.route_idx = -1;
     slot.target_id.clear();
     slot.tried_target_mask = if exclude_ti >= 0 {
-        core::shl_sat_u64(1, exclude_ti as u32) as u16
+        goose_core::shl_sat_u64(1, exclude_ti as u32) as u16
     } else {
         0
     };

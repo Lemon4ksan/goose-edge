@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -37,7 +38,7 @@ fn note_h2_req_body_drained(w: dataplane::WorkerRuntime&, stream: const dataplan
 fn mark_h2_stream_window_stalled(slot: dataplane::ConnSlot&, stream: dataplane::H2StreamSlot&) {
     if !stream.h2_send_window_stalled {
         stream.h2_send_window_stalled = true;
-        slot.h2_window_stalled_streams = core::add_sat_i64(slot.h2_window_stalled_streams, 1) as i32;
+        slot.h2_window_stalled_streams = goose_core::add_sat_i64(slot.h2_window_stalled_streams, 1) as i32;
     }
 }
 
@@ -97,7 +98,7 @@ fn consume_h2_fixed_req_body(
     h2_slab_consume(
         w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes, n,
     );
-    stream.req_remaining = core::sub_sat_i64(stream.req_remaining, n);
+    stream.req_remaining = goose_core::sub_sat_i64(stream.req_remaining, n);
     if stream.req_remaining == 0 { stream.req_done = true; }
     note_h2_req_body_drained(w, stream, had_body);
 }
@@ -273,14 +274,14 @@ fn parse_h2_upstream_head(
 ) -> i32 {
     http::reset_for_keep_alive(tmp_hdrs);
 
-    let hdr_end = core::fast_find_crlfcrlf(raw);
+    let hdr_end = goose_core::fast_find_crlfcrlf(raw);
     guard hdr_end >= 0 else {
         http::reset_for_keep_alive(out_hdrs);
         http::reset_overflow_arena(out_arena);
         out_meta = dataplane_internal::UpstreamSpillHeadMeta { .. };
         return if raw.len < H2_MAX_UPSTREAM_HEADER_BYTES { 0 } else { -1 };
     }
-    let local_end = core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
+    let local_end = goose_core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
     guard local_end >= 0 && local_end <= raw.len &&
         local_end <= H2_MAX_UPSTREAM_HEADER_BYTES else {
         http::reset_for_keep_alive(out_hdrs);
@@ -417,7 +418,7 @@ fn handle_h2_interim_1xx_head(
             RespHeadStep.AbortConn
         };
     }
-    stream.interim_1xx_count = core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
+    stream.interim_1xx_count = goose_core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
     let rbi = stream.upstream_rx_buf_idx as i64;
     if rbi >= 0 && rbi < w.io_16k_bufs.len {
         w.io_16k_bufs[rbi].data.compact_wire_buffer(meta.consumed);
@@ -618,7 +619,7 @@ fn send_next_h2_resp_chunk(
         slot.h2_sess, stream.stream_id, slice, is_tail,
     );
     if sent > 0 {
-        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+        stream.bytes_sent = goose_core::add_sat_u64(stream.bytes_sent, sent as u64);
         let _ = proxy::relay_advance_client(rel, sent);
     }
     guard ok else { return -1; }
@@ -817,9 +818,9 @@ fn try_direct_h2_fixed_resp_send(
                 slot.h2_sess, stream.stream_id, urx[..take], is_tail,
             );
             if sent > 0 {
-                stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+                stream.bytes_sent = goose_core::add_sat_u64(stream.bytes_sent, sent as u64);
                 urx.compact_wire_buffer(sent);
-                stream.resp_remaining = core::sub_sat_i64(stream.resp_remaining, sent);
+                stream.resp_remaining = goose_core::sub_sat_i64(stream.resp_remaining, sent);
                 stream.resp_done = stream.resp_done || stream.resp_remaining == 0;
                 activity = true;
             }
@@ -909,9 +910,9 @@ fn send_h2_fast_scratch_body(
         slot.h2_sess, stream.stream_id, body_view, is_tail,
     );
     if sent > 0 {
-        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+        stream.bytes_sent = goose_core::add_sat_u64(stream.bytes_sent, sent as u64);
         body_off += sent;
-        stream.resp_remaining = core::sub_sat_i64(stream.resp_remaining, sent);
+        stream.resp_remaining = goose_core::sub_sat_i64(stream.resp_remaining, sent);
         stream.resp_done = stream.resp_done || stream.resp_remaining == 0;
     }
     if !ok_d {
@@ -995,7 +996,7 @@ fn try_send_compressed_h2_fast_resp(
     }
     let sent, ok_d = http2::h2_edge_send_data(slot.h2_sess, stream.stream_id, comp_buf[..], true);
     if sent > 0 {
-        stream.bytes_sent = core::add_sat_u64(stream.bytes_sent, sent as u64);
+        stream.bytes_sent = goose_core::add_sat_u64(stream.bytes_sent, sent as u64);
     }
     if !ok_d || sent != comp_buf.len {
         fail_h2_stream_after_drain(w, snap, dec, stream.conn_idx, stream_idx, now_ns);
@@ -1128,9 +1129,9 @@ fn try_send_fast_h2_no_spill_scratch_resp(
     n:          i64,
     now_ns:     u64,
 ) -> i32 {
-    let hdr_end = core::fast_find_crlfcrlf(w.io_scratch[..n]);
+    let hdr_end = goose_core::fast_find_crlfcrlf(w.io_scratch[..n]);
     guard hdr_end >= 0 else { return 0; }
-    let local_end = core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
+    let local_end = goose_core::add_sat_i64(hdr_end, H2_CRLF_TERM_LEN);
     guard local_end > 0 && local_end <= n && local_end <= 8192 else { return 0; }
     http::reset_for_keep_alive(w.tmp_hdrs_scratch);
     guard http::parse_response_headers(

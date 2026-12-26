@@ -9,7 +9,9 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -457,7 +459,7 @@ fn recv_exact_into(fd: i64, out: u8[..131072]&, expected: i64) -> bool {
 
 fn recv_until_pattern(fd: i64, buf: u8[..131072]&, needle: const u8[:]) -> bool {
     var scratch: u8[4096] = [0; 4096];
-    while core::find(buf[..], needle) < 0 {
+    while goose_core::find(buf[..], needle) < 0 {
         let n = recv_some_blocking(fd, scratch[..]);
         if n <= 0 {
             return false;
@@ -507,7 +509,7 @@ fn parse_content_length_simple(head: const u8[:]) -> i64 {
         pos += 1;
     }
     var end = pos;
-    while end < head.len && core::is_ascii_digit(head[end]) {
+    while end < head.len && goose_core::is_ascii_digit(head[end]) {
         end += 1;
     }
     let val, ok = head[pos..end].parse_i64_dec();
@@ -558,13 +560,13 @@ fn close_mock_conn(c: MockConn&) {
 }
 
 fn process_mock_http_request(c: MockConn&, sse_released: bool, hits_ring: const core::SpscRing&) {
-    let hend = core::find(c.rx[..], "\r\n\r\n");
+    let hend = goose_core::find(c.rx[..], "\r\n\r\n");
     if hend < 0 {
         return;
     }
     c.hdr_end = hend + 4;
     let head = c.rx[..c.hdr_end];
-    if core::contains(head, "GET /ws") {
+    if goose_core::contains(head, "GET /ws") {
         let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
         if !send_all_blocking(c.fd, resp) {
             close_mock_conn(c);
@@ -575,7 +577,7 @@ fn process_mock_http_request(c: MockConn&, sse_released: bool, hits_ring: const 
         let _ = core::spsc_push(hits_ring, 1);
         return;
     }
-    if core::contains(head, "GET /sse") {
+    if goose_core::contains(head, "GET /sse") {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
         let chunk1 = "c\r\ndata: open\n\n\r\n";
         if !send_all_blocking(c.fd, hdr) || !send_all_blocking(c.fd, chunk1) {
@@ -593,7 +595,7 @@ fn process_mock_http_request(c: MockConn&, sse_released: bool, hits_ring: const 
         }
         return;
     }
-    if core::contains(head, "GET /hints") {
+    if goose_core::contains(head, "GET /hints") {
         let h103 = "HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n";
         if !send_all_blocking(c.fd, h103) {
             close_mock_conn(c);
@@ -609,7 +611,7 @@ fn process_mock_http_request(c: MockConn&, sse_released: bool, hits_ring: const 
         }
         return;
     }
-    if core::contains(head, "GET /eof") {
+    if goose_core::contains(head, "GET /eof") {
         let _ = core::spsc_push(hits_ring, 5);
         let eof_r = "HTTP/1.1 200 OK\r\nX-Upstream: eof\r\n\r\neof-body";
         let _ = send_all_blocking(c.fd, eof_r);
@@ -627,7 +629,7 @@ fn process_mock_http_request(c: MockConn&, sse_released: bool, hits_ring: const 
 
 fn finish_mock_chunked_body(c: MockConn&, hits_ring: const core::SpscRing&) {
     let tail = c.rx[c.hdr_end..];
-    if tail.starts_with("0\r\n\r\n") || core::find(tail, "\r\n0\r\n\r\n") >= 0 {
+    if tail.starts_with("0\r\n\r\n") || goose_core::find(tail, "\r\n0\r\n\r\n") >= 0 {
         let _ = core::spsc_push(hits_ring, 6);
         let ok_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
         let _ = send_all_blocking(c.fd, ok_resp);
@@ -642,13 +644,13 @@ fn finish_mock_http_body(c: MockConn&, hits_ring: const core::SpscRing&) {
     let head = c.rx[..c.hdr_end];
     let cl = c.need_total - c.hdr_end;
     let _ = core::spsc_push(hits_ring, 3);
-    if core::contains(head, "GET /v1/echo-uri") {
+    if goose_core::contains(head, "GET /v1/echo-uri") {
         let uri_resp = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n/v1/echo-uri";
         let _ = send_all_blocking(c.fd, uri_resp);
         close_mock_conn(c);
         return;
     }
-    if core::contains(head, "POST /echo") {
+    if goose_core::contains(head, "POST /echo") {
         var out: u8[..131072] = [];
         let _ = out.try_append("HTTP/1.1 200 OK\r\nContent-Length: ");
         (cl as u64).format_u64_dec(out);
@@ -846,7 +848,7 @@ fn init_single_pool_config(
     var cfg_json: u8[>..] = [];
     let proto_str = if is_tls { "https" } else { "http" };
     cfg_json.append("{\"listeners\":[{\"name\":\"front\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
+    goose_core::format_u64_dec(fe_port, cfg_json);
     cfg_json.append(",\"protocol\":\"");
     cfg_json.append(proto_str);
     if is_tls {
@@ -861,7 +863,7 @@ fn init_single_pool_config(
     cfg_json.append("\"pools\":[{\"name\":\"up\",\"max_fails\":5,\"max_conns_per_target\":64,");
     cfg_json.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":10000},");
     cfg_json.append("\"targets\":[{\"id\":\"t0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append("}]}],\"routes\":[{\"name\":\"root\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"up\",");
     cfg_json.append("\"allow_websocket\":true,\"disable_response_buffering\":true,\"max_body_bytes\":262144}],");
     cfg_json.append("\"runtime\":{\"workers\":1,\"max_conns_per_worker\":128,\"max_header_bytes\":8192}}");
@@ -884,7 +886,7 @@ fn open_sse_streams_checked(
         assert(send_all_blocking(fd, req));
         sse_bufs[i].clear();
         assert(recv_until_pattern(fd, sse_bufs[i], "data: open\n\n"));
-        assert(core::contains(sse_bufs[i][..], "text/event-stream"));
+        assert(goose_core::contains(sse_bufs[i][..], "text/event-stream"));
     }
 }
 
@@ -904,7 +906,7 @@ fn open_ws_tunnels_checked(
         assert(ws_req.try_append("Sec-WebSocket-Version: 13\r\n\r\n"));
         assert(send_all_blocking(fd, ws_req[..]));
         assert(recv_until_pattern(fd, ws_bufs[i], "\r\n\r\n"));
-        assert(core::contains(ws_bufs[i][..], "101 Switching Protocols"));
+        assert(goose_core::contains(ws_bufs[i][..], "101 Switching Protocols"));
         ws_bufs[i].clear();
     }
     for i in WS_COUNT {
@@ -928,7 +930,7 @@ fn run_keepalive_post_rounds(fe_port: u16) {
 
         var resp_buf: u8[..131072] = [];
         assert(recv_until_pattern(ka_fd, resp_buf, "\r\n\r\n"));
-        let hend = core::find(resp_buf[..], "\r\n\r\n") + 4;
+        let hend = goose_core::find(resp_buf[..], "\r\n\r\n") + 4;
         assert(recv_exact_into(ka_fd, resp_buf, hend + POST_BODY_LEN));
         assert(resp_buf[hend] == 'A' && resp_buf[hend + POST_BODY_LEN - 1] == 'A');
     }
@@ -950,7 +952,7 @@ fn close_and_drain_ws_sse(
     assert(core::spsc_push(sse_rel, 1));
     for i in SSE_COUNT {
         assert(recv_until_pattern(sse_fds[i], sse_bufs[i], "0\r\n\r\n"));
-        assert(core::contains(sse_bufs[i][..], "data: close\n\n"));
+        assert(goose_core::contains(sse_bufs[i][..], "data: close\n\n"));
         net::tcp_close(sse_fds[i]);
     }
 }
@@ -1036,7 +1038,7 @@ fn tls_client_read_200_ok(fd: i64, ep: tls::TlsEndpoint&, wire_buf: u8[16384]&) 
     var app_rx: u8[..4096] = [];
     var rsteps: i32        = 0;
     var pt:     u8[4096]   = [0; 4096];
-    while !core::contains(app_rx[..], "200 OK") && rsteps < 2000 {
+    while !goose_core::contains(app_rx[..], "200 OK") && rsteps < 2000 {
         let rn = net::tcp_recv_nonblocking_slice(fd, wire_buf[..]);
         if rn > 0 {
             let _, _ = tls::tls_endpoint_feed_wire(ep, wire_buf[..rn]);
@@ -1051,7 +1053,7 @@ fn tls_client_read_200_ok(fd: i64, ep: tls::TlsEndpoint&, wire_buf: u8[16384]&) 
         }
         rsteps += 1;
     }
-    return core::contains(app_rx[..], "200 OK");
+    return goose_core::contains(app_rx[..], "200 OK");
 }
 
 fn tls_client_verify_and_get(
@@ -1220,16 +1222,16 @@ fn append_retry_pool_json(cfg_json: u8[>..]&, name: const u8[:], bad_port: u16, 
     cfg_json.append("\",\"max_fails\":2,\"timeouts\":{\"connect_ms\":1500,\"read_ms\":3000,");
     cfg_json.append("\"write_ms\":3000,\"idle_ms\":5000},\"targets\":[{\"id\":\"bad0\",");
     cfg_json.append("\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
+    goose_core::format_u64_dec(bad_port, cfg_json);
     cfg_json.append("},{\"id\":\"good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append("}]}");
 }
 
 fn build_retry_test_config(fe_port: u16, bad_port: u16, up_port: u16, out_cfg: config::EdgeConfig&) {
     var cfg_json: u8[>..] = [];
     cfg_json.append("{\"listeners\":[{\"name\":\"front\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
+    goose_core::format_u64_dec(fe_port, cfg_json);
     cfg_json.append(",\"protocol\":\"http\"}],\"control\":{\"bearer_token\":\"0123456789abcdef\"},");
     cfg_json.append("\"pools\":[");
     append_retry_pool_json(cfg_json, "pool_get", bad_port, up_port);
@@ -1285,7 +1287,7 @@ fn run_retry_and_chunk_boundary_requests(fe_port: u16, up_hits: const core::Spsc
     assert(send_all_blocking(cs, "GET /api/v1/echo-uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
     var bs: u8[..131072] = [];
     assert(recv_until_pattern(cs, bs, "/v1/echo-uri"));
-    assert(!core::contains(bs[..], "/api/v1/echo-uri"));
+    assert(!goose_core::contains(bs[..], "/api/v1/echo-uri"));
     net::tcp_close(cs);
 
     let c512 = connect_client_blocking(fe_port);
@@ -1477,7 +1479,7 @@ fn send_tls_upstream_reply_and_shutdown(
     hdr_end: i64,
     cl:      i64,
 ) {
-    if core::contains(rx_app[..hdr_end], "GET /tls-") {
+    if goose_core::contains(rx_app[..hdr_end], "GET /tls-") {
         let ok_hdr = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\ntls-up-ok!";
         let _ = tls_send_all_app(fd, ep, ok_hdr);
     } else {
@@ -1548,7 +1550,7 @@ fn serve_one_tls_upstream_conn(
     while tries < 4000 {
         guard tls_upstream_pump_read(fd, ep, rx_app) else { return; };
         if hend < 0 {
-            hend = core::find(rx_app[..], "\r\n\r\n");
+            hend = goose_core::find(rx_app[..], "\r\n\r\n");
         }
         if hend >= 0 {
             let hdr_end = hend + 4;
@@ -1665,7 +1667,7 @@ fn build_upstream_tls_test_config(
 ) {
     var cfg_json: u8[>..] = [];
     cfg_json.append("{\"listeners\":[{\"name\":\"https\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
+    goose_core::format_u64_dec(fe_port, cfg_json);
     cfg_json.append(",\"protocol\":\"https\",\"acme_enabled\":true,\"alpn_protocols\":[\"http/1.1\"]}],");
     cfg_json.append("\"acme\":{\"enabled\":true,\"directory_url\":\"https://acme.test/dir\",");
     cfg_json.append("\"contact_email\":\"ops@example.test\",\"storage_dir\":\"build/acme\",");
@@ -1674,23 +1676,23 @@ fn build_upstream_tls_test_config(
     cfg_json.append("{\"name\":\"ptls\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,");
     cfg_json.append("\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":5000},\"targets\":[");
     cfg_json.append("{\"id\":\"tls_bad0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
+    goose_core::format_u64_dec(bad_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
     cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]},");
     cfg_json.append("{\"name\":\"ptls_fin\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":2500,");
     cfg_json.append("\"read_ms\":5000,\"write_ms\":2500,\"idle_ms\":5000},\"targets\":[");
     cfg_json.append("{\"id\":\"tls_fin0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(fin_port, cfg_json);
+    goose_core::format_u64_dec(fin_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"},");
     cfg_json.append("{\"id\":\"tls_good1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]},");
     cfg_json.append("{\"name\":\"ptls_echo\",\"max_fails\":5,\"timeouts\":{\"connect_ms\":1500,");
     cfg_json.append("\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":5000},\"targets\":[");
     cfg_json.append("{\"id\":\"tls_echo1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"tls.upstream.test\"}]}],\"routes\":[");
     cfg_json.append("{\"name\":\"rtls_fin\",\"host\":\"*\",\"path_prefix\":\"/tls-fin-retry\",");
     cfg_json.append("\"pool\":\"ptls_fin\",\"retry_idempotent_on_connect_fail\":1},");
@@ -1789,7 +1791,7 @@ fn test_upstream_tls_and_large_record() {
     var resp1: u8[..65536] = [];
     let get_req = "GET /tls-up HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n";
     assert(tls_client_post_and_recv(fe_port, "edge.local", ca_der[..], get_req, resp1));
-    assert(core::contains(resp1[..], "200 OK") && core::contains(resp1[..], "tls-up-ok!"));
+    assert(goose_core::contains(resp1[..], "200 OK") && goose_core::contains(resp1[..], "tls-up-ok!"));
 
     // 2. Mid-TLS-handshake clean TCP FIN on tls_fin0 retries immediately onto tls_good1
     let t_fin0 = core::monotonic_now();
@@ -1797,7 +1799,7 @@ fn test_upstream_tls_and_large_record() {
     let fin_req = "GET /tls-fin-retry HTTP/1.1\r\nHost: edge.local\r\nConnection: close\r\n\r\n";
     assert(tls_client_post_and_recv(fe_port, "edge.local", ca_der[..], fin_req, resp_fin));
     let fin_ms = core::as_millis(core::duration_since(core::monotonic_now(), t_fin0));
-    assert(core::contains(resp_fin[..], "200 OK") && core::contains(resp_fin[..], "tls-up-ok!"));
+    assert(goose_core::contains(resp_fin[..], "200 OK") && goose_core::contains(resp_fin[..], "tls-up-ok!"));
     assert(fin_ms < 1500);
 
     // 3. >16 KiB (24576-byte) HTTPS client + TLS upstream round-trip
@@ -1808,7 +1810,7 @@ fn test_upstream_tls_and_large_record() {
     assert(big_req.try_append(body_24k[..]));
     var resp2: u8[..65536] = [];
     assert(tls_client_post_and_recv(fe_port, "edge.local", ca_der[..], big_req[..], resp2));
-    let hend2 = core::find(resp2[..], "\r\n\r\n");
+    let hend2 = goose_core::find(resp2[..], "\r\n\r\n");
     assert(hend2 >= 0);
     let body_off2 = hend2 + 4;
     assert(resp2.len - body_off2 == 24576);
@@ -2434,11 +2436,11 @@ fn test_stream_1xx_eof_via_and_idle_timeout() {
     assert(send_all_blocking(c1, "GET /hints HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
     var b1: u8[..131072] = [];
     assert(recv_until_pattern(c1, b1, "Link: </app.css>; rel=preload"));
-    assert(core::contains(b1[..], "103 Early Hints"));
-    assert(!core::contains(b1[..], "hints-end"));
+    assert(goose_core::contains(b1[..], "103 Early Hints"));
+    assert(!goose_core::contains(b1[..], "hints-end"));
     assert(core::spsc_push(hints_rel, 1));
     assert(recv_until_pattern(c1, b1, "hints-end"));
-    assert(core::contains(b1[..], "Via: 1.1 custom-via"));
+    assert(goose_core::contains(b1[..], "Via: 1.1 custom-via"));
     net::tcp_close(c1);
 
     // 2. UntilEof upstream response emits configured Via header consistently.
@@ -2447,7 +2449,7 @@ fn test_stream_1xx_eof_via_and_idle_timeout() {
     assert(send_all_blocking(c2, "GET /eof HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"));
     var b2: u8[..131072] = [];
     assert(recv_until_pattern(c2, b2, "eof-body"));
-    assert(core::contains(b2[..], "Via: 1.1 custom-via"));
+    assert(goose_core::contains(b2[..], "Via: 1.1 custom-via"));
     net::tcp_close(c2);
 
     // 3. Draining snapshot returns 503 Service Unavailable without leaking active_conns.

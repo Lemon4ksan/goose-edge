@@ -9,7 +9,9 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -116,7 +118,7 @@ fn send_all_blocking(fd: i64, data: const u8[:]) -> bool {
     while off < data.len {
         let n = net::tcp_send(fd, data[off..]);
         if n > 0 {
-            off = core::add_sat_i64(off, n);
+            off = goose_core::add_sat_i64(off, n);
         } else if n == -2 {
             core::sleep(core::millis(1));
         } else {
@@ -144,7 +146,7 @@ fn send_all_tls(tr: net::Transport&, data: const u8[:]) -> bool {
     while off < data.len {
         let n = tr.send(data[off..]);
         if n <= 0 { return false; }
-        off = core::add_sat_i64(off, n);
+        off = goose_core::add_sat_i64(off, n);
     }
     return true;
 }
@@ -156,7 +158,7 @@ fn recv_http_response_plain(fd: i64, out: u8[>..]&) -> bool {
         let n = recv_some_blocking(fd, buf[..]);
         if n <= 0 { break; }
         out.append(buf[..n]);
-        let h_pos = core::fast_find_crlfcrlf(out[..]);
+        let h_pos = goose_core::fast_find_crlfcrlf(out[..]);
         if h_pos >= 0 {
             let hdr_end = h_pos + 4;
             if out.len >= hdr_end {
@@ -175,7 +177,7 @@ fn extract_cl_val(head: const u8[:]) -> i64 {
     while cur < head.len && (head[cur] == ' ' || head[cur] == '\t') { cur += 1; }
     var val: i64 = 0;
     var digits = false;
-    while cur < head.len && core::is_ascii_digit(head[cur]) {
+    while cur < head.len && goose_core::is_ascii_digit(head[cur]) {
         val = val * 10 + (head[cur] - '0');
         digits = true;
         cur += 1;
@@ -430,8 +432,8 @@ thread_fn header_echo_upstream_worker(args: HeaderEchoUpArgs) {
         for _ in 64 {
             let n = recv_some_blocking(cfd, rx[total..]);
             if n <= 0 { break; }
-            total = core::add_sat_i64(total, n);
-            if core::fast_find_crlfcrlf(rx[..total]) >= 0 { break; }
+            total = goose_core::add_sat_i64(total, n);
+            if goose_core::fast_find_crlfcrlf(rx[..total]) >= 0 { break; }
         }
         var resp: u8[>..] = "HTTP/1.1 200 OK\r\nContent-Length: ";
         (total as u64).format_u64_dec(resp);
@@ -635,7 +637,7 @@ thread_fn scripted_status_upstream_worker(args: ScriptedUpArgs) {
         let _ = net::tcp_set_nonblocking(cfd, true);
         for _ in 32 {
             let n = recv_some_blocking(cfd, rx[..]);
-            if n <= 0 || core::fast_find_crlfcrlf(rx[..n]) >= 0 { break; }
+            if n <= 0 || goose_core::fast_find_crlfcrlf(rx[..n]) >= 0 { break; }
         }
         while core::spsc_pop(args.cmd_ring, cmd_val) {
             mode_code = cmd_val as i32;

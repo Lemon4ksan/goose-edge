@@ -4,7 +4,8 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .types;
 import .snapshot;
@@ -148,13 +149,13 @@ fn load_config_listeners_and_certs(cfg: const config::EdgeConfig&, out: Coordina
 }
 
 inline fn bump_topology_version(st: CoordinatorState&) {
-    st.config_version = core::add_sat_u64(st.config_version, 1);
-    st.topology_version = core::add_sat_u64(st.topology_version, 1);
+    st.config_version = goose_core::add_sat_u64(st.config_version, 1);
+    st.topology_version = goose_core::add_sat_u64(st.topology_version, 1);
 }
 
 inline fn bump_health_version(st: CoordinatorState&) {
-    st.config_version = core::add_sat_u64(st.config_version, 1);
-    st.health_version = core::add_sat_u64(st.health_version, 1);
+    st.config_version = goose_core::add_sat_u64(st.config_version, 1);
+    st.health_version = goose_core::add_sat_u64(st.health_version, 1);
 }
 
 // Initializes `out` from validated configuration `cfg` at timestamp `now_sec`.
@@ -474,9 +475,9 @@ fn handle_reload_config(st: CoordinatorState&, cmd: const ControlCmd&, out_reply
         return false;
     }
 
-    staged.config_version = core::add_sat_u64(st.config_version, 1);
-    staged.topology_version = core::add_sat_u64(st.topology_version, 1);
-    staged.health_version = core::add_sat_u64(st.health_version, 1);
+    staged.config_version = goose_core::add_sat_u64(st.config_version, 1);
+    staged.topology_version = goose_core::add_sat_u64(st.topology_version, 1);
+    staged.health_version = goose_core::add_sat_u64(st.health_version, 1);
     staged.is_draining = st.is_draining;
     staged.config_path = if cmd.config_path.len > 0 { cmd.config_path } else { st.config_path };
 
@@ -536,11 +537,11 @@ fn apply_telemetry_batch(
     guard p_i >= 0 && p_i < st.pools.len else { return; }
     let pool .= st.pools[p_i];
 
-    pool.stats.requests_total = core::add_sat_u64(pool.stats.requests_total, batch.requests_delta);
-    pool.stats.status_2xx_total = core::add_sat_u64(pool.stats.status_2xx_total, batch.status_2xx_delta);
-    pool.stats.status_4xx_total = core::add_sat_u64(pool.stats.status_4xx_total, batch.status_4xx_delta);
-    pool.stats.status_5xx_total = core::add_sat_u64(pool.stats.status_5xx_total, batch.status_5xx_delta);
-    pool.stats.rate_limited_total = core::add_sat_u64(
+    pool.stats.requests_total = goose_core::add_sat_u64(pool.stats.requests_total, batch.requests_delta);
+    pool.stats.status_2xx_total = goose_core::add_sat_u64(pool.stats.status_2xx_total, batch.status_2xx_delta);
+    pool.stats.status_4xx_total = goose_core::add_sat_u64(pool.stats.status_4xx_total, batch.status_4xx_delta);
+    pool.stats.status_5xx_total = goose_core::add_sat_u64(pool.stats.status_5xx_total, batch.status_5xx_delta);
+    pool.stats.rate_limited_total = goose_core::add_sat_u64(
         pool.stats.rate_limited_total, batch.rate_limited_delta,
     );
     pool.stats.last_update_sec = now_sec;

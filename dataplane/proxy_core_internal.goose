@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import router.router;
 import state.state;
@@ -279,7 +280,7 @@ inline fn has_selectable_target_masked(
         (core::as_nanos(core::monotonic_now()) / 1000000) as! i64
     };
     for &t, i in cluster.targets {
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
+        let bit = goose_core::shl_sat_u64(1, i as u32) as u16;
         let routable = t.is_healthy || t.health_state == proxy::UpstreamHealthState.Probing;
         let ejected = t.ejected_until_ms > 0 && eff_ms < t.ejected_until_ms;
         if (tried_mask & bit) == 0 && routable && !t.draining && !ejected &&
@@ -308,7 +309,7 @@ fn select_masked_cluster_target(
         if t.is_healthy && t.ejected_until_ms > 0 && eff_ms >= t.ejected_until_ms {
             t.ejected_until_ms = 0;
         }
-        let bit = core::shl_sat_u64(1, i as u32) as u16;
+        let bit = goose_core::shl_sat_u64(1, i as u32) as u16;
         let ejected = t.ejected_until_ms > 0 && eff_ms < t.ejected_until_ms;
         let blocked = ((tried_mask & bit) != 0) ||
             (worker_cap > 0 && t.active_conns >= worker_cap) ||
@@ -320,7 +321,7 @@ fn select_masked_cluster_target(
     }
     defer if masked != 0 {
         for &t, i in cluster.targets {
-            if (masked & (core::shl_sat_u64(1, i as u32) as u16)) != 0 {
+            if (masked & (goose_core::shl_sat_u64(1, i as u32) as u16)) != 0 {
                 t.draining = false;
             }
         }
@@ -439,6 +440,44 @@ fn calc_forwarded_header_synth_mask(
     return mask;
 }
 
+// RFC 9110 Section 7.6.2: Max-Forwards - decrements hop count on TRACE/OPTIONS and halts at zero.
+fn apply_max_forwards_policy_spill(
+    method:          const u8[:],
+    forward_headers: http::HeaderMap&,
+    forward_arena:   http::OverflowArena&,
+) -> proxy::ProxyPrepareStatus {
+    guard method.eq_ascii_fold("TRACE") || method.eq_ascii_fold("OPTIONS") else {
+        return proxy::ProxyPrepareStatus.Ok;
+    }
+    if forward_arena.spill_entries.len == 0 {
+        return proxy_internal::apply_max_forwards_policy(method, forward_headers);
+    }
+    var found = false;
+    var hops = 0 as u64;
+    let total = http::header_count_spill(forward_headers, forward_arena);
+    for i in total {
+        let entry, ok_e = http::header_entry_at_spill(forward_headers, forward_arena, i);
+        guard ok_e else { break; }
+        guard http::entry_name_spill(forward_headers, forward_arena, entry).eq_ascii_fold("max-forwards") else {
+            continue;
+        }
+        let val = http::entry_value_spill(forward_headers, forward_arena, entry).trim_lws();
+        let parsed, ok = val.parse_u64_dec();
+        guard ok && (!found || parsed == hops) else { return proxy::ProxyPrepareStatus.BadRequest400; }
+        hops = parsed;
+        found = true;
+    }
+    guard found else { return proxy::ProxyPrepareStatus.Ok; }
+    guard hops > 0 else { return proxy::ProxyPrepareStatus.MaxForwardsZeroLocal; }
+    var mf_buf: u8[..24] = [];
+    goose_core::sub_sat_u64(hops, 1).format_u64_dec(mf_buf);
+    return if http::set_or_replace_spill(forward_headers, forward_arena, "Max-Forwards", mf_buf[..]) {
+        proxy::ProxyPrepareStatus.Ok
+    } else {
+        proxy::ProxyPrepareStatus.BadRequest400
+    };
+}
+
 fn serialize_upstream_head_direct(
     cfg:           const proxy::Config&,
     target:        const proxy::UpstreamTarget&,
@@ -466,7 +505,7 @@ fn serialize_upstream_head_direct(
         in_headers, spill.entries, spill.raw, forward_headers, forward_arena,
         client_ip, eff_scheme, host_buf[..], cfg, method,
     ) == proxy::ProxyPrepareStatus.Ok &&
-        proxy_internal::apply_max_forwards_policy_spill(
+        apply_max_forwards_policy_spill(
             method, forward_headers, forward_arena,
         ) == proxy::ProxyPrepareStatus.Ok &&
         proxy_internal::ensure_forwarded_head_framing_spill(
@@ -1184,9 +1223,9 @@ fn append_filtered_special_resp_header_spill(
 ) -> bool {
     if name.eq_ascii_fold("content-length") {
         if http::has_header_spill(out_hdrs, out_arena, "content-length") { return true; }
-        return proxy_internal::append_canonical_content_length_spill(
-            out_hdrs, out_arena, name, val,
-        );
+        var cl_buf: u8[..24] = [];
+        guard proxy_internal::format_canonical_content_length(val, cl_buf) else { return false; }
+        return http::append_header_spill(out_hdrs, out_arena, name, cl_buf[..]);
     }
     if name.eq_ascii_fold("location") {
         let clean_loc = val.trim_lws();
@@ -1321,7 +1360,7 @@ fn parse_encoding_qvalue_milli(params: const u8[:]) -> i32, bool {
         var mult: i32 = 100;
         for i in 2..qv.len {
             let b = qv[i];
-            guard core::is_ascii_digit(b) else { return -1, false; }
+            guard goose_core::is_ascii_digit(b) else { return -1, false; }
             acc += (b - '0') * mult;
             mult /= 10;
         }
@@ -1350,9 +1389,9 @@ fn negotiate_response_encoding(
     var gzip_seen: bool = false;
     var star_seen: bool = false;
 
-    var tok = core::make_byte_tokenizer(accept_encoding, ',');
+    var tok = goose_core::make_byte_tokenizer(accept_encoding, ',');
     while true {
-        let item, more = core::token_next(tok);
+        let item, more = goose_core::token_next(tok);
         if !more { break; }
         let coding_raw, params, _ = item.split_once_byte(';');
         let coding = coding_raw.trim_lws();
@@ -1412,9 +1451,9 @@ fn is_compressible_content_type(ct_raw: const u8[:]) -> bool {
 
 fn cache_control_has_no_transform(cc: const u8[:]) -> bool {
     guard cc.len > 0 else { return false; }
-    var tok = core::make_byte_tokenizer(cc, ',');
+    var tok = goose_core::make_byte_tokenizer(cc, ',');
     while true {
-        let dir, more = core::token_next(tok);
+        let dir, more = goose_core::token_next(tok);
         if !more { break; }
         if dir.trim_lws().eq_ascii_fold("no-transform") { return true; }
     }
@@ -1478,9 +1517,9 @@ fn compress_response_body(
 }
 
 fn vary_header_has_token(vary_val: const u8[:], token: const u8[:]) -> bool {
-    var tok = core::make_byte_tokenizer(vary_val, ',');
+    var tok = goose_core::make_byte_tokenizer(vary_val, ',');
     while true {
-        let item, more = core::token_next(tok);
+        let item, more = goose_core::token_next(tok);
         if !more { break; }
         let t = item.trim_lws();
         if t == "*" || t.eq_ascii_fold(token) { return true; }

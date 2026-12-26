@@ -4,7 +4,9 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import router.router;
 import state.state;
@@ -34,16 +36,16 @@ namespace tls = wing_tls;
 
 fn is_trusted_proxy_peer(trusted: const u8[..64][:], peer_ip: const u8[:]) -> bool {
     guard trusted.len > 0 && peer_ip.len > 0 else { return false; }
-    let peer, ok_peer = core::parse_ip_addr(peer_ip);
+    let peer, ok_peer = url::parse_ip_addr(peer_ip);
     guard ok_peer else { return false; }
     for &entry in trusted {
-        let cidr, ok_cidr = core::parse_cidr(entry[..]);
+        let cidr, ok_cidr = url::parse_cidr(entry[..]);
         if ok_cidr {
-            if core::cidr_contains_ip(cidr, peer) { return true; }
+            if url::cidr_contains_ip(cidr, peer) { return true; }
             continue;
         }
-        let ip, ok_ip = core::parse_ip_addr(entry[..]);
-        if ok_ip && core::ip_addr_equals(ip, peer) { return true; }
+        let ip, ok_ip = url::parse_ip_addr(entry[..]);
+        if ok_ip && url::ip_addr_equals(ip, peer) { return true; }
     }
     return false;
 }
@@ -525,7 +527,7 @@ fn handle_non_forward_decision(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, dec.response_wire.len as u64);
     slot.access_logged = true;
     emit_access_log(
         w, snap, state::AccessLogProto.Http1, l_name, slot.client_ip[..],
@@ -606,10 +608,10 @@ fn dispatch_forward_upstream(
     let _ = slot.target_id.try_set(tid[..]);
     let _ = slot.route_name.try_set(rcfg.name[..]);
     slot.counted_target_active = true;
-    slot.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
+    slot.tried_target_mask = goose_core::shl_sat_u64(1, dec.target_idx as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ti < dataplane::TARGET_INDEX_CAP {
         let cur = w.target_active_conns[pi][ti];
-        w.target_active_conns[pi][ti] = core::add_sat_i64(cur, 1) as i32;
+        w.target_active_conns[pi][ti] = goose_core::add_sat_i64(cur, 1) as i32;
     }
 
     let req_body_mode = w.h1_bufs[bi].req_head.body_mode;
@@ -958,7 +960,7 @@ fn handle_upstream_connect_failure(
                 w, failed_pool, failed_target, slot.req_start_ns, 0,
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
             );
-            slot.retry_count = core::add_sat_u64(slot.retry_count, 1) as u8;
+            slot.retry_count = goose_core::add_sat_u64(slot.retry_count, 1) as u8;
             let c_ms = resolve_pool_timeout_ms(snap, slot, dataplane::PoolTimeoutKind.Connect);
             slot.deadline_ns = calc_deadline_ns(now_ns, c_ms);
             slot.stage = dataplane::ConnStage.ConnectUpstream;
@@ -1255,11 +1257,11 @@ fn parse_upstream_head_for_worker(
     http::reset_for_keep_alive(out_res.headers);
     http::reset_for_keep_alive(tmp_hdrs);
 
-    let hdr_end = core::fast_find_crlfcrlf(raw);
+    let hdr_end = goose_core::fast_find_crlfcrlf(raw);
     guard hdr_end >= 0 else {
         return if raw.len <= 16384 { 0 } else { -1 };
     }
-    let local_end = core::add_sat_i64(hdr_end, 4);
+    let local_end = goose_core::add_sat_i64(hdr_end, 4);
     guard local_end > 0 && local_end <= raw.len && local_end <= 16384 else { return -1; };
 
     let err = http::parse_response_headers(raw[..local_end], tmp_hdrs, false);
@@ -1314,8 +1316,8 @@ fn enter_ws_tunnel_stage(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(h1.client_tx.len, tx_before);
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
+    let hdr_bytes = goose_core::sub_sat_i64(h1.client_tx.len, tx_before);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
     if slot.relay_buf_idx < 0 {
         let ridx, ok_r = alloc_relay_buf(w);
         guard ok_r else {
@@ -1397,8 +1399,8 @@ fn setup_final_upstream_relay(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    let hdr_bytes = core::sub_sat_i64(h1.client_tx.len, tx_before);
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
+    let hdr_bytes = goose_core::sub_sat_i64(h1.client_tx.len, tx_before);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, hdr_bytes as u64);
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
     slot.resp_mode = r_mode;
@@ -1476,12 +1478,12 @@ fn forward_interim_1xx_head(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    slot.interim_1xx_count = core::add_sat_u64(slot.interim_1xx_count, 1) as u8;
+    slot.interim_1xx_count = goose_core::add_sat_u64(slot.interim_1xx_count, 1) as u8;
     guard h1.client_tx.try_append(h1.upstream_rx[..raw_head_len]) else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return false;
     }
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, raw_head_len as u64);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, raw_head_len as u64);
     h1.upstream_rx.compact_wire_buffer(raw_head_len);
     guard flush_client_tx(w, slot) else {
         fail_exchange_client_write(w, snap, slot, now_ns);
@@ -1634,7 +1636,7 @@ fn try_fast_process_h1_upstream_head(
         }
         return 0;
     }
-    let hdr_end = core::fast_find_crlfcrlf(h1.upstream_rx[..]);
+    let hdr_end = goose_core::fast_find_crlfcrlf(h1.upstream_rx[..]);
     if hdr_end < 0 {
         if slot.upstream_eof || urx_len >= h1.upstream_rx.cap {
             fail_exchange_with_502(w, snap, dec, slot, now_ns);
@@ -1642,7 +1644,7 @@ fn try_fast_process_h1_upstream_head(
         }
         return 0;
     }
-    let local_end = core::add_sat_i64(hdr_end, 4);
+    let local_end = goose_core::add_sat_i64(hdr_end, 4);
     guard local_end > 0 && local_end <= h1.upstream_rx.len && local_end <= 16384 else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
@@ -1698,8 +1700,8 @@ fn try_fast_process_h1_upstream_head(
     h1.upstream_rx.compact_wire_buffer(consumed);
     slot.last_resp_status = sc;
     if scan.is_sse { slot.disable_buffering = true; }
-    let total_queued = core::sub_sat_i64(h1.client_tx.len, tx_before);
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, total_queued as u64);
+    let total_queued = goose_core::sub_sat_i64(h1.client_tx.len, tx_before);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, total_queued as u64);
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
     slot.resp_mode = proxy::StreamBodyMode.FixedLength;

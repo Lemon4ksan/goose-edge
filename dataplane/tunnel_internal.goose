@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -344,10 +345,10 @@ fn select_tcp_stream_target(
     let tid .= pool_cfg.target_ids[ti];
     let _ = slot.target_id.try_set(tid[..]);
     slot.counted_target_active = true;
-    slot.tried_target_mask |= core::shl_sat_u64(1, chosen as u32) as u16;
+    slot.tried_target_mask |= goose_core::shl_sat_u64(1, chosen as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ti < dataplane::TARGET_INDEX_CAP {
         let cur = w.target_active_conns[pi][ti];
-        let nxt = core::add_sat_i64(cur, 1) as i32;
+        let nxt = goose_core::add_sat_i64(cur, 1) as i32;
         w.target_active_conns[pi][ti] = nxt;
         sync_pool_target_active_count(snap, slot.pool_idx, chosen, nxt);
         emit_slot_telemetry(

@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -133,7 +134,7 @@ fn step_h3_conn_drain_and_uni(
     let _ = pump_h3_conn_uni_tx(w.h3_listeners[ei].ep, conn);
     if conn.draining && conn.active_streams == 0 {
         if conn.drain_close_at_ns == 0 {
-            conn.drain_close_at_ns = core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
+            conn.drain_close_at_ns = goose_core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
         } else if now_ns >= conn.drain_close_at_ns {
             close_h3_conn_and_streams(
                 w, snap, ep_slot, conn_slot, false, rfc::H3_ERR_NO_ERROR, "drain", now_ns,
@@ -254,7 +255,7 @@ fn h3_stream_resp_head_work(
     let rxi = s.upstream_rx_buf_idx as i64;
     guard rxi >= 0 && rxi < w.io_16k_bufs.len else { return false; }
     let urx .= w.io_16k_bufs[rxi].data;
-    if core::fast_find_crlfcrlf(urx[..]) >= 0 { return true; }
+    if goose_core::fast_find_crlfcrlf(urx[..]) >= 0 { return true; }
     if urx.len >= H3_MAX_UPSTREAM_HEADER_BYTES { return true; }
     return stream_upstream_plaintext_drained_len(w, s, urx.len);
 }

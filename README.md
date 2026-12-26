@@ -7,7 +7,7 @@
   <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/goose-v2026.5+-1f2328.svg?style=flat-square" alt="Goose"></a>
 </p>
 
-Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.6.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
+Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.7.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
 
 <p>
   <img src="bench/vs-vendors/results/chart_rps-dark.svg#gh-dark-mode-only" alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" width="796">
@@ -32,7 +32,9 @@ Flags: `--config <path>` (fallback `EDGE_CONFIG_PATH`), `--check-config`, `--hel
 ```goose
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import edge from "github.com/Lemon4ksan/goose-edge@v0.3.0";
 
 fn main() {
