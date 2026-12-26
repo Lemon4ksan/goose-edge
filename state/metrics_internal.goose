@@ -4,7 +4,8 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 
 namespace core = wing_core;
@@ -43,7 +44,7 @@ inline fn cert_display_domain(
 
 inline fn append_json_kv_str(out: u8[>..]&, pre_key: const u8[:], val: const u8[:]) {
     out.append(pre_key);
-    core::format_json_string(out, val);
+    goose_core::format_json_string(out, val);
 }
 
 inline fn append_json_kv_u64(out: u8[>..]&, pre_key: const u8[:], val: u64) {

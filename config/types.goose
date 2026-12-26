@@ -4,7 +4,9 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -318,12 +320,12 @@ fn reset_edge_config(cfg: EdgeConfig&) {
 fn is_loopback_bind_host(host: const u8[:]) -> bool {
     guard host.len > 0 else { return false; }
     if host.eq_ascii_fold("localhost") { return true; }
-    let ip, ok = core::parse_ip_addr(host);
+    let ip, ok = url::parse_ip_addr(host);
     guard ok else { return false; }
-    if ip.family == core::IpFamily.V4 {
+    if ip.family == url::IpFamily.V4 {
         return ip.bytes[0] == 127;
     }
-    if ip.family == core::IpFamily.V6 {
+    if ip.family == url::IpFamily.V6 {
         for i in 15 {
             if ip.bytes[i] != 0 { return false; }
         }
@@ -335,14 +337,14 @@ fn is_loopback_bind_host(host: const u8[:]) -> bool {
 fn is_valid_bind_host(host: const u8[:]) -> bool {
     guard host.len > 0 else { return false; }
     if host.eq_ascii_fold("localhost") { return true; }
-    let _, ok = core::parse_ip_addr(host);
+    let _, ok = url::parse_ip_addr(host);
     return ok;
 }
 
 fn is_valid_acme_email(email: const u8[:]) -> bool {
     guard email.len > 0 && email.len <= MAX_ACME_CONTACT_LEN else { return false; }
     guard email.validate_utf8() &&
-        core::swar_find_ctl(email) == email.len &&
+        goose_core::swar_find_ctl(email) == email.len &&
         !email.contains_byte(0x7F) &&
         !email.contains_byte(' ') else {
         return false;
@@ -354,7 +356,7 @@ fn is_valid_acme_email(email: const u8[:]) -> bool {
 inline fn is_valid_http_field_name(name: const u8[:]) -> bool {
     guard name.len > 0 else { return false; }
     for b in name {
-        if !core::is_tchar(b) { return false; }
+        if !goose_core::is_tchar(b) { return false; }
     }
     return true;
 }

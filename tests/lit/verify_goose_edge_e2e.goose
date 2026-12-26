@@ -6,7 +6,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -71,7 +73,7 @@ fn recv_some_blocking(fd: i64, dst: u8[:]) -> i64 {
 
 fn recv_until_pattern(fd: i64, buf: u8[..65536]&, needle: const u8[:]) -> bool {
     var scratch: u8[4096] = [0; 4096];
-    while core::find(buf[..], needle) < 0 {
+    while goose_core::find(buf[..], needle) < 0 {
         let n = recv_some_blocking(fd, scratch[..]);
         if n <= 0 {
             return false;
@@ -151,7 +153,7 @@ fn send_ctrl_request(
 //   raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 //   returns: "HTTP/1.1 200 OK\r\nContent-Length: 2", "ok", true
 fn split_http_response(raw: const u8[:]) -> const u8[:], const u8[:], bool {
-    let hdr_end = core::fast_find_crlfcrlf(raw);
+    let hdr_end = goose_core::fast_find_crlfcrlf(raw);
     guard hdr_end > 0 else { return "", "", false; }
     return raw[..hdr_end], raw[(hdr_end + 4)..], true;
 }
@@ -230,7 +232,7 @@ fn handle_mock_up_head(
     c:   MockUpConn&,
     rel: MockUpReleaseFlags,
 ) {
-    let hend = core::fast_find_crlfcrlf(c.rx[..]);
+    let hend = goose_core::fast_find_crlfcrlf(c.rx[..]);
     guard hend >= 0 else { return; }
     let head = c.rx[..(hend + 4)];
     let path = extract_req_path(head);
@@ -390,7 +392,7 @@ fn append_listener_json(
     out.append("\",\"bind_host\":\"");
     out.append(host);
     out.append("\",\"bind_port\":");
-    core::format_u64_dec(port, out);
+    goose_core::format_u64_dec(port, out);
     out.append(",\"protocol\":\"http\"}");
 }
 
@@ -398,7 +400,7 @@ fn append_target_json(out: u8[>..]&, id: const u8[:], port: u16) {
     out.append("{\"id\":\"");
     out.append(id);
     out.append("\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(port, out);
+    goose_core::format_u64_dec(port, out);
     out.append(",\"weight\":1}");
 }
 
@@ -419,7 +421,7 @@ fn build_initial_e2e_config(
         append_listener_json(out, "http-v6", "::1", fe_v6_port);
     }
     out.append("],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(ctrl_port, out);
+    goose_core::format_u64_dec(ctrl_port, out);
     out.append(",\"bearer_token\":\"");
     out.append(E2E_TOKEN);
     out.append("\"},\"pools\":[{\"name\":\"rr_pool\",\"policy\":\"round_robin\",");
@@ -458,7 +460,7 @@ fn build_reloaded_e2e_config(
         append_listener_json(out, "http-v6", "::1", fe_v6_port);
     }
     out.append("],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(ctrl_port, out);
+    goose_core::format_u64_dec(ctrl_port, out);
     out.append(",\"bearer_token\":\"");
     out.append(E2E_TOKEN);
     out.append("\"},\"pools\":[{\"name\":\"v2_pool\",\"policy\":\"round_robin\",");
@@ -472,7 +474,7 @@ fn build_reloaded_e2e_config(
     out.append("]},{\"name\":\"dns_pool\",\"policy\":\"round_robin\",");
     out.append("\"health_check\":{\"enabled\":false},\"discovery\":{\"enabled\":true,");
     out.append("\"hostname\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(n2_port, out);
+    goose_core::format_u64_dec(n2_port, out);
     out.append(",\"interval_ms\":500},\"targets\":[]}],\"routes\":[{\"name\":\"v2\",");
     out.append("\"host\":\"*\",\"path_prefix\":\"/v2\",\"pool\":\"v2_pool\"},");
     out.append("{\"name\":\"dns\",\"host\":\"*\",\"path_prefix\":\"/dns\",\"pool\":\"dns_pool\"},");
@@ -498,7 +500,7 @@ fn send_keyed_who(fe_port: u16, x_key: const u8[:], out_body: u8[..64]&) -> bool
         return false;
     }
     let hdr, body, ok = split_http_response(raw[..]);
-    guard ok && core::starts_with(hdr, "HTTP/1.1 200 OK") else { return false; }
+    guard ok && goose_core::starts_with(hdr, "HTTP/1.1 200 OK") else { return false; }
     return out_body.try_set(body);
 }
 
@@ -520,7 +522,7 @@ fn verify_round_robin_and_consistent_hash(
             raw,
         ));
         let hdr, body, ok = split_http_response(raw[..]);
-        assert(ok && core::starts_with(hdr, "HTTP/1.1 200 OK"));
+        assert(ok && goose_core::starts_with(hdr, "HTTP/1.1 200 OK"));
         if body == "n1:/rr/ping" {
             n1_rr += 1;
         } else if body == "n2:/rr/ping" {
@@ -566,7 +568,7 @@ fn verify_ipv6_xff(has_v6: bool, fe_v6_port: u16) {
         raw,
     ));
     let hdr, body, ok = split_http_response(raw[..]);
-    assert(ok && core::starts_with(hdr, "HTTP/1.1 200 OK"));
+    assert(ok && goose_core::starts_with(hdr, "HTTP/1.1 200 OK"));
     assert(body.contains_fold("x-forwarded-for: ::1"));
 }
 
@@ -592,7 +594,7 @@ fn verify_sse_drain_and_delete(
     assert(send_ctrl_request(
         ctrl_port, "POST", "/_lb/pools/app/targets/n1/drain", true, "{\"drain\":true}", ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     // Draining n1 must route both key_n1 and key_n2 only to n2.
     var body_buf: u8[..64] = [];
@@ -605,12 +607,12 @@ fn verify_sse_drain_and_delete(
     assert(send_ctrl_request(
         ctrl_port, "DELETE", "/_lb/pools/app/targets/n1", true, "", ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
 
     // Release & close SSE, then retry DELETE -> 200 OK.
     assert(core::spsc_push(sse_rel_ring, 1));
     assert(recv_until_pattern(sse_fd, sse_buf, "0\r\n\r\n"));
-    assert(core::contains(sse_buf[..], "data: close\n\n"));
+    assert(goose_core::contains(sse_buf[..], "data: close\n\n"));
     net::tcp_close(sse_fd);
 
     var deleted = false;
@@ -619,7 +621,7 @@ fn verify_sse_drain_and_delete(
         assert(send_ctrl_request(
             ctrl_port, "DELETE", "/_lb/pools/app/targets/n1", true, "", ctrl_rx,
         ));
-        if core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK") {
+        if goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK") {
             deleted = true;
             break;
         }
@@ -663,9 +665,9 @@ fn verify_metrics_exposition(m_body: const u8[:]) {
     var seen_pool = false;
     var seen_tgt_n3 = false;
     var seen_health_n3 = false;
-    var tok = core::make_byte_tokenizer(m_body, '\n');
+    var tok = goose_core::make_byte_tokenizer(m_body, '\n');
     while true {
-        let raw_line, ok_l = core::token_next(tok);
+        let raw_line, ok_l = goose_core::token_next(tok);
         if !ok_l { break; }
         let line = raw_line.trim_end_byte('\r');
         let metric_key, metric_val, has_sp = line.split_once_byte(' ');
@@ -688,7 +690,7 @@ fn assert_healthz_status(
     expected:             const u8[:],
 ) {
     let hdr, body, ok_s = split_http_response(raw_resp);
-    assert(ok_s && core::starts_with(hdr, expected_status_line));
+    assert(ok_s && goose_core::starts_with(hdr, expected_status_line));
     var doc: json::Node[>..] = [];
     var dec: u8[>..]         = [];
     let root, err = json::parse(body, doc, dec);
@@ -704,14 +706,14 @@ fn verify_add_target_status_and_metrics(
 ) {
     var add_body: u8[>..] = [];
     add_body.append("{\"id\":\"n3\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(n3_port, add_body);
+    goose_core::format_u64_dec(n3_port, add_body);
     add_body.append(",\"weight\":1}");
 
     var ctrl_rx: u8[..65536] = [];
     assert(send_ctrl_request(
         ctrl_port, "POST", "/_lb/pools/app/targets", true, add_body[..], ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     var reached_n3 = false;
     var body_buf: u8[..64] = [];
@@ -729,7 +731,7 @@ fn verify_add_target_status_and_metrics(
 
     assert(send_ctrl_request(ctrl_port, "GET", "/_lb/status", true, "", ctrl_rx));
     let st_hdr, st_body, ok_st = split_http_response(ctrl_rx[..]);
-    assert(ok_st && core::starts_with(st_hdr, "HTTP/1.1 200 OK"));
+    assert(ok_st && goose_core::starts_with(st_hdr, "HTTP/1.1 200 OK"));
     var jdoc: json::Node[>..] = [];
     var jdec: u8[>..]         = [];
     let jroot, jerr = json::parse(st_body, jdoc, jdec);
@@ -740,7 +742,7 @@ fn verify_add_target_status_and_metrics(
 
     assert(send_ctrl_request(ctrl_port, "GET", "/metrics", true, "", ctrl_rx));
     let m_hdr, m_body, ok_m = split_http_response(ctrl_rx[..]);
-    assert(ok_m && core::starts_with(m_hdr, "HTTP/1.1 200 OK"));
+    assert(ok_m && goose_core::starts_with(m_hdr, "HTTP/1.1 200 OK"));
     verify_metrics_exposition(m_body);
 }
 
@@ -756,23 +758,23 @@ fn verify_reload_and_graceful_drain(
 ) {
     var ctrl_rx: u8[..65536] = [];
     assert(send_ctrl_request(ctrl_port, "POST", "/_lb/reload", true, "{broken", ctrl_rx));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 400 Bad Request"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 400 Bad Request"));
 
     assert(send_ctrl_request(
         ctrl_port, "POST", "/_lb/reload", true, "{\"listeners\":[],\"pools\":[]}", ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 400 Bad Request"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 400 Bad Request"));
 
     // Boot-pinned listener port mutation must fail cleanly with 409 Conflict without dropping traffic.
     var bad_port_json: u8[>..] = [];
     build_reloaded_e2e_config(
-        core::add_sat_u64(fe_v4_port, 1) as! u16, has_v6, fe_v6_port, ctrl_port, n2_port, n3_port,
+        goose_core::add_sat_u64(fe_v4_port, 1) as! u16, has_v6, fe_v6_port, ctrl_port, n2_port, n3_port,
         bad_port_json,
     );
     assert(send_ctrl_request(
         ctrl_port, "POST", "/_lb/reload", true, bad_port_json[..], ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 409 Conflict"));
 
     // Existing traffic remains uninterrupted after failed reloads.
     var body_buf: u8[..64] = [];
@@ -786,7 +788,7 @@ fn verify_reload_and_graceful_drain(
     assert(send_ctrl_request(
         ctrl_port, "POST", "/_lb/reload", true, reload_json[..], ctrl_rx,
     ));
-    assert(core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::starts_with(ctrl_rx[..], "HTTP/1.1 200 OK"));
 
     var v2_rx: u8[..65536] = [];
     assert(send_http_request(
@@ -797,7 +799,7 @@ fn verify_reload_and_graceful_drain(
         v2_rx,
     ));
     let v2_hdr, v2_body, ok_v2 = split_http_response(v2_rx[..]);
-    assert(ok_v2 && core::starts_with(v2_hdr, "HTTP/1.1 200 OK") && v2_body == "n3:/v2/ping");
+    assert(ok_v2 && goose_core::starts_with(v2_hdr, "HTTP/1.1 200 OK") && v2_body == "n3:/v2/ping");
 
     // Verify background DNS discovery populates `dns_pool` ("dns:127.0.0.1") after reload.
     var dns_ok = false;
@@ -811,7 +813,7 @@ fn verify_reload_and_graceful_drain(
             dns_rx,
         ) {
             let d_hdr, d_body, ok_d = split_http_response(dns_rx[..]);
-            if ok_d && core::starts_with(d_hdr, "HTTP/1.1 200 OK") && d_body == "n2:/dns/ping" {
+            if ok_d && goose_core::starts_with(d_hdr, "HTTP/1.1 200 OK") && d_body == "n2:/dns/ping" {
                 dns_ok = true;
                 break;
             }
@@ -821,7 +823,7 @@ fn verify_reload_and_graceful_drain(
     assert(dns_ok);
     assert(send_ctrl_request(ctrl_port, "GET", "/_lb/status", true, "", ctrl_rx));
     let dst_hdr, dst_body, ok_dst = split_http_response(ctrl_rx[..]);
-    assert(ok_dst && core::starts_with(dst_hdr, "HTTP/1.1 200 OK"));
+    assert(ok_dst && goose_core::starts_with(dst_hdr, "HTTP/1.1 200 OK"));
     var d_jdoc: json::Node[>..] = [];
     var d_jdec: u8[>..]         = [];
     let d_root, d_err = json::parse(dst_body, d_jdoc, d_jdec);
@@ -835,7 +837,7 @@ fn verify_reload_and_graceful_drain(
     ));
     var hold_rx: u8[..65536] = [];
     assert(recv_until_pattern(hold_fd, hold_rx, "103 Early Hints"));
-    assert(!core::contains(hold_rx[..], "drain-ok"));
+    assert(!goose_core::contains(hold_rx[..], "drain-ok"));
 
     net::request_shutdown();
 
@@ -844,7 +846,7 @@ fn verify_reload_and_graceful_drain(
 
     assert(core::spsc_push(hold_rel_ring, 1));
     assert(recv_until_pattern(hold_fd, hold_rx, "drain-ok"));
-    assert(core::contains(hold_rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::contains(hold_rx[..], "HTTP/1.1 200 OK"));
     net::tcp_close(hold_fd);
 
     assert(thread_wait(gw_tid));
@@ -883,7 +885,7 @@ fn verify_access_log_hook_request(fe_v4_port: u16) {
     ));
     var rx: u8[..65536] = [];
     assert(recv_until_pattern(fd, rx, ":/hook/endpoint?token=secret"));
-    assert(core::contains(rx[..], "HTTP/1.1 200 OK"));
+    assert(goose_core::contains(rx[..], "HTTP/1.1 200 OK"));
     net::tcp_close(fd);
 }
 
@@ -923,7 +925,7 @@ fn verify_e2e_access_log_file(path: const u8[:]) {
     var raw: u8[>..] = [];
     assert(read_file(path, raw));
     assert(raw.len > 0);
-    assert(!core::contains(raw[..], "token=secret"));
+    assert(!goose_core::contains(raw[..], "token=secret"));
 
     var pos:      i64 = 0;
     var lines_ok: i64 = 0;

@@ -5,7 +5,9 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -125,7 +127,7 @@ fn send_plain_control_req(port: u16, raw_req: const u8[:], out_rx: u8[..4096]&) 
 
 fn assert_ctrl_tls_json_ok(raw_resp: const u8[:]) {
     let hdr, body, ok_split = raw_resp.split_once("\r\n\r\n");
-    assert(ok_split && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    assert(ok_split && goose_core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
     var doc: json::Node[>..] = [];
     var dec: u8[>..]         = [];
     let root, err = json::parse(body, doc, dec);
@@ -182,7 +184,7 @@ fn run_tls_control_live_phase(cert_path: const u8[:], key_path: const u8[:]) {
         "GET /_lb/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         rx,
     );
-    assert(core::starts_with(rx[..], "HTTP/1.1 401 Unauthorized\r\n"));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 401 Unauthorized\r\n"));
 
     // 2. Authenticated GET /_lb/status over TLS 1.3 -> 200 OK
     var auth_req: u8[..512] = [];
@@ -218,7 +220,7 @@ fn run_plain_large_payload_phase() {
     for _ in 66000 { big_chunk_req.push(' '); }
     big_chunk_req.append("\r\n0\r\n\r\n");
     send_plain_control_req(plain_port, big_chunk_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 413 "));
 
     var max_hdr: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
     max_hdr.append(TEST_TLS_TOKEN);

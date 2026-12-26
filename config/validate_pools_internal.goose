@@ -4,7 +4,8 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .validate_core_internal;
 
@@ -44,7 +45,7 @@ fn validate_pool_targets(targets: const config::TargetConfig[:]) -> bool {
 fn is_valid_discovery_host(host: const u8[:]) -> bool {
     guard host.len > 0 && host.len <= 128 else { return false; }
     for b in host {
-        guard core::is_ascii_vchar(b) &&
+        guard goose_core::is_ascii_vchar(b) &&
             b != '/' && b != '?' && b != '#' && b != '\\' && b != '@' && b != ',' else {
             return false;
         }

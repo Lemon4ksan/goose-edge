@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -100,7 +101,7 @@ fn emit_h3_interim_1xx_head(
     }
     let rxi = stream.upstream_rx_buf_idx as i64;
     guard rxi >= 0 && rxi < w.io_16k_bufs.len else { return RespHeadStep.Invalid; }
-    stream.interim_1xx_count = core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
+    stream.interim_1xx_count = goose_core::add_sat_i64(stream.interim_1xx_count, 1) as u8;
     w.io_16k_bufs[rxi].data.compact_wire_buffer(meta.consumed);
     let ok_q = queue_h3_stream_tx_bytes(w, stream_idx, w.h3_wire_scratch[..], false);
     w.h3_wire_scratch.clear();

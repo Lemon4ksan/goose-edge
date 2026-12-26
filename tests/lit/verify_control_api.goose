@@ -6,7 +6,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -125,13 +127,13 @@ fn test_healthz_endpoint() {
     let req_ok = make_http_req("GET", "/healthz");
     control::dispatch_control_http(req_ok, res, TEST_TOKEN, false, ex);
     assert(res.status_code == 200);
-    assert(core::contains(res.body[..], "ok"));
+    assert(goose_core::contains(res.body[..], "ok"));
     assert(ex.calls == 0);
 
     // Draining -> 503 without Authorization
     control::dispatch_control_http(req_ok, res, TEST_TOKEN, true, ex);
     assert(res.status_code == 503);
-    assert(core::contains(res.body[..], "draining"));
+    assert(goose_core::contains(res.body[..], "draining"));
     assert(ex.calls == 0);
 
     // Wrong method on /healthz -> 405
@@ -443,9 +445,9 @@ fn ctrl_status_has_target(body: const u8[:], pool_name: const u8[:], tgt_id: con
 }
 
 fn has_exact_metric_line(body: const u8[:], expected: const u8[:]) -> bool {
-    var tok = core::make_byte_tokenizer(body, '\n');
+    var tok = goose_core::make_byte_tokenizer(body, '\n');
     while true {
-        let raw_line, ok_l = core::token_next(tok);
+        let raw_line, ok_l = goose_core::token_next(tok);
         if !ok_l { break; }
         if raw_line.trim_end_byte('\r') == expected {
             return true;
@@ -570,7 +572,7 @@ fn roundtrip_loopback_ctrl(
 
 fn assert_ctrl_json_str(raw_resp: const u8[:], key: const u8[:], expected: const u8[:]) {
     let hdr, body, ok_s = raw_resp.split_once("\r\n\r\n");
-    assert(ok_s && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    assert(ok_s && goose_core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
     var doc: json::Node[>..] = [];
     var dec: u8[>..]         = [];
     let root, err = json::parse(body, doc, dec);
@@ -581,7 +583,7 @@ fn assert_ctrl_json_str(raw_resp: const u8[:], key: const u8[:], expected: const
 
 fn assert_ctrl_json_bool(raw_resp: const u8[:], key: const u8[:], expected: bool) {
     let hdr, body, ok_s = raw_resp.split_once("\r\n\r\n");
-    assert(ok_s && core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
+    assert(ok_s && goose_core::starts_with(hdr, "HTTP/1.1 200 OK\r\n"));
     var doc: json::Node[>..] = [];
     var dec: u8[>..]         = [];
     let root, err = json::parse(body, doc, dec);
@@ -636,7 +638,7 @@ fn test_live_plain_control_tcp() {
         "GET /_lb/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         rx,
     );
-    assert(core::starts_with(rx[..], "HTTP/1.1 401 Unauthorized\r\n"));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 401 Unauthorized\r\n"));
     assert(ex.calls == 0);
 
     var auth_req: u8[..512] = [];
@@ -651,14 +653,14 @@ fn test_live_plain_control_tcp() {
     for _ in 8500 { big_hdr_req.push('a'); }
     big_hdr_req.append("\r\n\r\n");
     roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_hdr_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 431 "));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 431 "));
     assert(ex.calls == 1);
 
     var big_cl_req: u8[>..] = "POST /_lb/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ";
     big_cl_req.append(TEST_TOKEN);
     big_cl_req.append("\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n");
     roundtrip_loopback_ctrl(lfd, port, plain_cfg, ex, big_cl_req[..], rx);
-    assert(core::starts_with(rx[..], "HTTP/1.1 413 "));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 413 "));
     assert(ex.calls == 1);
     net::tcp_close(lfd);
 }
@@ -790,7 +792,7 @@ fn test_slow_unauthenticated_client_and_closed_listener() {
 
     // Slow unauthenticated client is evicted on pre-auth timeout (~1000 ms) without 200 OK.
     let slow_n = net::tcp_recv_slice(slow_fd, chunk[..], 2500);
-    assert(slow_n == 0 || (slow_n > 0 && !core::starts_with(chunk[..slow_n], "HTTP/1.1 200")));
+    assert(slow_n == 0 || (slow_n > 0 && !goose_core::starts_with(chunk[..slow_n], "HTTP/1.1 200")));
 
     assert(core::spsc_push(stop_ring, 1));
     assert(thread_wait(tid));

@@ -4,7 +4,8 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .validate_core_internal;
 
@@ -39,7 +40,7 @@ fn validate_acme(acme: const config::AcmeConfig&, extra_domains: const u8[..255]
     let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");
     guard has_http_scheme && dir_url.len > 8 else { return false; }
     guard config::is_valid_acme_email(acme.contact_email[..]) else { return false; }
-    let total_doms = core::add_sat_i64(acme.domains.len, extra_domains.len);
+    let total_doms = goose_core::add_sat_i64(acme.domains.len, extra_domains.len);
     guard acme.storage_dir.len > 0 && total_doms > 0 &&
         total_doms <= config::MAX_ACME_DOMAINS else {
         return false;

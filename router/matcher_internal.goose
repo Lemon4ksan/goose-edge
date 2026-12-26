@@ -4,7 +4,9 @@
 namespace router_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 
 namespace core = wing_core;
@@ -37,9 +39,9 @@ fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool
     if rest.len > 0 {
         guard rest[0] == ':' && is_valid_port_str(rest[1..]) else { return false; }
     }
-    let ip, ok = core::parse_ip_addr(inner);
-    guard ok && ip.family == core::IpFamily.V6 else { return false; }
-    return core::format_ip_addr(ip, out_host);
+    let ip, ok = url::parse_ip_addr(inner);
+    guard ok && ip.family == url::IpFamily.V6 else { return false; }
+    return url::format_ip_addr(ip, out_host);
 }
 
 fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
@@ -90,8 +92,8 @@ fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
 
 fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
     guard i + 2 < s.len else { return false; }
-    let hi = core::hex_digit_to_val(s[i + 1]);
-    let lo = core::hex_digit_to_val(s[i + 2]);
+    let hi = goose_core::hex_digit_to_val(s[i + 1]);
+    let lo = goose_core::hex_digit_to_val(s[i + 2]);
     guard hi >= 0 && lo >= 0 else { return false; }
     let val = (hi << 4) | lo;
     return val != 0x00 && val != 0x0A && val != 0x0D && (!is_path || (val != 0x2F && val != 0x5C));
@@ -182,8 +184,8 @@ fn extract_query_hash_key(param: const u8[:], uri: const u8[:], out_key: u8[..25
     guard param.len > 0 else { return false; }
     let _, raw_query, has_query = uri.split_once_byte('?');
     guard has_query && raw_query.len > 0 else { return false; }
-    let m = core::get_query_param_fast(raw_query, param, out_key);
-    guard m == core::QueryParamMatch.Value && out_key.len > 0 else {
+    let m = url::get_query_param(raw_query, param, out_key);
+    guard m == url::QueryParamMatch.Value && out_key.len > 0 else {
         out_key.clear();
         return false;
     }

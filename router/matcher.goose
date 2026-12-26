@@ -4,7 +4,8 @@
 namespace router;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .matcher_internal;
 
@@ -60,7 +61,7 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
         guard router_internal::is_valid_domain_char(b) else { return false; }
         guard !(b == '.' && prev_dot) else { return false; }
         prev_dot = (b == '.');
-        out_host.push(core::to_lower_ascii_byte(b));
+        out_host.push(goose_core::ascii_to_lower(b));
     }
     committed = true;
     return true;

@@ -4,7 +4,8 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import control.control;
 import acme_mgr.acme_mgr;
@@ -87,7 +88,7 @@ fn control::exec_control_cmd(
     cmd:       const state::ControlCmd&,
     out_reply: state::ControlReply&,
 ) -> bool {
-    exec.next_req_id = core::add_sat_u64(exec.next_req_id, 1);
+    exec.next_req_id = goose_core::add_sat_u64(exec.next_req_id, 1);
     let q_id = exec.next_req_id;
     var qcmd = gateway_internal::copy_control_cmd_for_queue(cmd, q_id);
     defer state::zeroize_control_cmd(qcmd);

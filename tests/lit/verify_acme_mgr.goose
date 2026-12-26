@@ -5,7 +5,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -361,7 +363,7 @@ fn read_mock_http_request(conn: i64, out_req: MockHttpReq&) -> bool {
         let n = net::tcp_recv_slice(conn, rx[..], 5000);
         guard n > 0 else { return false; }
         raw.append(rx[..n]);
-        hdr_end = core::fast_find_crlfcrlf(raw[..]);
+        hdr_end = goose_core::fast_find_crlfcrlf(raw[..]);
     }
     let body_start = hdr_end + 4;
     let head_block = raw[..hdr_end];
@@ -451,9 +453,9 @@ fn extract_jwk_p256_pub(r: json::Reader&, out_pub: u8[65]&) {
     assert(json::peek(r) == '{');
     json::each_member(r) { k =>
         if k == "x" {
-            assert(core::read_json_string_into(r, x_b64));
+            assert(goose_core::read_json_string_into(r, x_b64));
         } else if k == "y" {
-            assert(core::read_json_string_into(r, y_b64));
+            assert(goose_core::read_json_string_into(r, y_b64));
         } else {
             json::skip(r);
         }
@@ -488,11 +490,11 @@ fn verify_jws_and_capture_acct(
     assert(json::peek(r) == '{');
     json::each_member(r) { k =>
         if k == "protected" {
-            assert(core::read_json_string_into(r, prot_b64));
+            assert(goose_core::read_json_string_into(r, prot_b64));
         } else if k == "payload" {
-            assert(core::read_json_string_into(r, pay_b64));
+            assert(goose_core::read_json_string_into(r, pay_b64));
         } else if k == "signature" {
-            assert(core::read_json_string_into(r, sig_b64));
+            assert(goose_core::read_json_string_into(r, sig_b64));
         } else {
             assert(false);
         }
@@ -511,14 +513,14 @@ fn verify_jws_and_capture_acct(
     assert(json::peek(pr) == '{');
     json::each_member(pr) { k =>
         if k == "alg" {
-            assert(core::read_json_string_into(pr, alg_v));
+            assert(goose_core::read_json_string_into(pr, alg_v));
         } else if k == "nonce" {
-            assert(core::read_json_string_into(pr, nonce_v));
+            assert(goose_core::read_json_string_into(pr, nonce_v));
         } else if k == "url" {
-            assert(core::read_json_string_into(pr, url_v));
+            assert(goose_core::read_json_string_into(pr, url_v));
         } else if k == "kid" {
             has_kid = true;
-            assert(core::read_json_string_into(pr, kid_v));
+            assert(goose_core::read_json_string_into(pr, kid_v));
         } else if k == "jwk" {
             has_jwk = true;
             var jwk_pub: u8[65] = [0; 65];
@@ -569,7 +571,7 @@ fn extract_p256_pub_from_csr_payload(payload_json: const u8[:], out_pub: u8[65]&
     assert(json::peek(r) == '{');
     json::each_member(r) { k =>
         if k == "csr" {
-            assert(core::read_json_string_into(r, csr_b64));
+            assert(goose_core::read_json_string_into(r, csr_b64));
         } else {
             json::skip(r);
         }
@@ -612,7 +614,7 @@ fn extract_identifier_value(r: json::Reader&, out_dom: u8[..255]&) {
     }
     json::each_member(r) { ik =>
         if ik == "value" {
-            let _ = core::read_json_string_into(r, out_dom);
+            let _ = goose_core::read_json_string_into(r, out_dom);
         } else {
             json::skip(r);
         }

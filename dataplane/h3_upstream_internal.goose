@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -68,7 +69,7 @@ fn handle_h3_stream_connect_failure(
         if select_slab_retry_target_common(
             w, snap, stream, peer_ip[..], RetryActiveSyncMode.SyncSnapshot, now_ns,
         ) {
-            stream.retry_count = core::add_sat_i64(stream.retry_count, 1) as u8;
+            stream.retry_count = goose_core::add_sat_i64(stream.retry_count, 1) as u8;
             dataplane_internal::emit_slot_telemetry(
                 w, fail_pool, fail_tgt, stream.req_start_ns, 0,
                 dataplane::TelemetryOutcomeFlag.PassiveFailure, live_after, now_ns,
@@ -283,7 +284,7 @@ fn copy_h3_up_head_chunk(
         utx.try_append(chunk[skip..end]) else {
         return skip, false;
     }
-    stream.up_head_sent_off = core::add_sat_i64(stream.up_head_sent_off, take);
+    stream.up_head_sent_off = goose_core::add_sat_i64(stream.up_head_sent_off, take);
     return 0, true;
 }
 
@@ -391,7 +392,7 @@ fn feed_one_h3_req_body_chunk(
         w, stream.req_body_head_slab, stream.req_body_tail_slab,
         stream.req_body_bytes_queued, take,
     );
-    stream.req_body_bytes_relayed = core::add_sat_i64(stream.req_body_bytes_relayed, take);
+    stream.req_body_bytes_relayed = goose_core::add_sat_i64(stream.req_body_bytes_relayed, take);
     moved = true;
     return 1;
 }

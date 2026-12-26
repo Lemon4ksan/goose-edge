@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .types;
@@ -235,10 +236,10 @@ fn eval_req_body_budget(
     let win_ms = snap.runtime.body_rate_window_ms;
     guard min_bps > 0 && win_ms > 0 && win_start_ns > 0 else { return 1; }
     let elapsed_ns = if now_ns >= win_start_ns { now_ns - win_start_ns } else { 0 };
-    let win_ns = core::mul_sat_u64(win_ms, 1000000);
+    let win_ns = goose_core::mul_sat_u64(win_ms, 1000000);
     guard elapsed_ns >= win_ns else { return 1; }
     let elapsed_ms = elapsed_ns / 1000000;
-    let req_bytes = core::mul_sat_u64(min_bps, elapsed_ms) / 1000;
+    let req_bytes = goose_core::mul_sat_u64(min_bps, elapsed_ms) / 1000;
     let got_bytes: u64 = if win_bytes > 0 { win_bytes as u64 } else { 0 };
     if got_bytes < req_bytes {
         return -1;

@@ -5,7 +5,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import edge from "../..";
 
 namespace client = wing_client;
@@ -104,7 +106,7 @@ fn is_valid_auto_edge_id(id: const u8[:]) -> bool {
     let hex_part, ok = id.strip_prefix("edge-");
     guard ok && hex_part.len == 12 else { return false; }
     for b in hex_part {
-        guard core::is_ascii_digit(b) || (b >= 'a' && b <= 'f') else { return false; }
+        guard goose_core::is_ascii_digit(b) || (b >= 'a' && b <= 'f') else { return false; }
     }
     return true;
 }
@@ -166,13 +168,13 @@ fn test_node_id_config_and_status() {
 
     var prom: u8[>..] = [];
     state::render_prometheus_metrics(st, 1010, prom);
-    assert(core::contains(prom[..], "# HELP edge_node_info"));
-    assert(core::contains(prom[..], "# TYPE edge_node_info gauge"));
+    assert(goose_core::contains(prom[..], "# HELP edge_node_info"));
+    assert(goose_core::contains(prom[..], "# TYPE edge_node_info gauge"));
     var expected_metric: u8[..128] = [];
     assert(expected_metric.try_append("edge_node_info{node_id=\""));
     assert(expected_metric.try_append(auto_id[..]));
     assert(expected_metric.try_append("\"} 1\n"));
-    assert(core::contains(prom[..], expected_metric[..]));
+    assert(goose_core::contains(prom[..], expected_metric[..]));
 
     // Reload omitting node_id must preserve existing auto-generated node_id
     var reload_cmd = state::ControlCmd { op: state::ControlOp.ReloadConfig, .. };

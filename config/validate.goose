@@ -4,7 +4,8 @@
 namespace config;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .validate_listeners_internal;
 import .validate_control_acme_internal;
@@ -38,9 +39,9 @@ fn parse_acme_domains_csv(raw: const u8[:], out_domains: u8[..255][..32]&) -> bo
     var committed = false;
     defer if !committed { out_domains.clear(); };
 
-    var tok = core::make_byte_tokenizer(raw, ',');
+    var tok = goose_core::make_byte_tokenizer(raw, ',');
     while true {
-        let part, has_next = core::token_next(tok);
+        let part, has_next = goose_core::token_next(tok);
         if !has_next { break; }
         let dom = part.trim_lws();
         guard dom.len > 0 && config_internal::is_valid_acme_domain(dom) else { return false; }
@@ -74,9 +75,9 @@ fn parse_acme_domains_csv_all(
         out_extra.clear();
     };
 
-    var tok = core::make_byte_tokenizer(raw, ',');
+    var tok = goose_core::make_byte_tokenizer(raw, ',');
     while true {
-        let part, has_next = core::token_next(tok);
+        let part, has_next = goose_core::token_next(tok);
         if !has_next { break; }
         let dom = part.trim_lws();
         guard dom.len > 0 && config_internal::is_valid_acme_domain(dom) else { return false; }

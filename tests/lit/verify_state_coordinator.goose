@@ -6,7 +6,9 @@
 import std;
 import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -96,9 +98,9 @@ fn status_json_has_pool_target(
 }
 
 fn prom_has_line(prom: const u8[:], needle: const u8[:], mode: PromMatchMode) -> bool {
-    var tok = core::make_byte_tokenizer(prom, '\n');
+    var tok = goose_core::make_byte_tokenizer(prom, '\n');
     while true {
-        let line_raw, ok = core::token_next(tok);
+        let line_raw, ok = goose_core::token_next(tok);
         guard ok else { return false; }
         let line = line_raw.trim_end_byte('\r');
         match mode {
@@ -106,7 +108,7 @@ fn prom_has_line(prom: const u8[:], needle: const u8[:], mode: PromMatchMode) ->
                 if line == needle { return true; }
             },
             Prefix => {
-                if core::starts_with(line, needle) { return true; }
+                if goose_core::starts_with(line, needle) { return true; }
             },
         }
     }
@@ -200,9 +202,9 @@ fn test_spsc_split_frame_interleave(ring: const core::SpscRing&, rx_tag: u32&, r
     let split_msg: const u8[:] = "split-payload-part1-part2!!";
     assert(split_msg.len == 27);
     let split_hdr: u64 = ((0xCAFE as u64) << 32) | (split_msg.len as u64);
-    let w0 = core::read_le_u64(split_msg, 0);
-    let w1 = core::read_le_u64(split_msg, 8);
-    let w2 = core::read_le_u64(split_msg, 16);
+    let w0 = goose_core::read_le_u64(split_msg, 0);
+    let w1 = goose_core::read_le_u64(split_msg, 8);
+    let w2 = goose_core::read_le_u64(split_msg, 16);
     var w3: u64 = 0;
     for b, i in split_msg[24..] {
         w3 |= (b as u64) << ((i as u64) * 8);
@@ -221,7 +223,7 @@ fn test_spsc_split_frame_interleave(ring: const core::SpscRing&, rx_tag: u32&, r
 
     let msg2: const u8[:] = "two-ring-spsc";
     let hdr2: u64         = ((0xD00D as u64) << 32) | (msg2.len as u64);
-    let u0 = core::read_le_u64(msg2, 0);
+    let u0 = goose_core::read_le_u64(msg2, 0);
     var u1: u64 = 0;
     for b, i in msg2[8..] {
         u1 |= (b as u64) << ((i as u64) * 8);
@@ -277,7 +279,7 @@ fn push_msg_words_range(
         let off = w * 8;
         var word: u64 = 0;
         if off + 8 <= msg.len {
-            word = core::read_le_u64(msg, off);
+            word = goose_core::read_le_u64(msg, off);
         } else {
             for b, j in msg[off..] {
                 word |= (b as u64) << ((j as u64) * 8);
@@ -502,7 +504,7 @@ fn test_control_mutations_and_metrics() {
     var metrics_cmd = state::ControlCmd { req_id: 102, op: state::ControlOp.GetMetrics, .. };
     assert(!state::apply_control_cmd(st, metrics_cmd, 0, 1010, reply));
     assert(reply.status_code == 200);
-    assert(core::starts_with(reply.content_type[..], "text/plain"));
+    assert(goose_core::starts_with(reply.content_type[..], "text/plain"));
 
     var prom: u8[>..] = [];
     state::render_prometheus_metrics(st, 1010, prom);
@@ -600,13 +602,13 @@ fn test_control_mutations_and_metrics() {
     assert(state::decode_runtime_snapshot(drain_wire[..], snap_rx));
     assert(snap_rx.is_draining);
     state::render_prometheus_metrics(st, 1011, prom);
-    assert(core::contains(prom[..], "edge_gateway_draining 1"));
+    assert(goose_core::contains(prom[..], "edge_gateway_draining 1"));
 
     global_drain.draining = false;
     assert(state::apply_control_cmd(st, global_drain, 0, 1011, reply));
     assert(reply.status_code == 200 && st.config_version == 9 && !st.is_draining);
     state::render_prometheus_metrics(st, 1011, prom);
-    assert(core::contains(prom[..], "edge_gateway_draining 0"));
+    assert(goose_core::contains(prom[..], "edge_gateway_draining 0"));
 
     // 6. SetWeight validation (1..1000) and rejection of 0 / 1001
     var w_cmd = state::ControlCmd {

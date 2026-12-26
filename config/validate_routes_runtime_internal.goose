@@ -4,7 +4,8 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .validate_core_internal;
 import .validate_pools_internal;
@@ -97,7 +98,7 @@ fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
         return false;
     }
     for b in rt.via_pseudonym[..] {
-        guard core::is_tchar(b) else { return false; }
+        guard goose_core::is_tchar(b) else { return false; }
     }
     for b in rt.log_path[..] {
         guard b >= 0x20 && b != 0x7F else { return false; }

@@ -4,7 +4,8 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .metrics_internal;
 
@@ -13,7 +14,7 @@ namespace core = wing_core;
 // Serializes the live coordinator state (`/_lb/status`) as RFC 8259 JSON into `out`.
 fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
-    let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
+    let uptime_sec = max(0, goose_core::sub_sat_i64(now_sec, st.started_at_sec));
     state_internal::append_json_kv_str(out, "{\"node_id\":", st.node_id[..]);
     state_internal::append_json_kv_u64(out, ",\"config_version\":", st.config_version);
     state_internal::append_json_kv_i64(out, ",\"uptime_sec\":", uptime_sec);
@@ -27,7 +28,7 @@ fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) 
 // Formats live gateway, pool, target, and certificate metrics in Prometheus text exposition 0.0.4 format.
 fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
-    let uptime_sec = max(0, core::sub_sat_i64(now_sec, st.started_at_sec));
+    let uptime_sec = max(0, goose_core::sub_sat_i64(now_sec, st.started_at_sec));
 
     out.append(
         "# HELP edge_node_info Static node identity label for this goose-edge instance.\n# TYPE edge_node_info gauge\nedge_node_info{node_id=\"",

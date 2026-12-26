@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -67,9 +68,9 @@ inline fn apply_poller_side_flags(
 fn clamp_deadline_poll_ms(deadline_ns: u64, now_ns: u64, min_ms: i64&) -> bool {
     if deadline_ns == 0 { return true; }
     if now_ns >= deadline_ns { return false; }
-    let rem_ns = core::sub_sat_u64(deadline_ns, now_ns);
-    let ceil_ns = core::add_sat_u64(rem_ns, 999999);
-    let rem_ms = core::mulhi_u64(ceil_ns, dataplane::NS_TO_MS_MULHI_RECIP) as i64;
+    let rem_ns = goose_core::sub_sat_u64(deadline_ns, now_ns);
+    let ceil_ns = goose_core::add_sat_u64(rem_ns, 999999);
+    let rem_ms = goose_core::mulhi_u64(ceil_ns, dataplane::NS_TO_MS_MULHI_RECIP) as i64;
     if rem_ms < min_ms { min_ms = rem_ms; }
     return true;
 }
@@ -78,7 +79,7 @@ fn calc_deadline_ns(now_ns: u64, timeout_ms: u64) -> u64 {
     if timeout_ms == 0 {
         return 0;
     }
-    return core::add_sat_u64(now_ns, core::mul_sat_u64(timeout_ms, 1000000));
+    return goose_core::add_sat_u64(now_ns, goose_core::mul_sat_u64(timeout_ms, 1000000));
 }
 
 fn default_pool_timeout_ms(kind: dataplane::PoolTimeoutKind) -> u64 {
@@ -124,7 +125,7 @@ fn calc_elapsed_rtt_us_clamped(start_ns: u64, now_ns: u64) -> u64 {
         return 0;
     }
     // Shift by 10 (1024 ns/unit) keeps telemetry RTT branch- and division-free.
-    return core::sub_sat_u64(now_ns, start_ns) >> 10;
+    return goose_core::sub_sat_u64(now_ns, start_ns) >> 10;
 }
 
 inline fn interest_to_epoll_flags(interest: core::PollInterest) -> u32 {
@@ -191,11 +192,11 @@ fn slot_client_rx_len(
     let spill = slot_head_64k_spill_len(w, slot);
     let ti = slot.tunnel_buf_idx as i64;
     if ti >= 0 && ti < w.tunnel_bufs.len {
-        return core::add_sat_i64(w.tunnel_bufs[ti].client_rx.len, spill);
+        return goose_core::add_sat_i64(w.tunnel_bufs[ti].client_rx.len, spill);
     }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
-        return core::add_sat_i64(w.h1_bufs[bi].client_rx.len, spill);
+        return goose_core::add_sat_i64(w.h1_bufs[bi].client_rx.len, spill);
     }
     if spill > 0 {
         return spill;
@@ -498,7 +499,7 @@ fn release_slot_target_active<S>(
     guard pi >= 0 && pi < dataplane::TARGET_INDEX_CAP else { return; };
     guard ti >= 0 && ti < dataplane::TARGET_INDEX_CAP else { return; };
     let cur = w.target_active_conns[pi][ti];
-    let nxt = max(0, core::sub_sat_i64(cur, 1)) as i32;
+    let nxt = max(0, goose_core::sub_sat_i64(cur, 1)) as i32;
     w.target_active_conns[pi][ti] = nxt;
     sync_pool_target_active_count(snap, p_idx, t_idx, nxt);
 }
@@ -746,11 +747,11 @@ fn emit_slot_telemetry(
             prev.target_idx == target_idx &&
             prev.config_version == w.last_snapshot_gen &&
             !prev.passive_failure {
-            prev.requests_delta = core::add_sat_u64(prev.requests_delta, req_delta);
-            prev.status_2xx_delta = core::add_sat_u64(prev.status_2xx_delta, s2);
-            prev.status_4xx_delta = core::add_sat_u64(prev.status_4xx_delta, s4);
-            prev.status_5xx_delta = core::add_sat_u64(prev.status_5xx_delta, s5);
-            prev.rate_limited_delta = core::add_sat_u64(prev.rate_limited_delta, rl);
+            prev.requests_delta = goose_core::add_sat_u64(prev.requests_delta, req_delta);
+            prev.status_2xx_delta = goose_core::add_sat_u64(prev.status_2xx_delta, s2);
+            prev.status_4xx_delta = goose_core::add_sat_u64(prev.status_4xx_delta, s4);
+            prev.status_5xx_delta = goose_core::add_sat_u64(prev.status_5xx_delta, s5);
+            prev.rate_limited_delta = goose_core::add_sat_u64(prev.rate_limited_delta, rl);
             prev.active_conns_snapshot = active_snap;
             if rtt_u32 > 0 { prev.last_rtt_us = rtt_u32; }
             return;
@@ -1024,7 +1025,7 @@ fn ip_table_inc(w: dataplane::WorkerRuntime&, ip: const u8[:], ip_hash: u64) -> 
         guard pos >= 0 && pos < w.ip_counts.len else { return 0; }
         let ent .= w.ip_counts[pos];
         if ent.state == 1 && ent.ip_hash == ip_hash && ent.ip[..] == ip {
-            ent.count = core::add_sat_i64(ent.count, 1) as i32;
+            ent.count = goose_core::add_sat_i64(ent.count, 1) as i32;
             return ent.count;
         }
         if ent.state == 2 && first_tomb < 0 {
@@ -1058,7 +1059,7 @@ fn ip_table_dec(w: dataplane::WorkerRuntime&, ip: const u8[:], ip_hash: u64) {
         let ent .= w.ip_counts[pos];
         if ent.state == 0 { return; }
         if ent.state == 1 && ent.ip_hash == ip_hash && ent.ip[..] == ip {
-            ent.count = max(0, core::sub_sat_i64(ent.count, 1)) as i32;
+            ent.count = max(0, goose_core::sub_sat_i64(ent.count, 1)) as i32;
             if ent.count == 0 {
                 ent.state = 2;
                 ent.ip.clear();
@@ -1158,7 +1159,7 @@ fn release_idle_conn_h1_buf_if_empty(w: dataplane::WorkerRuntime&, slot: datapla
 
 fn note_slot_completed_req_if_started(slot: dataplane::ConnSlot&) {
     if slot.req_start_ns > 0 {
-        slot.completed_reqs = core::add_sat_u64(slot.completed_reqs, 1) as u32;
+        slot.completed_reqs = goose_core::add_sat_u64(slot.completed_reqs, 1) as u32;
     }
 }
 
@@ -1281,11 +1282,11 @@ fn remap_slot_pool_target_indices<S>(
     if !is_tcp_stream && r_idx < 0 {
         slot.allow_retry_connect = false;
     }
-    slot.tried_target_mask = core::shl_sat_u64(1, t_idx as u32) as u16;
+    slot.tried_target_mask = goose_core::shl_sat_u64(1, t_idx as u32) as u16;
     if slot.counted_target_active && p_idx < dataplane::TARGET_INDEX_CAP &&
        t_idx < dataplane::TARGET_INDEX_CAP {
         w.target_active_conns[p_idx][t_idx] =
-            core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
+            goose_core::add_sat_i64(w.target_active_conns[p_idx][t_idx], 1) as i32;
     }
 }
 
@@ -1325,12 +1326,12 @@ fn alloc_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
         let slot .= w.conns[ii];
         reset_conn_slot_all(w, slot);
         slot.in_use = true;
-        w.active_conn_count = core::add_sat_i64(w.active_conn_count, 1) as i32;
+        w.active_conn_count = goose_core::add_sat_i64(w.active_conn_count, 1) as i32;
         return idx, true;
     }
     let idx = w.conns.len as i32;
     w.conns.push(dataplane::ConnSlot { in_use: true, .. });
-    w.active_conn_count = core::add_sat_i64(w.active_conn_count, 1) as i32;
+    w.active_conn_count = goose_core::add_sat_i64(w.active_conn_count, 1) as i32;
     return idx, true;
 }
 
@@ -1351,10 +1352,10 @@ fn worker_mem_pressure_level(w: const dataplane::WorkerRuntime&) -> i32 {
     guard w.cgroup_mem_max > 0 && w.cached_mem_current > 0 else { return 0; }
     let cur_u = w.cached_mem_current as u64;
     let max_u = w.cgroup_mem_max as u64;
-    if core::mul_sat_u64(cur_u, 100) >= core::mul_sat_u64(max_u, dataplane::WORKER_MEM_HARD_PCT as u64) {
+    if goose_core::mul_sat_u64(cur_u, 100) >= goose_core::mul_sat_u64(max_u, dataplane::WORKER_MEM_HARD_PCT as u64) {
         return 2;
     }
-    if core::mul_sat_u64(cur_u, 100) >= core::mul_sat_u64(max_u, dataplane::WORKER_MEM_SOFT_PCT as u64) {
+    if goose_core::mul_sat_u64(cur_u, 100) >= goose_core::mul_sat_u64(max_u, dataplane::WORKER_MEM_SOFT_PCT as u64) {
         return 1;
     }
     return 0;
@@ -1401,7 +1402,7 @@ inline fn calc_evict_score_bits(
     let ip_cnt = if ip_counted { ip_table_get_count(w, ip, ip_hash) } else { 1 };
     let ip_boost: i64 = if ip_cnt > 1 { min(ip_cnt as i64, 1024) << 36 } else { 0 };
     let ts = if last_active_ns > 0 { last_active_ns } else { accepted_ns };
-    let age_ms = min(core::sub_sat_u64(now_ns, ts) >> 20, 0x3FFFFFFF) as i64;
+    let age_ms = min(goose_core::sub_sat_u64(now_ns, ts) >> 20, 0x3FFFFFFF) as i64;
     return (tier << 48) + ip_boost + age_ms;
 }
 
@@ -1423,7 +1424,7 @@ fn score_evict_candidate(
          slot.stage == dataplane::ConnStage.SniPeek) {
             let ts = if slot.last_active_ns > 0 { slot.last_active_ns } else { slot.accepted_ns };
             // Defense(burst): avoid cannibalizing fresh handshakes/SNI peeks during per-IP bursts.
-            if core::sub_sat_u64(now_ns, ts) < 2000000000 {
+            if goose_core::sub_sat_u64(now_ns, ts) < 2000000000 {
                 return -1;
             }
         }
@@ -1471,7 +1472,7 @@ fn evict_one_idle_conn_slot(
         slot.client_fd = -1;
     }
     reset_conn_slot_all(w, slot);
-    w.active_conn_count = max(0, core::sub_sat_i64(w.active_conn_count, 1)) as i32;
+    w.active_conn_count = max(0, goose_core::sub_sat_i64(w.active_conn_count, 1)) as i32;
     w.free_slots.push(conn_idx);
 }
 
@@ -1496,7 +1497,7 @@ fn evict_one_idle_h3_conn_slot(
         l.needs_step = true;
     }
     conn = dataplane::H3ConnSlot { .. };
-    w.h3_active_conn_count = max(0, core::sub_sat_i64(w.h3_active_conn_count, 1)) as i32;
+    w.h3_active_conn_count = max(0, goose_core::sub_sat_i64(w.h3_active_conn_count, 1)) as i32;
     w.free_h3_conns.push(conn_idx);
 }
 
@@ -1610,7 +1611,7 @@ fn admit_worker_conn_capacity(
     now_ns:        u64,
     proxy_v2_peer: bool = false,
 ) -> bool {
-    w.accepts_since_mem_check = core::add_sat_i64(w.accepts_since_mem_check, 1) as i32;
+    w.accepts_since_mem_check = goose_core::add_sat_i64(w.accepts_since_mem_check, 1) as i32;
     refresh_worker_mem_usage(w, now_ns, false);
     let mem_lvl = worker_mem_pressure_level(w);
     if mem_lvl >= 2 {
@@ -1632,7 +1633,7 @@ fn admit_worker_conn_capacity(
     } else {
         dataplane::MAX_WORKER_CONN_SLOTS
     };
-    let total_active = core::add_sat_i64(w.active_conn_count, w.h3_active_conn_count);
+    let total_active = goose_core::add_sat_i64(w.active_conn_count, w.h3_active_conn_count);
     if total_active >= cap_limit {
         guard evict_best_idle_conn(w, now_ns, 0) else { return false; }
     }
@@ -1650,7 +1651,7 @@ fn release_aborted_accept_slot(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     }
     slot.client_fd = -1;
     reset_conn_slot_all(w, slot);
-    w.active_conn_count = max(0, core::sub_sat_i64(w.active_conn_count, 1)) as i32;
+    w.active_conn_count = max(0, goose_core::sub_sat_i64(w.active_conn_count, 1)) as i32;
     w.free_slots.push(conn_idx);
 }
 
@@ -1700,7 +1701,7 @@ fn close_conn_slot(
         slot.client_fd = -1;
     }
     reset_conn_slot_all(w, slot);
-    w.active_conn_count = max(0, core::sub_sat_i64(w.active_conn_count, 1)) as i32;
+    w.active_conn_count = max(0, goose_core::sub_sat_i64(w.active_conn_count, 1)) as i32;
     w.free_slots.push(conn_idx);
 }
 
@@ -1811,7 +1812,7 @@ fn check_pooled_upstream_alive(
     now_ns:  u64,
     scratch: u8[:],
 ) -> bool {
-    let age_ns = core::sub_sat_u64(now_ns, up.idle_since_ns);
+    let age_ns = goose_core::sub_sat_u64(now_ns, up.idle_since_ns);
     guard age_ns >= dataplane::WORKER_IDLE_UPSTREAM_PEEK_NS else { return true; }
     var peek_b: u8[1] = [0];
     let rc = net::tcp_recv_peek(up.fd, peek_b[..]);
@@ -2048,9 +2049,9 @@ fn record_pool_target_outlier_result(
     }
     let now_ms = calc_eff_now_ms(now_ns);
     guard pool_has_other_live_target(pool, ti, now_ms) else { return; }
-    st.consec_failures = core::add_sat_i64(st.consec_failures, 1) as i32;
+    st.consec_failures = goose_core::add_sat_i64(st.consec_failures, 1) as i32;
     guard st.consec_failures >= od.consecutive_5xx else { return; }
-    let new_until = core::add_sat_i64(now_ms, od.base_ejection_ms as! i64);
+    let new_until = goose_core::add_sat_i64(now_ms, od.base_ejection_ms as! i64);
     if st.ejected_until_ms > now_ms {
         st.ejected_until_ms = max(st.ejected_until_ms, new_until);
         pool.cluster.targets[ti].ejected_until_ms = st.ejected_until_ms;
@@ -2058,8 +2059,8 @@ fn record_pool_target_outlier_result(
         return;
     }
     let cur_ejected = count_active_pool_ejections(op, pool.cluster.targets.len, now_ms);
-    let rhs = core::mul_sat_u64(pool.cluster.targets.len as u64, od.max_ejection_percent as u64);
-    guard core::mul_sat_u64((cur_ejected + 1) as u64, 100) <= rhs else { return; }
+    let rhs = goose_core::mul_sat_u64(pool.cluster.targets.len as u64, od.max_ejection_percent as u64);
+    guard goose_core::mul_sat_u64((cur_ejected + 1) as u64, 100) <= rhs else { return; }
     st.ejected_until_ms = new_until;
     st.consec_failures = 0;
     pool.cluster.targets[ti].ejected_until_ms = new_until;
@@ -2090,7 +2091,7 @@ fn record_upstream_passive_failure(
         proxy::record_upstream_failure(pool.cluster, target_idx);
         if !pool.health_check.enabled && prev_healthy &&
             ti < pool.cluster.targets.len && !pool.cluster.targets[ti].is_healthy {
-            pool.cluster.targets[ti].ejected_until_ms = core::add_sat_i64(now_ms, 10000);
+            pool.cluster.targets[ti].ejected_until_ms = goose_core::add_sat_i64(now_ms, 10000);
         }
     }
     record_pool_target_outlier_result(w, snap, pool_idx, target_idx, true, now_ns);
@@ -2145,8 +2146,8 @@ fn retry_budget_try_consume(
         }
     }
     let min_ok = total_retries < rb_cfg.min_concurrency;
-    let pct_ok = core::mul_sat_u64((total_retries + 1) as u64, 100) <=
-        core::mul_sat_u64(total_reqs as u64, rb_cfg.max_retry_percent as u64);
+    let pct_ok = goose_core::mul_sat_u64((total_retries + 1) as u64, 100) <=
+        goose_core::mul_sat_u64(total_reqs as u64, rb_cfg.max_retry_percent as u64);
     guard min_ok || pct_ok else { return false; }
     let b_idx = cur_slot % dataplane::RETRY_BUDGET_BUCKETS;
     let cur_b .= rb.buckets[b_idx];

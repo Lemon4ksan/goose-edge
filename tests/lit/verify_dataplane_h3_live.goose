@@ -5,7 +5,9 @@
 
 import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
 
@@ -505,11 +507,11 @@ fn inspect_req_headers_meta(
     out_chunked = false;
     out_big_len = 0;
     var off: i64 = 0;
-    let first_line = core::find(head, "\r\n");
+    let first_line = goose_core::find(head, "\r\n");
     guard first_line >= 0 else { return; }
     off = first_line + 2;
     while off < head.len {
-        let rel = core::find(head[off..], "\r\n");
+        let rel = goose_core::find(head[off..], "\r\n");
         let end = if rel >= 0 { off + rel } else { head.len };
         let line = head[off..end];
         let name, val, ok = line.split_once_byte(':');
@@ -547,7 +549,7 @@ fn queue_mock_big_resp_headers(c: MockUpstreamConn&) {
 }
 
 fn step_mock_read_head(srv: MockUpstreamServer&, c: MockUpstreamConn&) {
-    let hdr_end = core::fast_find_crlfcrlf(c.rx[..]);
+    let hdr_end = goose_core::fast_find_crlfcrlf(c.rx[..]);
     guard hdr_end >= 0 else { return; }
     let body_off = hdr_end + 4;
     let head = c.rx[..hdr_end];
@@ -698,7 +700,7 @@ fn step_mock_cl_body(c: MockUpstreamConn&) {
 
 fn step_mock_chunked_body(c: MockUpstreamConn&) {
     while c.chunk_cursor < c.rx.len {
-        let crlf = core::find(c.rx[c.chunk_cursor..], "\r\n");
+        let crlf = goose_core::find(c.rx[c.chunk_cursor..], "\r\n");
         guard crlf >= 0 else { return; }
         let hex_slice = c.rx[c.chunk_cursor..(c.chunk_cursor + crlf)];
         let chunk_len_u64, ok_hex = hex_slice.parse_u64_hex();
@@ -950,7 +952,7 @@ fn mock_tls_read_head(fd: i64, ep: tls::TlsEndpoint&, rx_app: u8[..16384]&) -> b
         let an, _ = tls::tls_endpoint_read_app(ep, pbuf[..]);
         if an > 0 {
             assert(rx_app.try_append(pbuf[..an]));
-            if core::fast_find_crlfcrlf(rx_app[..]) >= 0 { return true; }
+            if goose_core::fast_find_crlfcrlf(rx_app[..]) >= 0 { return true; }
         } else if rn <= 0 {
             core::sleep(core::millis(1));
         }
@@ -1461,7 +1463,7 @@ fn cli_handle_h3_data_frame(s: TestH3CliStream&, pay: const u8[:]) {
         }
     }
     s.body_len += pay.len;
-    let avail = core::sub_sat_i64(s.body.cap, s.body.len);
+    let avail = goose_core::sub_sat_i64(s.body.cap, s.body.len);
     let take = min(pay.len, avail);
     if take > 0 {
         assert(s.body.try_append(pay[..take]));
@@ -1854,7 +1856,7 @@ fn verify_concurrent_tcp_tls_get(port: u16, ca_der: const u8[:]) {
         if n <= 0 { break; }
         assert(rx.try_append(chunk[..n]));
     }
-    assert(core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && core::contains(rx[..], "alpha"));
+    assert(goose_core::starts_with(rx[..], "HTTP/1.1 200 OK\r\n") && goose_core::contains(rx[..], "alpha"));
 }
 
 // ---- Snapshot & SPSC Helpers ---------------------------------------------
@@ -1880,11 +1882,11 @@ fn init_h3_coordinator(
     cfg_json.append("{\"listeners\":[");
     if dummy_port > 0 {
         cfg_json.append("{\"name\":\"dummy-http\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-        core::format_u64_dec(dummy_port, cfg_json);
+        goose_core::format_u64_dec(dummy_port, cfg_json);
         cfg_json.append(",\"protocol\":\"http\",\"enable_h3\":false},");
     }
     cfg_json.append("{\"name\":\"https-h3-public\",\"bind_host\":\"::\",\"bind_port\":");
-    core::format_u64_dec(fe_port, cfg_json);
+    goose_core::format_u64_dec(fe_port, cfg_json);
     cfg_json.append(",\"protocol\":\"https\",\"enable_h2\":true,\"enable_h3\":");
     cfg_json.append(if enable_h3 { "true" } else { "false" });
     cfg_json.append(",\"tls\":{\"cert_file\":\"");
@@ -1896,29 +1898,29 @@ fn init_h3_coordinator(
     cfg_json.append("\"pools\":[{\"name\":\"up-pool\",\"max_fails\":3,\"max_conns_per_target\":64,");
     cfg_json.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":15000},");
     cfg_json.append("\"targets\":[{\"id\":\"up-1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"weight\":1},{\"id\":\"up-backup\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"weight\":0}]},");
     cfg_json.append("{\"name\":\"tls-retry-pool\",\"max_fails\":5,\"max_conns_per_target\":64,");
     cfg_json.append("\"timeouts\":{\"connect_ms\":1500,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":15000},");
     cfg_json.append("\"targets\":[{\"id\":\"bad-0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(bad_port, cfg_json);
+    goose_core::format_u64_dec(bad_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"a.example.test\"},");
     cfg_json.append("{\"id\":\"tls-1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(tls_up_port, cfg_json);
+    goose_core::format_u64_dec(tls_up_port, cfg_json);
     cfg_json.append(",\"use_tls\":true,\"sni_host\":\"a.example.test\"}]},");
     cfg_json.append("{\"name\":\"rst-prime-pool\",\"max_fails\":3,\"max_conns_per_target\":64,");
     cfg_json.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":15000},");
     cfg_json.append("\"targets\":[{\"id\":\"rst-p0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(rst_port, cfg_json);
+    goose_core::format_u64_dec(rst_port, cfg_json);
     cfg_json.append(",\"weight\":1}]},");
     cfg_json.append("{\"name\":\"rst-failover-pool\",\"max_fails\":5,\"max_conns_per_target\":64,");
     cfg_json.append("\"timeouts\":{\"connect_ms\":2000,\"read_ms\":5000,\"write_ms\":5000,\"idle_ms\":15000},");
     cfg_json.append("\"targets\":[{\"id\":\"rst-0\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(rst_port, cfg_json);
+    goose_core::format_u64_dec(rst_port, cfg_json);
     cfg_json.append(",\"weight\":1},{\"id\":\"rst-1\",\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"weight\":1}]}],");
     cfg_json.append("\"routes\":[{\"name\":\"tls-r\",\"path_prefix\":\"/tls-retry\",\"pool\":\"tls-retry-pool\",");
     cfg_json.append("\"retry_idempotent_on_connect_fail\":1},");
@@ -2215,18 +2217,18 @@ fn write_h3_mw_config(
 ) {
     var cfg_json: u8[>..] = [];
     cfg_json.append("{\"listeners\":[{\"name\":\"h3-mw\",\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(mw_port, cfg_json);
+    goose_core::format_u64_dec(mw_port, cfg_json);
     cfg_json.append(",\"protocol\":\"https\",\"enable_h2\":true,\"enable_h3\":true,\"tls\":{");
     cfg_json.append("\"cert_file\":\"");
     cfg_json.append(cert_path);
     cfg_json.append("\",\"key_file\":\"");
     cfg_json.append(key_path);
     cfg_json.append("\"}}],\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":");
-    core::format_u64_dec(ctrl_port, cfg_json);
+    goose_core::format_u64_dec(ctrl_port, cfg_json);
     cfg_json.append(",\"bearer_token\":\"0123456789abcdef\"},\"pools\":[{\"name\":\"up-pool\",");
     cfg_json.append("\"health_check\":{\"enabled\":false},\"targets\":[{\"id\":\"up-1\",");
     cfg_json.append("\"host\":\"127.0.0.1\",\"port\":");
-    core::format_u64_dec(up_port, cfg_json);
+    goose_core::format_u64_dec(up_port, cfg_json);
     cfg_json.append(",\"weight\":1}]}],\"routes\":[{\"name\":\"mw\",\"host\":\"*\",");
     cfg_json.append("\"path_prefix\":\"/\",\"pool\":\"up-pool\"}],");
     cfg_json.append("\"runtime\":{\"workers\":2,\"max_conns_per_worker\":64,\"drain_timeout_sec\":2}}");
@@ -2518,7 +2520,7 @@ fn finish_h3_multiplex_streams(
     pump_clients_until(ca, cb, s4_idx, 0);
     pump_clients_until(ca, cb, s8_idx, 0);
     assert(ca.streams[s0_idx].status == 200 && ca.streams[s0_idx].body[..] == "alpha");
-    assert(core::contains(ca.streams[s0_idx].alt_svc[..], "h3=\":"));
+    assert(goose_core::contains(ca.streams[s0_idx].alt_svc[..], "h3=\":"));
     assert(ca.streams[s4_idx].status == 200 && ca.streams[s4_idx].body[..] == "ok:66560");
     assert(ca.streams[s8_idx].body[..] == "data: tick-1\n\ndata: tick-2\n\n");
     let telem_max_act = query_worker_i64(w_stop_tx, w_live_tx, H3_TAG_TELEM);

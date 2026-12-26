@@ -4,7 +4,8 @@
 namespace gateway_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import control.control;
@@ -409,8 +410,8 @@ fn graceful_drain_gateway(
 ) {
     stop_and_close_acceptors(gw);
     st.is_draining = true;
-    st.config_version = core::add_sat_u64(st.config_version, 1);
-    st.health_version = core::add_sat_u64(st.health_version, 1);
+    st.config_version = goose_core::add_sat_u64(st.config_version, 1);
+    st.health_version = goose_core::add_sat_u64(st.health_version, 1);
     if broadcast_snapshot_to_workers(st, snap, gw) {
         need_snap_retry = false;
     } else {

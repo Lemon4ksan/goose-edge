@@ -5,7 +5,8 @@ namespace acme_mgr_internal;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 
 namespace core = wing_core;
 namespace tls = wing_tls;
@@ -215,7 +216,7 @@ fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
         stem.clear();
         return stem, false;
     }
-    core::make_ascii_lowercase(stem[..]);
+    goose_core::make_ascii_lowercase(stem[..]);
     return stem, true;
 }
 
@@ -314,7 +315,7 @@ fn validate_cert_and_key_pair(cert_pem: const u8[:], key_pem: const u8[:]) -> bo
 inline fn is_valid_http01_key_auth(key_auth: const u8[:]) -> bool {
     guard key_auth.len >= 1 && key_auth.len <= MAX_CHALLENGE_KEY_AUTH_LEN else { return false; }
     for b in key_auth {
-        guard core::is_ascii_printable(b) else { return false; }
+        guard goose_core::is_ascii_printable(b) else { return false; }
     }
     return true;
 }
@@ -322,7 +323,7 @@ inline fn is_valid_http01_key_auth(key_auth: const u8[:]) -> bool {
 inline fn is_valid_acme_leader_node_id(node_id: const u8[:]) -> bool {
     guard node_id.len >= 1 && node_id.len <= MAX_LEADER_NODE_ID_LEN else { return false; }
     for b in node_id {
-        guard core::is_ascii_vchar(b) else { return false; }
+        guard goose_core::is_ascii_vchar(b) else { return false; }
     }
     return true;
 }

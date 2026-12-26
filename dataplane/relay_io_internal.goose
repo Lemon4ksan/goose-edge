@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 import .runtime_types;
 
@@ -81,7 +82,7 @@ fn drain_relay_to_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnS
         }
     };
     if added > 0 {
-        slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, added as u64);
+        slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, added as u64);
     }
     return ok;
 }

@@ -4,7 +4,9 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .types;
@@ -69,7 +71,7 @@ fn unpack_and_parse_slab_up_head(
 ) -> bool {
     out_uri.clear();
     unpack_h2_slab_chain(w, head_slab, raw);
-    let crlf = core::find_crlf(raw[..]);
+    let crlf = goose_core::find_crlf(raw[..]);
     guard crlf > 0 && crlf <= raw.len else { return false; }
     let method, after_m, ok_m = raw[..crlf].split_once_byte(' ');
     let uri, _, ok_u = after_m.split_once_byte(' ');
@@ -141,7 +143,7 @@ fn emit_stream_access_log_common<S>(
 ) {
     guard !stream.access_logged else { return; }
     stream.access_logged = true;
-    let total_bytes = core::add_sat_u64(stream.bytes_sent, extra_bytes);
+    let total_bytes = goose_core::add_sat_u64(stream.bytes_sent, extra_bytes);
     let l_name = dataplane_internal::resolve_listener_name(snap, stream.listener_idx, listener_name);
     dataplane_internal::emit_access_log(
         w, snap, proto, l_name, client_ip,
@@ -192,7 +194,7 @@ fn init_stream_common_metadata<S>(
     stream.disable_buffering = dec.disable_buffering;
     stream.allow_retry_connect = dec.allow_retry_connect;
     stream.max_retries = route.retry_idempotent_on_connect_fail;
-    stream.tried_target_mask = core::shl_sat_u64(1, dec.target_idx as u32) as u16;
+    stream.tried_target_mask = goose_core::shl_sat_u64(1, dec.target_idx as u32) as u16;
     stream.max_body_bytes = route.max_body_bytes;
     stream.req_start_ns = now_ns;
     stream.deadline_ns = dataplane_internal::calc_deadline_ns(
@@ -297,9 +299,9 @@ fn select_slab_retry_target_common<S>(
     let tid .= pool_dst.target_ids[ni];
     let _ = stream.target_id.try_set(tid[..]);
     stream.counted_target_active = true;
-    stream.tried_target_mask |= core::shl_sat_u64(1, new_idx as u32) as u16;
+    stream.tried_target_mask |= goose_core::shl_sat_u64(1, new_idx as u32) as u16;
     if pi < dataplane::TARGET_INDEX_CAP && ni < dataplane::TARGET_INDEX_CAP {
-        let nxt = core::add_sat_i64(w.target_active_conns[pi][ni], 1) as i32;
+        let nxt = goose_core::add_sat_i64(w.target_active_conns[pi][ni], 1) as i32;
         w.target_active_conns[pi][ni] = nxt;
         if sync_mode == RetryActiveSyncMode.SyncSnapshot {
             dataplane_internal::sync_pool_target_active_count(snap, stream.pool_idx, new_idx, nxt);
@@ -627,18 +629,18 @@ fn parse_proxy_v2_ipv4_addrs(
     out:     dataplane::ProxyV2Header&,
 ) -> i64, bool {
     guard payload.len >= PROXY_V2_IPV4_ADDR_LEN else { return 0, false; }
-    var src = core::IpAddr { family: core::IpFamily.V4, .. };
-    var dst = core::IpAddr { family: core::IpFamily.V4, .. };
+    var src = url::IpAddr { family: url::IpFamily.V4, .. };
+    var dst = url::IpAddr { family: url::IpFamily.V4, .. };
     for i in 4 {
         src.bytes[i] = payload[i];
         dst.bytes[i] = payload[4 + i];
     }
-    guard core::format_ip_addr(src, out.src_ip) &&
-        core::format_ip_addr(dst, out.dst_ip) else {
+    guard url::format_ip_addr(src, out.src_ip) &&
+        url::format_ip_addr(dst, out.dst_ip) else {
         return 0, false;
     }
-    out.src_port = core::read_be_u16(payload, 8);
-    out.dst_port = core::read_be_u16(payload, 10);
+    out.src_port = goose_core::read_be_u16(payload, 8);
+    out.dst_port = goose_core::read_be_u16(payload, 10);
     out.has_addr = true;
     return PROXY_V2_IPV4_ADDR_LEN, true;
 }
@@ -652,18 +654,18 @@ fn parse_proxy_v2_ipv6_addrs(
     out:     dataplane::ProxyV2Header&,
 ) -> i64, bool {
     guard payload.len >= PROXY_V2_IPV6_ADDR_LEN else { return 0, false; }
-    var src = core::IpAddr { family: core::IpFamily.V6, .. };
-    var dst = core::IpAddr { family: core::IpFamily.V6, .. };
+    var src = url::IpAddr { family: url::IpFamily.V6, .. };
+    var dst = url::IpAddr { family: url::IpFamily.V6, .. };
     for i in 16 {
         src.bytes[i] = payload[i];
         dst.bytes[i] = payload[16 + i];
     }
-    guard core::format_ip_addr(src, out.src_ip) &&
-        core::format_ip_addr(dst, out.dst_ip) else {
+    guard url::format_ip_addr(src, out.src_ip) &&
+        url::format_ip_addr(dst, out.dst_ip) else {
         return 0, false;
     }
-    out.src_port = core::read_be_u16(payload, 32);
-    out.dst_port = core::read_be_u16(payload, 34);
+    out.src_port = goose_core::read_be_u16(payload, 32);
+    out.dst_port = goose_core::read_be_u16(payload, 34);
     out.has_addr = true;
     return PROXY_V2_IPV6_ADDR_LEN, true;
 }
@@ -722,14 +724,14 @@ fn locate_client_hello_extensions_reasm(
     guard raw.len >= TLS_RECORD_HDR_LEN else { return raw[..0], false, true; }
     let ok_hdr = raw[0] == TLS_CONTENT_HANDSHAKE && raw[1] == 0x03 && raw[2] <= 0x04;
     guard ok_hdr else { return raw[..0], false, false; }
-    let first_len = core::read_be_u16(raw, 3) as i64;
+    let first_len = goose_core::read_be_u16(raw, 3) as i64;
     guard first_len >= 1 && first_len <= TLS_MAX_PLAINTEXT_REC else { return raw[..0], false, false; }
     if raw.len > TLS_RECORD_HDR_LEN && raw[TLS_RECORD_HDR_LEN] != TLS_HANDSHAKE_CH {
         return raw[..0], false, false;
     }
     if raw.len < TLS_RECORD_HDR_LEN + first_len { return raw[..0], false, true; }
     if first_len >= 4 {
-        let hs_len = core::read_be_u24(raw, TLS_RECORD_HDR_LEN + 1) as i64;
+        let hs_len = goose_core::read_be_u24(raw, TLS_RECORD_HDR_LEN + 1) as i64;
         guard hs_len >= 4 && 4 + hs_len <= reasm.len else { return raw[..0], false, false; }
         if 4 + hs_len <= first_len {
             let msg = raw[TLS_RECORD_HDR_LEN..(TLS_RECORD_HDR_LEN + first_len)];
@@ -748,7 +750,7 @@ fn locate_client_hello_extensions_reasm(
         guard rem.len >= TLS_RECORD_HDR_LEN else { return raw[..0], false, true; }
         let ok_rec = rem[0] == TLS_CONTENT_HANDSHAKE && rem[1] == 0x03 && rem[2] <= 0x04;
         guard ok_rec else { return raw[..0], false, false; }
-        let rec_len = core::read_be_u16(rem, 3) as i64;
+        let rec_len = goose_core::read_be_u16(rem, 3) as i64;
         guard rec_len >= 1 && rec_len <= TLS_MAX_PLAINTEXT_REC else { return raw[..0], false, false; }
         let rec_end = TLS_RECORD_HDR_LEN + rec_len;
         guard rec_end <= rem.len else { return raw[..0], false, true; }
@@ -767,7 +769,7 @@ fn locate_client_hello_extensions_reasm(
         acc = acc_end;
         if target < 0 && acc >= 4 {
             guard reasm.len >= 4 && reasm[0] == TLS_HANDSHAKE_CH else { return raw[..0], false, false; }
-            let hs_len = core::read_be_u24(reasm, 1) as i64;
+            let hs_len = goose_core::read_be_u24(reasm, 1) as i64;
             target = 4 + hs_len;
             guard hs_len >= 4 && target <= reasm.len else { return raw[..0], false, false; }
         }
@@ -791,7 +793,7 @@ fn locate_client_hello_extensions(raw: const u8[:]) -> const u8[:], bool, bool {
     guard raw[0] == TLS_CONTENT_HANDSHAKE && raw[1] == 0x03 && raw[2] <= 0x04 else {
         return raw[..0], false, false;
     }
-    let rec_len = core::read_be_u16(raw, 3) as i64;
+    let rec_len = goose_core::read_be_u16(raw, 3) as i64;
     guard rec_len >= 4 && rec_len <= TLS_MAX_PLAINTEXT_REC else {
         return raw[..0], false, false;
     }

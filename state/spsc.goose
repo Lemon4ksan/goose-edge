@@ -4,7 +4,8 @@
 namespace state;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 
 namespace core = wing_core;
@@ -23,7 +24,7 @@ inline fn pack_tail_word_le(tail: const u8[:]) -> u64 {
 
 inline fn unpack_word_le(word: u64, take: i64, out: u8[>..]&) {
     if take == 8 {
-        core::write_le_u64(out, word);
+        goose_core::write_le_u64(out, word);
         return;
     }
     for i in take {
@@ -299,7 +300,7 @@ fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8
 
     let full_words = payload.len >> 3;
     for wi in full_words {
-        let word = core::read_le_u64(payload, wi << 3);
+        let word = goose_core::read_le_u64(payload, wi << 3);
         guard core::spsc_push(ring, word) else { return false; }
     }
     let off = full_words << 3;

@@ -4,7 +4,8 @@
 namespace control;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 import .handler_parse_internal;
@@ -78,7 +79,7 @@ fn dispatch_parsed_control_slot<Exec>(
     let slot .= mux.slots[slot_idx];
     slot.wire_tx_off = 0;
     slot.stage = control_internal::ControlConnStage.WriteResponse;
-    slot.deadline_ms = core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
+    slot.deadline_ms = goose_core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
 }
 
 fn enter_control_parse_error(
@@ -96,7 +97,7 @@ fn enter_control_parse_error(
     let slot .= mux.slots[slot_idx];
     slot.wire_tx_off = 0;
     slot.stage = control_internal::ControlConnStage.WriteResponse;
-    slot.deadline_ms = core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
+    slot.deadline_ms = goose_core::add_sat_i64(now_ms, control_internal::CONTROL_RECV_TIMEOUT_MS);
 }
 
 fn step_control_read_request<Exec>(

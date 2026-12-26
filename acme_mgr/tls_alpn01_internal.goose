@@ -5,7 +5,8 @@ namespace acme_mgr_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .storage_internal;
 import .tls_alpn01;
@@ -79,13 +80,13 @@ inline fn parse_single_tls_alpn01_challenge(
     var ok_all = true;
     json::each_member(r) { key =>
         if key == "type" {
-            ok_all = ok_all && core::read_json_string_into(r, ctype);
+            ok_all = ok_all && goose_core::read_json_string_into(r, ctype);
         } else if key == "url" {
-            ok_all = ok_all && core::read_json_string_into(r, url);
+            ok_all = ok_all && goose_core::read_json_string_into(r, url);
         } else if key == "token" {
-            ok_all = ok_all && core::read_json_string_into(r, tok);
+            ok_all = ok_all && goose_core::read_json_string_into(r, tok);
         } else if key == "status" {
-            ok_all = ok_all && core::read_json_string_into(r, st_buf);
+            ok_all = ok_all && goose_core::read_json_string_into(r, st_buf);
         } else {
             json::skip(r);
         }
@@ -126,7 +127,7 @@ fn parse_acme_authz_tls_alpn01(
     json::each_member(r) { key =>
         if key == "status" {
             var sb: u8[..24] = [];
-            if core::read_json_string_into(r, sb) {
+            if goose_core::read_json_string_into(r, sb) {
                 out_ch.authz_status = parse_acme_authz_status_str(sb[..]);
             } else {
                 had_err = true;
@@ -153,7 +154,7 @@ fn parse_acme_authz_tls_alpn01(
 fn build_single_domain_order_json(dom: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
     out.append("{\"identifiers\":[{\"type\":\"dns\",\"value\":");
-    core::format_json_string(out, dom);
+    goose_core::format_json_string(out, dom);
     out.append("}]}");
     return true;
 }
@@ -178,7 +179,7 @@ fn poll_alpn01_order(
         guard pollable else { return false; }
         if idx > 0 && cfg.poll_interval_ms > 0 {
             core::sleep(core::Duration {
-                nanos: core::mul_sat_i64(cfg.poll_interval_ms, core::MILLISECOND),
+                nanos: goose_core::mul_sat_i64(cfg.poll_interval_ms, core::MILLISECOND),
             });
         }
         guard client::acme_post_jws(
@@ -209,7 +210,7 @@ fn finalize_and_download_alpn01_cert(
     var csr_b64: u8[>..] = [];
     core::base64url_encode(csr_der, csr_b64);
     var fin_payload: u8[>..] = "{\"csr\":";
-    core::format_json_string(fin_payload, csr_b64[..]);
+    goose_core::format_json_string(fin_payload, csr_b64[..]);
     fin_payload.push('}');
 
     var resp = http::Response { .. };
@@ -234,7 +235,7 @@ fn finalize_and_download_alpn01_cert(
         client::AcmeAuthMode.Kid, client::AcmeAcceptKind.PemChain, resp,
     ) && resp.status_code == rfc::STATUS_OK &&
         resp.body.len > 0 && resp.body.len <= ALPN01_MAX_PEM_CERT_BYTES &&
-        core::contains(resp.body[..], "BEGIN CERTIFICATE") else {
+        goose_core::contains(resp.body[..], "BEGIN CERTIFICATE") else {
         return false;
     }
     out_fullchain_pem.append(resp.body[..]);

@@ -4,7 +4,8 @@
 namespace state_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .types;
 
@@ -90,7 +91,7 @@ inline fn read_str_u8_into<B>(c: core::ByteCursor&, dst: B&) -> bool {
 inline fn read_str_u16_into<B>(c: core::ByteCursor&, dst: B&) -> bool {
     let buf = c.buf;
     guard buf.len >= 2 else { return false; }
-    let end = 2 + (core::read_be_u16(buf, 0) as i64);
+    let end = 2 + (goose_core::read_be_u16(buf, 0) as i64);
     guard end >= 2 && end <= buf.len else { return false; }
     let val = buf[2..end];
     let rest = buf[end..];
@@ -166,7 +167,7 @@ inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::Listener
 inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
     guard put_str_u8(out, l.name[..]) && put_str_u8(out, l.bind_host[..]) else { return false; }
     var h: u8[4] = [0; 4];
-    core::write_be_u16_at(h[..], 0, l.bind_port);
+    goose_core::write_be_u16_at(h[..], 0, l.bind_port);
     h[2] = enum_to_wire(l.protocol);
     h[3] = if l.redirect_to_https { 1 } else { 0 };
     out.append(h[..]);
@@ -198,17 +199,17 @@ inline fn encode_snapshot_target(
 ) -> bool {
     guard put_str_u8(out, tid) && put_str_u8(out, tgt.host[..]) else { return false; }
     var h: u8[33] = [0; 33];
-    core::write_be_u16_at(h[..], 0, tgt.port);
-    core::write_be_u16_at(h[..], 2, tgt.weight);
+    goose_core::write_be_u16_at(h[..], 0, tgt.port);
+    goose_core::write_be_u16_at(h[..], 2, tgt.weight);
     h[4] = if tgt.is_healthy { 1 } else { 0 };
     h[5] = enum_to_wire(tgt.health_state);
     h[6] = if tgt.draining { 1 } else { 0 };
-    core::write_be_u32_at(h[..], 7, tgt.fails as! u32);
-    core::write_be_u32_at(h[..], 11, tgt.successes as! u32);
-    core::write_be_u32_at(h[..], 15, tgt.healthy_threshold as! u32);
-    core::write_be_u32_at(h[..], 19, tgt.unhealthy_threshold as! u32);
+    goose_core::write_be_u32_at(h[..], 7, tgt.fails as! u32);
+    goose_core::write_be_u32_at(h[..], 11, tgt.successes as! u32);
+    goose_core::write_be_u32_at(h[..], 15, tgt.healthy_threshold as! u32);
+    goose_core::write_be_u32_at(h[..], 19, tgt.unhealthy_threshold as! u32);
     h[23] = if tgt.has_explicit_thresholds { 1 } else { 0 };
-    core::write_be_u64_at(h[..], 24, tgt.ejected_until_ms as! u64);
+    goose_core::write_be_u64_at(h[..], 24, tgt.ejected_until_ms as! u64);
     h[32] = if tgt.use_tls { 1 } else { 0 };
     out.append(h[..]);
     return put_str_u8(out, tgt.sni_host[..]);
@@ -221,15 +222,15 @@ inline fn encode_snapshot_pool(out: u8[>..]&, p: const state::SnapshotPool&) -> 
     guard put_str_u8(out, p.hash_key.param[..]) else { return false; }
 
     var h1: u8[55] = [0; 55];
-    core::write_be_u32_at(h1[..], 0, p.cluster.max_fails as! u32);
-    core::write_be_u32_at(h1[..], 4, p.max_conns_per_target as! u32);
+    goose_core::write_be_u32_at(h1[..], 0, p.cluster.max_fails as! u32);
+    goose_core::write_be_u32_at(h1[..], 4, p.max_conns_per_target as! u32);
     h1[8] = if p.cluster.circuit_open { 1 } else { 0 };
-    core::write_be_u32_at(h1[..], 9, p.cluster.rr_index as! u32);
-    core::write_be_u64_at(h1[..], 13, p.cluster.rng_state);
-    core::write_be_u64_at(h1[..], 21, p.timeouts.connect_ms);
-    core::write_be_u64_at(h1[..], 29, p.timeouts.read_ms);
-    core::write_be_u64_at(h1[..], 37, p.timeouts.write_ms);
-    core::write_be_u64_at(h1[..], 45, p.timeouts.idle_ms);
+    goose_core::write_be_u32_at(h1[..], 9, p.cluster.rr_index as! u32);
+    goose_core::write_be_u64_at(h1[..], 13, p.cluster.rng_state);
+    goose_core::write_be_u64_at(h1[..], 21, p.timeouts.connect_ms);
+    goose_core::write_be_u64_at(h1[..], 29, p.timeouts.read_ms);
+    goose_core::write_be_u64_at(h1[..], 37, p.timeouts.write_ms);
+    goose_core::write_be_u64_at(h1[..], 45, p.timeouts.idle_ms);
     h1[53] = if p.health_check.enabled { 1 } else { 0 };
     h1[54] = if p.health_check.mode == config::HealthCheckMode.Tcp { 1 } else { 0 };
     out.append(h1[..]);
@@ -237,23 +238,23 @@ inline fn encode_snapshot_pool(out: u8[>..]&, p: const state::SnapshotPool&) -> 
 
     let t_count = min(p.cluster.targets.len, p.target_ids.len);
     var h2: u8[28] = [0; 28];
-    core::write_be_u64_at(h2[..], 0, p.health_check.interval_ms);
-    core::write_be_u64_at(h2[..], 8, p.health_check.timeout_ms);
-    core::write_be_u32_at(h2[..], 16, p.health_check.healthy_threshold);
-    core::write_be_u32_at(h2[..], 20, p.health_check.unhealthy_threshold);
-    core::write_be_u16_at(h2[..], 24, p.health_check.expected_status);
-    core::write_be_u16_at(h2[..], 26, t_count as! u16);
+    goose_core::write_be_u64_at(h2[..], 0, p.health_check.interval_ms);
+    goose_core::write_be_u64_at(h2[..], 8, p.health_check.timeout_ms);
+    goose_core::write_be_u32_at(h2[..], 16, p.health_check.healthy_threshold);
+    goose_core::write_be_u32_at(h2[..], 20, p.health_check.unhealthy_threshold);
+    goose_core::write_be_u16_at(h2[..], 24, p.health_check.expected_status);
+    goose_core::write_be_u16_at(h2[..], 26, t_count as! u16);
     out.append(h2[..]);
 
     var h3: u8[34] = [0; 34];
     h3[0] = if p.outlier_detection.enabled { 1 } else { 0 };
-    core::write_be_u32_at(h3[..], 1, p.outlier_detection.consecutive_5xx as! u32);
-    core::write_be_u64_at(h3[..], 5, p.outlier_detection.base_ejection_ms);
-    core::write_be_u32_at(h3[..], 13, p.outlier_detection.max_ejection_percent as! u32);
+    goose_core::write_be_u32_at(h3[..], 1, p.outlier_detection.consecutive_5xx as! u32);
+    goose_core::write_be_u64_at(h3[..], 5, p.outlier_detection.base_ejection_ms);
+    goose_core::write_be_u32_at(h3[..], 13, p.outlier_detection.max_ejection_percent as! u32);
     h3[17] = if p.retry_budget.enabled { 1 } else { 0 };
-    core::write_be_u32_at(h3[..], 18, p.retry_budget.max_retry_percent as! u32);
-    core::write_be_u32_at(h3[..], 22, p.retry_budget.min_concurrency as! u32);
-    core::write_be_u64_at(h3[..], 26, p.retry_budget.window_ms);
+    goose_core::write_be_u32_at(h3[..], 18, p.retry_budget.max_retry_percent as! u32);
+    goose_core::write_be_u32_at(h3[..], 22, p.retry_budget.min_concurrency as! u32);
+    goose_core::write_be_u64_at(h3[..], 26, p.retry_budget.window_ms);
     out.append(h3[..]);
     for j in t_count {
         guard j < p.target_ids.len && j < p.cluster.targets.len else { break; }
@@ -281,12 +282,12 @@ inline fn encode_snapshot_route(
     h[0] = if rt.preserve_host { 1 } else { 0 };
     h[1] = if rt.allow_websocket { 1 } else { 0 };
     h[2] = if rt.disable_response_buffering { 1 } else { 0 };
-    core::write_be_u64_at(h[..], 3, rt.max_body_bytes as! u64);
+    goose_core::write_be_u64_at(h[..], 3, rt.max_body_bytes as! u64);
     h[11] = if rt.rate_limit.enabled { 1 } else { 0 };
-    core::write_be_u64_at(h[..], 12, rt.rate_limit.rps);
-    core::write_be_u64_at(h[..], 20, rt.rate_limit.burst);
+    goose_core::write_be_u64_at(h[..], 12, rt.rate_limit.rps);
+    goose_core::write_be_u64_at(h[..], 20, rt.rate_limit.burst);
     h[28] = rt.retry_idempotent_on_connect_fail;
-    core::write_be_u32_at(h[..], 29, pool_idx as! u32);
+    goose_core::write_be_u32_at(h[..], 29, pool_idx as! u32);
     out.append(h[..]);
     return true;
 }
@@ -300,10 +301,10 @@ inline fn encode_snapshot_sni_certs(out: u8[>..]&, snap: const state::RuntimeSna
         guard ok_c && (meta.is_default || meta.domain.len > 0) else { return false; }
         guard put_str_u16(out, meta.domain[..]) else { return false; }
         var h: u8[14] = [0; 14];
-        core::write_be_u32_at(h[..], 0, meta.listener_idx as! u32);
+        goose_core::write_be_u32_at(h[..], 0, meta.listener_idx as! u32);
         h[4] = if meta.is_default { 1 } else { 0 };
         h[5] = if meta.from_acme { 1 } else { 0 };
-        core::write_be_u64_at(h[..], 6, meta.not_after_unix as! u64);
+        goose_core::write_be_u64_at(h[..], 6, meta.not_after_unix as! u64);
         out.append(h[..]);
         guard put_str_u24(out, creds.cert_pem) && put_str_u24(out, creds.key_pem) else {
             return false;
@@ -317,30 +318,30 @@ inline fn encode_snapshot_header_and_runtime(
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
     var h: u8[127] = [0; 127];
-    core::write_be_u32_at(h[..], 0, state::SNAPSHOT_MAGIC);
-    core::write_be_u16_at(h[..], 4, state::SNAPSHOT_FORMAT_VERSION);
-    core::write_be_u64_at(h[..], 6, snap.config_version);
-    core::write_be_u64_at(h[..], 111, snap.topology_version);
-    core::write_be_u64_at(h[..], 119, snap.health_version);
+    goose_core::write_be_u32_at(h[..], 0, state::SNAPSHOT_MAGIC);
+    goose_core::write_be_u16_at(h[..], 4, state::SNAPSHOT_FORMAT_VERSION);
+    goose_core::write_be_u64_at(h[..], 6, snap.config_version);
+    goose_core::write_be_u64_at(h[..], 111, snap.topology_version);
+    goose_core::write_be_u64_at(h[..], 119, snap.health_version);
     h[14] = if snap.is_draining { 1 } else { 0 };
-    core::write_be_u32_at(h[..], 15, snap.runtime.workers as! u32);
-    core::write_be_u32_at(h[..], 19, snap.runtime.max_conns_per_worker as! u32);
-    core::write_be_u32_at(h[..], 23, snap.runtime.drain_timeout_sec as! u32);
-    core::write_be_u64_at(h[..], 27, snap.runtime.max_header_bytes as! u64);
+    goose_core::write_be_u32_at(h[..], 15, snap.runtime.workers as! u32);
+    goose_core::write_be_u32_at(h[..], 19, snap.runtime.max_conns_per_worker as! u32);
+    goose_core::write_be_u32_at(h[..], 23, snap.runtime.drain_timeout_sec as! u32);
+    goose_core::write_be_u64_at(h[..], 27, snap.runtime.max_header_bytes as! u64);
     h[35] = if snap.runtime.trust_xff { 1 } else { 0 };
-    core::write_be_u32_at(h[..], 36, snap.runtime.max_conns_per_ip as! u32);
-    core::write_be_u64_at(h[..], 40, snap.runtime.max_uri_bytes as! u64);
-    core::write_be_u64_at(h[..], 48, snap.runtime.max_header_value_bytes as! u64);
-    core::write_be_u64_at(h[..], 56, snap.runtime.tls_handshake_timeout_ms);
-    core::write_be_u64_at(h[..], 64, snap.runtime.min_body_rate_bps);
-    core::write_be_u64_at(h[..], 72, snap.runtime.body_rate_window_ms);
-    core::write_be_u64_at(h[..], 80, snap.runtime.max_body_timeout_ms);
-    core::write_be_u64_at(h[..], 88, snap.runtime.early_response_drain_bytes as! u64);
+    goose_core::write_be_u32_at(h[..], 36, snap.runtime.max_conns_per_ip as! u32);
+    goose_core::write_be_u64_at(h[..], 40, snap.runtime.max_uri_bytes as! u64);
+    goose_core::write_be_u64_at(h[..], 48, snap.runtime.max_header_value_bytes as! u64);
+    goose_core::write_be_u64_at(h[..], 56, snap.runtime.tls_handshake_timeout_ms);
+    goose_core::write_be_u64_at(h[..], 64, snap.runtime.min_body_rate_bps);
+    goose_core::write_be_u64_at(h[..], 72, snap.runtime.body_rate_window_ms);
+    goose_core::write_be_u64_at(h[..], 80, snap.runtime.max_body_timeout_ms);
+    goose_core::write_be_u64_at(h[..], 88, snap.runtime.early_response_drain_bytes as! u64);
     h[96] = if snap.runtime.compression.enabled { 1 } else { 0 };
     h[97] = if snap.runtime.compression.gzip { 1 } else { 0 };
     h[98] = if snap.runtime.compression.zstd { 1 } else { 0 };
-    core::write_be_u64_at(h[..], 99, snap.runtime.compression.min_bytes as! u64);
-    core::write_be_u32_at(h[..], 107, snap.runtime.compression.level as! u32);
+    goose_core::write_be_u64_at(h[..], 99, snap.runtime.compression.min_bytes as! u64);
+    goose_core::write_be_u32_at(h[..], 107, snap.runtime.compression.level as! u32);
     out.append(h[..]);
     return put_str_u8(out, snap.runtime.node_id[..]) &&
         put_str_u8(out, snap.runtime.via_pseudonym[..]) &&
@@ -476,7 +477,7 @@ fn decode_listener_cfg(c: core::ByteCursor&, l: config::ListenerConfig&) -> bool
     guard ok_h && h.len == 4 else { return false; }
     let proto, ok_proto = wire_to_enum<config::ListenerProtocol>(h[2]);
     guard ok_proto else { return false; }
-    l.bind_port = core::read_be_u16(h, 0);
+    l.bind_port = goose_core::read_be_u16(h, 0);
     l.protocol = proto;
     l.redirect_to_https = h[3] != 0;
     guard read_str_u8_into(c, l.tcp_pool) else { return false; }
@@ -519,17 +520,17 @@ inline fn decode_snapshot_target(c: core::ByteCursor&, p: state::SnapshotPool&) 
     let h_state, ok_st = wire_to_enum<proxy::UpstreamHealthState>(h[5]);
     guard ok_st && read_str_u8_into(c, tgt.sni_host) else { return false; }
 
-    tgt.port = core::read_be_u16(h, 0);
-    tgt.weight = max(core::read_be_u16(h, 2), 1);
+    tgt.port = goose_core::read_be_u16(h, 0);
+    tgt.weight = max(goose_core::read_be_u16(h, 2), 1);
     tgt.is_healthy = h[4] != 0;
     tgt.health_state = h_state;
     tgt.draining = h[6] != 0;
-    tgt.fails = core::read_be_u32(h, 7) as! i32;
-    tgt.successes = core::read_be_u32(h, 11) as! i32;
-    tgt.healthy_threshold = core::read_be_u32(h, 15) as! i32;
-    tgt.unhealthy_threshold = core::read_be_u32(h, 19) as! i32;
+    tgt.fails = goose_core::read_be_u32(h, 7) as! i32;
+    tgt.successes = goose_core::read_be_u32(h, 11) as! i32;
+    tgt.healthy_threshold = goose_core::read_be_u32(h, 15) as! i32;
+    tgt.unhealthy_threshold = goose_core::read_be_u32(h, 19) as! i32;
     tgt.has_explicit_thresholds = h[23] != 0;
-    tgt.ejected_until_ms = core::read_be_u64(h, 24) as! i64;
+    tgt.ejected_until_ms = goose_core::read_be_u64(h, 24) as! i64;
     tgt.use_tls = h[32] != 0;
     return p.target_ids.try_push(tid) && p.cluster.targets.try_push(tgt);
 }
@@ -542,16 +543,16 @@ inline fn decode_snapshot_target(c: core::ByteCursor&, p: state::SnapshotPool&) 
 fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: state::SnapshotPool&) -> u16, bool {
     let h1, ok_h1 = core::read_bytes(c, 55);
     guard ok_h1 && h1.len == 55 && h1[54] <= 1 else { return 0, false; }
-    p.cluster.max_fails = core::read_be_u32(h1, 0) as! i32;
-    p.max_conns_per_target = core::read_be_u32(h1, 4) as! i32;
+    p.cluster.max_fails = goose_core::read_be_u32(h1, 0) as! i32;
+    p.max_conns_per_target = goose_core::read_be_u32(h1, 4) as! i32;
     p.cluster.circuit_open = h1[8] != 0;
-    p.cluster.rr_index = core::read_be_u32(h1, 9) as! i32;
-    p.cluster.rng_state = core::read_be_u64(h1, 13);
+    p.cluster.rr_index = goose_core::read_be_u32(h1, 9) as! i32;
+    p.cluster.rng_state = goose_core::read_be_u64(h1, 13);
     p.timeouts = config::PoolTimeouts {
-        connect_ms: core::read_be_u64(h1, 21),
-        read_ms:    core::read_be_u64(h1, 29),
-        write_ms:   core::read_be_u64(h1, 37),
-        idle_ms:    core::read_be_u64(h1, 45),
+        connect_ms: goose_core::read_be_u64(h1, 21),
+        read_ms:    goose_core::read_be_u64(h1, 29),
+        write_ms:   goose_core::read_be_u64(h1, 37),
+        idle_ms:    goose_core::read_be_u64(h1, 45),
     };
     p.health_check.enabled = h1[53] != 0;
     p.health_check.mode = if h1[54] == 1 {
@@ -563,27 +564,27 @@ fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: state::SnapshotPool&) ->
 
     let h2, ok_h2 = core::read_bytes(c, 28);
     guard ok_h2 && h2.len == 28 else { return 0, false; }
-    let t_cnt = core::read_be_u16(h2, 26);
+    let t_cnt = goose_core::read_be_u16(h2, 26);
     guard t_cnt <= config::MAX_TARGETS_PER_POOL else { return 0, false; }
-    p.health_check.interval_ms = core::read_be_u64(h2, 0);
-    p.health_check.timeout_ms = core::read_be_u64(h2, 8);
-    p.health_check.healthy_threshold = core::read_be_u32(h2, 16);
-    p.health_check.unhealthy_threshold = core::read_be_u32(h2, 20);
-    p.health_check.expected_status = core::read_be_u16(h2, 24);
+    p.health_check.interval_ms = goose_core::read_be_u64(h2, 0);
+    p.health_check.timeout_ms = goose_core::read_be_u64(h2, 8);
+    p.health_check.healthy_threshold = goose_core::read_be_u32(h2, 16);
+    p.health_check.unhealthy_threshold = goose_core::read_be_u32(h2, 20);
+    p.health_check.expected_status = goose_core::read_be_u16(h2, 24);
 
     let h3, ok_h3 = core::read_bytes(c, 34);
     guard ok_h3 && h3.len == 34 else { return 0, false; }
     p.outlier_detection = config::OutlierDetectionConfig {
         enabled:              h3[0] != 0,
-        consecutive_5xx:      core::read_be_u32(h3, 1) as! i32,
-        base_ejection_ms:     core::read_be_u64(h3, 5),
-        max_ejection_percent: core::read_be_u32(h3, 13) as! i32,
+        consecutive_5xx:      goose_core::read_be_u32(h3, 1) as! i32,
+        base_ejection_ms:     goose_core::read_be_u64(h3, 5),
+        max_ejection_percent: goose_core::read_be_u32(h3, 13) as! i32,
     };
     p.retry_budget = config::RetryBudgetConfig {
         enabled:           h3[17] != 0,
-        max_retry_percent: core::read_be_u32(h3, 18) as! i32,
-        min_concurrency:   core::read_be_u32(h3, 22) as! i32,
-        window_ms:         core::read_be_u64(h3, 26),
+        max_retry_percent: goose_core::read_be_u32(h3, 18) as! i32,
+        min_concurrency:   goose_core::read_be_u32(h3, 22) as! i32,
+        window_ms:         goose_core::read_be_u64(h3, 26),
     };
     return t_cnt, true;
 }
@@ -639,16 +640,16 @@ fn decode_snapshot_route(
     }
     let h, ok_h = core::read_bytes(c, 33);
     guard ok_h && h.len == 33 else { return -1, false; }
-    let pid = core::read_be_u32(h, 29) as! i32;
+    let pid = goose_core::read_be_u32(h, 29) as! i32;
     guard pid == -1 || (pid >= 0 && pid < pool_count) else { return -1, false; }
     rt.preserve_host = h[0] != 0;
     rt.allow_websocket = h[1] != 0;
     rt.disable_response_buffering = h[2] != 0;
-    rt.max_body_bytes = core::read_be_u64(h, 3) as! i64;
+    rt.max_body_bytes = goose_core::read_be_u64(h, 3) as! i64;
     rt.rate_limit = config::RateLimitConfig {
         enabled: h[11] != 0,
-        rps:     core::read_be_u64(h, 12),
-        burst:   core::read_be_u64(h, 20),
+        rps:     goose_core::read_be_u64(h, 12),
+        burst:   goose_core::read_be_u64(h, 20),
     };
     rt.retry_idempotent_on_connect_fail = h[28];
     return pid, true;
@@ -677,10 +678,10 @@ inline fn decode_snapshot_sni_certs(c: core::ByteCursor&, out: state::RuntimeSna
             key_pem.len > 0 && key_pem.len <= server::MAX_SNI_KEY_PEM_LEN else {
             return false;
         }
-        meta.listener_idx = core::read_be_u32(h, 0) as! i32;
+        meta.listener_idx = goose_core::read_be_u32(h, 0) as! i32;
         meta.is_default = h[4] != 0;
         meta.from_acme = h[5] != 0;
-        meta.not_after_unix = core::read_be_u64(h, 6) as! i64;
+        meta.not_after_unix = goose_core::read_be_u64(h, 6) as! i64;
         if meta.is_default {
             guard meta.listener_idx >= 0 && meta.listener_idx < out.listeners.len else {
                 return false;
@@ -710,33 +711,33 @@ inline fn decode_snapshot_header_and_runtime(
 ) -> bool {
     let h, ok_h = core::read_bytes(c, 127);
     guard ok_h && h.len == 127 &&
-        core::read_be_u32(h, 0) == state::SNAPSHOT_MAGIC &&
-        core::read_be_u16(h, 4) == state::SNAPSHOT_FORMAT_VERSION else {
+        goose_core::read_be_u32(h, 0) == state::SNAPSHOT_MAGIC &&
+        goose_core::read_be_u16(h, 4) == state::SNAPSHOT_FORMAT_VERSION else {
         return false;
     }
-    out.config_version = core::read_be_u64(h, 6);
-    out.topology_version = core::read_be_u64(h, 111);
-    out.health_version = core::read_be_u64(h, 119);
+    out.config_version = goose_core::read_be_u64(h, 6);
+    out.topology_version = goose_core::read_be_u64(h, 111);
+    out.health_version = goose_core::read_be_u64(h, 119);
     out.is_draining = h[14] != 0;
-    out.runtime.workers = core::read_be_u32(h, 15) as! i32;
-    out.runtime.max_conns_per_worker = core::read_be_u32(h, 19) as! i32;
-    out.runtime.drain_timeout_sec = core::read_be_u32(h, 23) as! i32;
-    out.runtime.max_header_bytes = core::read_be_u64(h, 27) as! i64;
+    out.runtime.workers = goose_core::read_be_u32(h, 15) as! i32;
+    out.runtime.max_conns_per_worker = goose_core::read_be_u32(h, 19) as! i32;
+    out.runtime.drain_timeout_sec = goose_core::read_be_u32(h, 23) as! i32;
+    out.runtime.max_header_bytes = goose_core::read_be_u64(h, 27) as! i64;
     out.runtime.trust_xff = h[35] != 0;
-    out.runtime.max_conns_per_ip = core::read_be_u32(h, 36) as! i32;
-    out.runtime.max_uri_bytes = core::read_be_u64(h, 40) as! i64;
-    out.runtime.max_header_value_bytes = core::read_be_u64(h, 48) as! i64;
-    out.runtime.tls_handshake_timeout_ms = core::read_be_u64(h, 56);
-    out.runtime.min_body_rate_bps = core::read_be_u64(h, 64);
-    out.runtime.body_rate_window_ms = core::read_be_u64(h, 72);
-    out.runtime.max_body_timeout_ms = core::read_be_u64(h, 80);
-    out.runtime.early_response_drain_bytes = core::read_be_u64(h, 88) as! i64;
+    out.runtime.max_conns_per_ip = goose_core::read_be_u32(h, 36) as! i32;
+    out.runtime.max_uri_bytes = goose_core::read_be_u64(h, 40) as! i64;
+    out.runtime.max_header_value_bytes = goose_core::read_be_u64(h, 48) as! i64;
+    out.runtime.tls_handshake_timeout_ms = goose_core::read_be_u64(h, 56);
+    out.runtime.min_body_rate_bps = goose_core::read_be_u64(h, 64);
+    out.runtime.body_rate_window_ms = goose_core::read_be_u64(h, 72);
+    out.runtime.max_body_timeout_ms = goose_core::read_be_u64(h, 80);
+    out.runtime.early_response_drain_bytes = goose_core::read_be_u64(h, 88) as! i64;
     out.runtime.compression = config::CompressionConfig {
         enabled:   h[96] != 0,
         gzip:      h[97] != 0,
         zstd:      h[98] != 0,
-        min_bytes: core::read_be_u64(h, 99) as! i64,
-        level:     core::read_be_u32(h, 107) as! i32,
+        min_bytes: goose_core::read_be_u64(h, 99) as! i64,
+        level:     goose_core::read_be_u32(h, 107) as! i32,
     };
     return read_str_u8_into(c, out.runtime.node_id) &&
         read_str_u8_into(c, out.runtime.via_pseudonym) &&

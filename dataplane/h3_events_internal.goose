@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -165,7 +166,7 @@ fn handle_h3_req_head_event(
     let conn .= w.h3_conns[ci];
     conn.last_active_ns = now_ns;
     if (ev.stream_id & rfc::QUIC_STREAM_TYPE_MASK) == rfc::QUIC_CLIENT_BIDI_TYPE {
-        let next_gid = core::add_sat_u64(ev.stream_id, 4);
+        let next_gid = goose_core::add_sat_u64(ev.stream_id, 4);
         if next_gid > conn.next_goaway_id { conn.next_goaway_id = next_gid; }
     }
     if conn.draining || conn.goaway_sent || snap.is_draining {
@@ -299,7 +300,7 @@ fn queue_h3_req_data_slice(
     let si: i64 = s_idx;
     guard si >= 0 && si < w.h3_streams.len else { return H3EvPostKind.None; }
     let stream .= w.h3_streams[si];
-    let next_bytes = core::add_sat_i64(stream.req_body_bytes, data.len);
+    let next_bytes = goose_core::add_sat_i64(stream.req_body_bytes, data.len);
     if stream.max_body_bytes > 0 && next_bytes > stream.max_body_bytes {
         return H3EvPostKind.Reject413;
     }
@@ -314,7 +315,7 @@ fn queue_h3_req_data_slice(
         return H3EvPostKind.AbortStream;
     }
     stream.req_body_bytes = next_bytes;
-    stream.req_body_window_bytes = core::add_sat_i64(stream.req_body_window_bytes, data.len);
+    stream.req_body_window_bytes = goose_core::add_sat_i64(stream.req_body_window_bytes, data.len);
     return H3EvPostKind.None;
 }
 
@@ -568,7 +569,7 @@ fn open_h3_conn_on_handshake(
     }
     if snap.is_draining {
         trigger_h3_conn_goaway(w, ep_slot, c_idx);
-        conn.drain_close_at_ns = core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
+        conn.drain_close_at_ns = goose_core::add_sat_u64(now_ns, H3_DRAIN_GRACE_NS);
     } else {
         let _ = pump_h3_conn_uni_tx(l.ep, conn);
     }

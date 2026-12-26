@@ -4,7 +4,8 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import .types;
 
 namespace core = wing_core;
@@ -23,7 +24,7 @@ fn is_valid_log_level(level: const u8[:]) -> bool {
 fn is_valid_node_id(id: const u8[:]) -> bool {
     guard id.len >= 1 && id.len <= 64 else { return false; }
     for b in id {
-        guard core::is_ascii_vchar(b) && b != '"' && b != '\'' && b != '\\' else { return false; }
+        guard goose_core::is_ascii_vchar(b) && b != '"' && b != '\'' && b != '\\' else { return false; }
     }
     return true;
 }

@@ -4,7 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -114,7 +115,7 @@ fn try_direct_fixed_client_body(
     guard h1.client_rx.len > 0 && slot.req_remaining > 0 else { return 1; }
     let take = min(h1.client_rx.len, slot.req_remaining);
     guard take > 0 && take <= h1.client_rx.len else { return 1; }
-    let next_total = core::add_sat_i64(slot.req_body_bytes_relayed, take);
+    let next_total = goose_core::add_sat_i64(slot.req_body_bytes_relayed, take);
     if slot.max_body_bytes > 0 && next_total > slot.max_body_bytes {
         return -1;
     }
@@ -156,8 +157,8 @@ fn try_direct_fixed_client_body(
     }
     guard sent > 0 else { return 1; }
     h1.client_rx.compact_wire_buffer(sent);
-    slot.req_remaining = core::sub_sat_i64(slot.req_remaining, sent);
-    slot.req_body_bytes_relayed = core::add_sat_i64(slot.req_body_bytes_relayed, sent);
+    slot.req_remaining = goose_core::sub_sat_i64(slot.req_remaining, sent);
+    slot.req_body_bytes_relayed = goose_core::add_sat_i64(slot.req_body_bytes_relayed, sent);
     if slot.req_remaining == 0 {
         slot.req_done = true;
     }
@@ -183,12 +184,12 @@ fn accept_fed_client_body(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     guard acc > 0 else { return 1; };
     crx.compact_wire_buffer(acc);
     if rel.req_mode == proxy::StreamBodyMode.Chunked {
-        slot.req_body_bytes_relayed = core::sub_sat_i64(
+        slot.req_body_bytes_relayed = goose_core::sub_sat_i64(
             rel.req_chunk_fsm.total_read,
             rel.req_chunk_fsm.total_overhead,
         );
     } else {
-        slot.req_body_bytes_relayed = core::add_sat_i64(slot.req_body_bytes_relayed, acc);
+        slot.req_body_bytes_relayed = goose_core::add_sat_i64(slot.req_body_bytes_relayed, acc);
     }
     if slot.max_body_bytes > 0 && slot.req_body_bytes_relayed > slot.max_body_bytes {
         return -1;
@@ -417,8 +418,8 @@ fn try_direct_fixed_resp_copy(
         if take > 0 && take <= urx.len {
             if !ctx.try_append(urx[..take]) { return false; }
             urx.compact_wire_buffer(take);
-            slot.resp_remaining = core::sub_sat_i64(slot.resp_remaining, take);
-            slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, take as u64);
+            slot.resp_remaining = goose_core::sub_sat_i64(slot.resp_remaining, take);
+            slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, take as u64);
             if slot.resp_remaining == 0 {
                 slot.resp_done = true;
             }
@@ -522,7 +523,7 @@ fn advance_relay_body_clock_on_stall(
         let delta = now_ns - last;
         // Pause the rate window while the upstream is backpressured; absolute body timeout
         // still runs so a dead origin yields 504.
-        slot.req_body_window_start_ns = core::add_sat_u64(
+        slot.req_body_window_start_ns = goose_core::add_sat_u64(
             slot.req_body_window_start_ns, delta,
         );
     }
@@ -580,7 +581,7 @@ fn try_compress_h1_upstream_resp(
     }
     let body_off = w.up_head_scratch.body_offset;
     let cl = w.up_head_scratch.content_length;
-    let total_needed = core::add_sat_i64(body_off, cl);
+    let total_needed = goose_core::add_sat_i64(body_off, cl);
     guard body_off >= 0 && cl > 0 && total_needed >= body_off &&
         total_needed <= h1.upstream_rx.cap else {
         return 0;
@@ -622,8 +623,8 @@ fn try_compress_h1_upstream_resp(
         return 0;
     }
     h1.upstream_rx.compact_wire_buffer(total_needed);
-    let queued = core::sub_sat_i64(h1.client_tx.len, tx_before);
-    slot.bytes_sent = core::add_sat_u64(slot.bytes_sent, queued as u64);
+    let queued = goose_core::sub_sat_i64(h1.client_tx.len, tx_before);
+    slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, queued as u64);
     slot.last_resp_status = w.up_head_scratch.status_code;
     slot.resp_head_parsed = true;
     slot.resp_head_sent = true;
@@ -659,7 +660,7 @@ fn pump_relay_client_rx_side(
     let post_total_rx = slot_client_rx_len(w, slot);
     if post_total_rx > pre_total_rx && slot.stage == dataplane::ConnStage.RelayBody &&
         !slot.req_done && !slot.req_body_draining {
-        slot.req_body_window_bytes = core::add_sat_i64(
+        slot.req_body_window_bytes = goose_core::add_sat_i64(
             slot.req_body_window_bytes, post_total_rx - pre_total_rx,
         );
     }
@@ -756,8 +757,8 @@ fn discard_buffered_client_body_once(
         let take = min(crx.len, slot.req_remaining);
         if take > 0 && take <= crx.len {
             crx.compact_wire_buffer(take);
-            slot.req_remaining = core::sub_sat_i64(slot.req_remaining, take);
-            slot.req_body_drained = core::add_sat_i64(slot.req_body_drained, take);
+            slot.req_remaining = goose_core::sub_sat_i64(slot.req_remaining, take);
+            slot.req_body_drained = goose_core::add_sat_i64(slot.req_body_drained, take);
             if slot.req_remaining == 0 {
                 slot.req_done = true;
             }
@@ -773,7 +774,7 @@ fn discard_buffered_client_body_once(
         guard st != http_internal::ChunkFsmStatus.Error else { return false; }
         if cons > 0 {
             crx.compact_wire_buffer(cons);
-            slot.req_body_drained = core::add_sat_i64(slot.req_body_drained, cons);
+            slot.req_body_drained = goose_core::add_sat_i64(slot.req_body_drained, cons);
             moved = true;
         }
         if st == http_internal::ChunkFsmStatus.Complete {
@@ -1006,8 +1007,8 @@ fn sync_conn_poll_interests(
     conn_idx: i32,
     slot:     dataplane::ConnSlot&,
 ) -> bool, bool {
-    let c_tag = core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_CLIENT;
-    let u_tag = core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_H1_UPSTREAM;
+    let c_tag = goose_core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_CLIENT;
+    let u_tag = goose_core::shl_sat_u64(conn_idx as u64, 3) | dataplane::POLL_TAG_H1_UPSTREAM;
     let ok_c = sync_one_poll_fd(
         w.epoll_fd, slot.client_fd, c_tag, dataplane::desired_client_poll_interest(w, slot),
         slot.client_registered, slot.client_interest,

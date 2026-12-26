@@ -5,7 +5,9 @@ namespace control_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import url from "Lemon4ksan/goose-url@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import state.state;
 
@@ -135,7 +137,7 @@ fn parse_control_route(raw_url: const u8[:], out_route: ParsedControlRoute&) -> 
 //   returns: "secret123"
 fn extract_bearer_token_slice(req: const http::Request&) -> const u8[:] {
     let auth = http::header(req, "Authorization").trim_lws();
-    guard auth.len >= 7 && auth[..6].eq_ascii_fold("bearer") && core::is_lws(auth[6]) else {
+    guard auth.len >= 7 && auth[..6].eq_ascii_fold("bearer") && goose_core::is_lws(auth[6]) else {
         return "";
     }
     return auth[7..].trim_lws();
@@ -159,8 +161,8 @@ inline fn set_control_json_error(res: http::Response&, status_code: i32, msg: co
     http::set_header(res, "Cache-Control", "no-store");
     res.body.clear();
     res.body.push('{');
-    core::format_json_key(res.body, "error");
-    core::format_json_string(res.body, msg);
+    goose_core::format_json_key(res.body, "error");
+    goose_core::format_json_string(res.body, msg);
     res.body.push('}');
 }
 
@@ -180,7 +182,7 @@ fn read_ctrl_json_str<B>(r: json::Reader&, dst: B&, had_err: bool&) {
         had_err = true;
         return;
     }
-    if !core::read_json_string_into(r, dst) {
+    if !goose_core::read_json_string_into(r, dst) {
         had_err = true;
     }
 }
@@ -199,7 +201,7 @@ fn read_ctrl_json_bool(r: json::Reader&, had_err: bool&) -> bool {
 
 fn read_ctrl_json_int(r: json::Reader&, min_v: i64, max_v: i64, had_err: bool&) -> i64 {
     let c = json::peek(r);
-    guard c == '-' || core::is_ascii_digit(c) else {
+    guard c == '-' || goose_core::is_ascii_digit(c) else {
         json::skip(r);
         had_err = true;
         return 0;
@@ -306,9 +308,9 @@ fn parse_delete_force_flag(
 ) -> bool {
     out_force = false;
     var val: u8[..32] = [];
-    if raw_query.len > 0 && core::has_query_param_fast(raw_query, "force") {
-        let m = core::get_query_param_fast(raw_query, "force", val);
-        guard m == core::QueryParamMatch.Value else { return false; }
+    if raw_query.len > 0 && url::has_query_param(raw_query, "force") {
+        let m = url::get_query_param(raw_query, "force", val);
+        guard m == url::QueryParamMatch.Value else { return false; }
         return parse_force_bool_str(val[..], out_force);
     }
     if http::has_query_param(req, "force") {
@@ -389,7 +391,7 @@ fn parse_reload_body(body: const u8[:], cmd: state::ControlCmd&) -> bool {
     var count: i64 = 0;
 
     json::each_member(r) { key =>
-        count = core::add_sat_i64(count, 1);
+        count = goose_core::add_sat_i64(count, 1);
         if key == "config_path" {
             read_ctrl_json_str(r, cmd.config_path, had_err);
             if cmd.config_path.len == 0 { had_err = true; }

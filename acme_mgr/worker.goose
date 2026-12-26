@@ -5,7 +5,8 @@ namespace acme_mgr;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.6.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
 import config.config;
 import .storage_internal;
 import .storage;
@@ -174,7 +175,7 @@ fn reconcile_acme_domains_internal<Bridge>(
     var scratch = acme_mgr_internal::AcmeScratchBuffers { .. };
     defer acme_mgr_internal::zeroize_acme_scratch(scratch);
     let renew_days = min(cfg.renew_before_days as i64, config::MAX_ACME_RENEW_DAYS as i64);
-    let renew_before_sec = core::mul_sat_i64(max(renew_days, 0), acme_mgr_internal::SECONDS_PER_DAY);
+    let renew_before_sec = goose_core::mul_sat_i64(max(renew_days, 0), acme_mgr_internal::SECONDS_PER_DAY);
     var renewed_count: i32 = 0;
     var had_failure = false;
 
@@ -255,8 +256,8 @@ fn run_acme_renewal_loop<Bridge, StopFn: fn() -> bool>(
         cfg, sess, core::now().unix(), install_cache, bridge, node_id, did_skip,
     );
 
-    let full_ns = core::mul_sat_i64(acme_mgr_internal::ACME_RENEWAL_INTERVAL_SEC, 1000000000);
-    let standby_ns = core::mul_sat_i64(acme_mgr_internal::ACME_STANDBY_POLL_SEC, 1000000000);
+    let full_ns = goose_core::mul_sat_i64(acme_mgr_internal::ACME_RENEWAL_INTERVAL_SEC, 1000000000);
+    let standby_ns = goose_core::mul_sat_i64(acme_mgr_internal::ACME_STANDBY_POLL_SEC, 1000000000);
     var interval_ns = if did_skip || init_res < 0 { standby_ns } else { full_ns };
     var sw = core::stopwatch();
     while !StopFn() {
@@ -379,7 +380,7 @@ fn reconcile_acme_domains_alpn_internal<Bridge>(
     var scratch = acme_mgr_internal::AcmeScratchBuffers { .. };
     defer acme_mgr_internal::zeroize_acme_scratch(scratch);
     let renew_days = min(cfg.renew_before_days as i64, config::MAX_ACME_RENEW_DAYS as i64);
-    let renew_before_sec = core::mul_sat_i64(max(renew_days, 0), acme_mgr_internal::SECONDS_PER_DAY);
+    let renew_before_sec = goose_core::mul_sat_i64(max(renew_days, 0), acme_mgr_internal::SECONDS_PER_DAY);
     var renewed_count: i32 = 0;
     var had_failure = false;
 
@@ -434,8 +435,8 @@ fn run_acme_renewal_loop_alpn<Bridge, StopFn: fn() -> bool>(
         cfg, extra_domains, sess, core::now().unix(), install_cache, bridge, node_id, did_skip,
     );
 
-    let full_ns = core::mul_sat_i64(acme_mgr_internal::ACME_RENEWAL_INTERVAL_SEC, 1000000000);
-    let standby_ns = core::mul_sat_i64(acme_mgr_internal::ACME_STANDBY_POLL_SEC, 1000000000);
+    let full_ns = goose_core::mul_sat_i64(acme_mgr_internal::ACME_RENEWAL_INTERVAL_SEC, 1000000000);
+    let standby_ns = goose_core::mul_sat_i64(acme_mgr_internal::ACME_STANDBY_POLL_SEC, 1000000000);
     var interval_ns = if did_skip || init_res < 0 { standby_ns } else { full_ns };
     var sw = core::stopwatch();
     while !StopFn() {
