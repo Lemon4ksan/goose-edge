@@ -5,11 +5,12 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .runtime_types;
 import .runtime_internal;
+import .tunnel_buf_internal;
 import .conn_fsm;
 import .h2_loop_internal;
 import .h3_slot_internal;
@@ -36,6 +37,7 @@ fn abort_connecting_tcp_slot_for_reselect(
         w.h1_bufs[bi].upstream_rx.clear();
         w.h1_bufs[bi].upstream_tx.clear();
     }
+    free_tcp_tunnel_bufs(w, slot);
     if slot.upstream_tls_buf_idx >= 0 {
         free_tls_side_buf(w, slot.upstream_tls_buf_idx);
     }

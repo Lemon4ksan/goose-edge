@@ -5,7 +5,7 @@ namespace dataplane;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import router.router;
 import state.state;
@@ -46,8 +46,6 @@ fn clear_worker_pool_storage(w: WorkerRuntime&) {
     w.free_head_64k_bufs.clear();
     w.h1_bufs.clear();
     w.free_h1_bufs.clear();
-    w.tunnel_bufs.clear();
-    w.free_tunnel_bufs.clear();
     w.tls_bufs.clear();
     w.free_tls_bufs.clear();
     w.relay_bufs.clear();

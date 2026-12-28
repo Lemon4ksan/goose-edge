@@ -6,12 +6,23 @@ namespace config_internal;
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import .types;
 import .validate_core_internal;
 
 namespace core = wing_core;
+namespace rfc = wing_rfc;
 namespace tls = wing_tls;
+
+fn validate_listener_allowed_groups(l: const config::ListenerConfig&) -> bool {
+    guard l.allowed_groups.len > 0 else { return true; }
+    guard l.protocol == config::ListenerProtocol.Https else { return false; }
+    var wire: u8[..128] = [];
+    guard tls::format_ossl_groups_list(l.allowed_groups[..], wire) else { return false; }
+    let has_mlkem = l.allowed_groups[..].contains(rfc::GROUP_X25519_MLKEM768);
+    guard !(l.tls_require_mlkem && !has_mlkem) else { return false; }
+    return !(!l.tls_enable_mlkem && has_mlkem);
+}
 
 fn validate_listener_mtls(l: const config::ListenerConfig&) -> bool {
     if l.protocol != config::ListenerProtocol.Https {
@@ -36,6 +47,7 @@ fn validate_listener(
         return false;
     }
     guard validate_listener_mtls(l) else { return false; }
+    guard validate_listener_allowed_groups(l) else { return false; }
     let has_cert = l.tls.cert_file.len > 0;
     let has_key = l.tls.key_file.len > 0;
     guard has_cert == has_key else { return false; }

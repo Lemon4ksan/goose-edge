@@ -6,7 +6,7 @@ namespace dataplane_internal;
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import router.router;
 import state.state;
@@ -232,10 +232,11 @@ fn step_stage_read_proxy_v2(
         if slot.client_eof { enter_closing_stage(slot, now_ns); }
         return;
     }
+    let buf4 .= w.head_4k_bufs[b4].data;
     var hdr = dataplane::ProxyV2Header { .. };
-    let st = dataplane::parse_proxy_protocol_v2(w.head_4k_bufs[b4].data[..], hdr);
+    let st = dataplane::parse_proxy_protocol_v2(buf4[..], hdr);
     if st == dataplane::ProxyV2ParseStatus.NeedMore {
-        if slot.client_eof || w.head_4k_bufs[b4].data.len >= w.head_4k_bufs[b4].data.cap {
+        if slot.client_eof || buf4.len >= buf4.cap {
             enter_closing_stage(slot, now_ns);
         }
         return;
@@ -244,8 +245,8 @@ fn step_stage_read_proxy_v2(
         enter_closing_stage(slot, now_ns);
         return;
     }
-    w.head_4k_bufs[b4].data.compact_wire_buffer(hdr.consumed);
-    if w.head_4k_bufs[b4].data.len == 0 {
+    buf4.compact_wire_buffer(hdr.consumed);
+    if buf4.len == 0 {
         free_head_4k_buf(w, slot.head_4k_buf_idx);
     }
     guard apply_proxy_v2_client_ip(w, snap, slot, hdr, now_ns) &&

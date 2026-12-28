@@ -29,6 +29,7 @@
       ],
       "client_auth": "none",
       "client_cert_header": false,
+      "allowed_groups": ["X25519", "P-256"],
       "acme_enabled": false,
       "alpn_protocols": ["http/1.1"]
     }

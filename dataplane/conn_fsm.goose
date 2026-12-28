@@ -6,7 +6,7 @@ namespace dataplane;
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import router.router;
 import state.state;
 import .types;
@@ -353,10 +353,7 @@ fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) 
 }
 
 fn head_64k_drain_has_room(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        return w.tunnel_bufs[tbi].client_rx.len < w.tunnel_bufs[tbi].client_rx.cap;
-    }
+    if slot.is_tcp_stream { return false; }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
         return w.h1_bufs[bi].client_rx.len < w.h1_bufs[bi].client_rx.cap;

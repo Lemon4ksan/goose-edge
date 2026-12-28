@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -213,7 +213,13 @@ fn step_h3_tls_tx_iter(
     }
     let ttx .= w.tls_bufs[ti].tx;
     let utx .= w.io_16k_bufs[txi].data;
-    if utx.len > 0 && tls::tls_endpoint_is_established(stream.upstream_tls) {
+    if utx.len > 0 && !tls::tls_endpoint_is_established(stream.upstream_tls) {
+        guard !stream.upstream_tls.closed &&
+            !stream.upstream_tls.established &&
+            !stream.upstream_tls.peer_closed else {
+            return false;
+        }
+    } else if utx.len > 0 {
         let wn, wst = tls::tls_endpoint_write_app(stream.upstream_tls, utx[..]);
         if wn > 0 {
             utx.compact_wire_buffer(wn);

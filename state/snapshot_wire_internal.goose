@@ -5,7 +5,7 @@ namespace state_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import .types;
 
@@ -160,6 +160,10 @@ inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::Listener
     }
     for &tp in l.trusted_proxies {
         guard put_str_u8(out, tp[..]) else { return false; }
+    }
+    out.push(l.allowed_groups.len as! u8);
+    for gid in l.allowed_groups {
+        out.append_u16_be(gid);
     }
     return true;
 }
@@ -460,6 +464,14 @@ inline fn decode_listener_caps_and_alpn(c: core::ByteCursor&, l: config::Listene
         guard read_str_u8_into(c, tp) && l.trusted_proxies.try_push(tp) else {
             return false;
         }
+    }
+    l.allowed_groups.clear();
+    let g_hdr, ok_gh = core::read_bytes(c, 1);
+    guard ok_gh && g_hdr.len == 1 && g_hdr[0] <= 8 else { return false; }
+    for _ in (g_hdr[0] as i64) {
+        let gb, ok_gb = core::read_bytes(c, 2);
+        guard ok_gb && gb.len == 2 else { return false; }
+        guard l.allowed_groups.try_push(goose_core::read_be_u16(gb, 0)) else { return false; }
     }
     return true;
 }
