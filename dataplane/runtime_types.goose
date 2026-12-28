@@ -4,7 +4,7 @@
 namespace dataplane;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 
@@ -163,15 +163,6 @@ struct H1ConnBufs {
     req_head:    ProxyRequestHead = ProxyRequestHead { .. },
 }
 
-// Small-buffer I/O set for transparent L4 tunnels and SNI passthrough connections.
-struct TunnelConnBufs {
-    client_rx:   u8[..16384]      = [],
-    client_tx:   u8[..16384]      = [],
-    upstream_rx: u8[..16384]      = [],
-    upstream_tx: u8[..16384]      = [],
-    req_head:    ProxyRequestHead = ProxyRequestHead { .. },
-}
-
 // Open-addressed per-IP active connection counter entry stored in `WorkerRuntime.ip_counts`.
 struct IpConnCountEntry {
     ip_hash: u64      = 0,
@@ -231,7 +222,8 @@ struct ConnSlot {
     head_4k_buf_idx:           i32                   = -1,
     head_64k_buf_idx:          i32                   = -1,
     h1_buf_idx:                i32                   = -1,
-    tunnel_buf_idx:            i32                   = -1,
+    tcp_c2u_buf_idx:           i32                   = -1,
+    tcp_u2c_buf_idx:           i32                   = -1,
     relay_buf_idx:             i32                   = -1,
     client_tls_buf_idx:        i32                   = -1,
     upstream_tls_buf_idx:      i32                   = -1,
@@ -574,8 +566,6 @@ root struct WorkerRuntime {
     free_head_64k_bufs:            i32[>..]                       = [],
     h1_bufs:                       H1ConnBufs[>..]                = [],
     free_h1_bufs:                  i32[>..]                       = [],
-    tunnel_bufs:                   TunnelConnBufs[>..]            = [],
-    free_tunnel_bufs:              i32[>..]                       = [],
     tls_bufs:                      TlsSideBufs[>..]               = [],
     free_tls_bufs:                 i32[>..]                       = [],
     relay_bufs:                    proxy::StreamRelayState[>..]   = [],

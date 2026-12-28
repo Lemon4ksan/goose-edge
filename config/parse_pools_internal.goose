@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import .types;
 import .parse_primitives_internal;
 

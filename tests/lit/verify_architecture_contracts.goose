@@ -7,7 +7,7 @@ import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import edge from "../..";
 
 namespace core = wing_core;
@@ -71,14 +71,26 @@ fn test_exchange_and_readiness_contracts() {
 
 fn test_tunnel_buffers() {
     var tw = dataplane::WorkerRuntime { .. };
-    var tslot = dataplane::ConnSlot { in_use: true, .. };
-    assert(dataplane_internal::ensure_conn_tunnel_buf(tw, tslot));
-    let tb_idx = tslot.tunnel_buf_idx as i64;
-    assert(tb_idx >= 0 && tb_idx < tw.tunnel_bufs.len);
-    assert(tw.tunnel_bufs[tb_idx].client_rx.cap == 16384);
-    assert(tw.tunnel_bufs[tb_idx].upstream_tx.cap == 16384);
-    dataplane_internal::free_tunnel_buf(tw, tslot.tunnel_buf_idx);
-    assert(tslot.tunnel_buf_idx < 0 && tw.free_tunnel_bufs.len == 1);
+    var tslot = dataplane::ConnSlot {
+        in_use:        true,
+        stage:         dataplane::ConnStage.WsTunnel,
+        is_tcp_stream: true,
+        ..
+    };
+    assert(dataplane_internal::tcp_c2u_pending_len(tw, tslot) == 0);
+    assert(dataplane_internal::tcp_dir_buf_len(tw, tslot.tcp_u2c_buf_idx) == 0);
+    assert(dataplane_internal::append_tcp_dir_buf(tw, tslot.tcp_c2u_buf_idx, "hello"));
+    assert(tslot.tcp_c2u_buf_idx >= 0 && dataplane_internal::tcp_c2u_pending_len(tw, tslot) == 5);
+    assert(tw.io_16k_bufs[tslot.tcp_c2u_buf_idx].data.cap == 16384);
+    dataplane_internal::free_tcp_tunnel_bufs(tw, tslot);
+    assert(tslot.tcp_c2u_buf_idx < 0 && tw.free_io_16k_bufs.len == 1);
+
+    // Entering an idle TCP/SNI passthrough tunnel allocates neither relay nor directional buffers.
+    var tsnap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(tsnap);
+    dataplane_internal::enter_tcp_stream_tunnel(tw, tsnap, tslot, 1000000000);
+    assert(tslot.stage == dataplane::ConnStage.WsTunnel);
+    assert(tslot.relay_buf_idx < 0 && tslot.tcp_c2u_buf_idx < 0 && tslot.tcp_u2c_buf_idx < 0);
 }
 
 fn test_last_live_target_guard() {

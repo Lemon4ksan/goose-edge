@@ -4,7 +4,7 @@
 namespace dataplane_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import router.router;
 import state.state;
@@ -499,6 +499,7 @@ fn step_h2_tls_app_write(
         slot.client_tls_wire_pending = true;
         batch_written += wn;
     }
+    guard dataplane_internal::is_tls_rx_recoverable(st) else { return -1; }
     if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
         let ww = handle_h2_tls_tx_want_write(w, slot, wn, batch_written);
         if ww <= 0 { return if ww < 0 { -1 } else { 0 }; }

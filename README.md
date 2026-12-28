@@ -7,7 +7,7 @@
   <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/goose-v2026.5+-1f2328.svg?style=flat-square" alt="Goose"></a>
 </p>
 
-Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.7.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
+Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.8.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
 
 <p>
   <img src="bench/vs-vendors/results/chart_rps-dark.svg#gh-dark-mode-only" alt="goose-edge throughput vs nginx, HAProxy, Envoy, and Caddy" width="796">
@@ -34,7 +34,7 @@ import std;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import edge from "github.com/Lemon4ksan/goose-edge@v0.3.0";
 
 fn main() {
@@ -86,7 +86,7 @@ Reproduce locally: `python3 bench/vs-vendors/run.py --duration 15 --warmup 3`. F
 <details>
 <summary>Configuration sections, access logging, and Control API endpoints</summary>
 
-Configuration is JSON (`config.example.json`) with six top-level sections: `listeners` (TLS 1.3 ALPN `h2`/`http/1.1`, dual-stack UDP `enable_h3`, `strict_sni_host`, `max_conns_per_ip`, `min_body_rate_bps`/`max_body_timeout_ms`, mTLS `client_auth: "required"`, RFC 9440 `Client-Cert` forwarding), `control` (`bind_host`, `bind_port`, `bearer_token`, `16` slots, `1s` pre-auth deadline), `pools` (`round_robin`, `p2c`, `consistent_hash`, `outlier_detection`, `retry_budget`), `routes` (`host`, `path_prefix`, `strip_prefix`, `allow_websocket`, `rate_limit`, `disable_response_buffering`), `acme` (RFC 8555 HTTP-01), and `runtime` (`workers`, `max_conns_per_worker`, `drain_timeout_sec`, `max_header_bytes`, `trust_xff`, `via_pseudonym`, `log_level`, `log_path`).
+Configuration is JSON (`config.example.json`) with six top-level sections: `listeners` (TLS 1.3 ALPN `h2`/`http/1.1`, dual-stack UDP `enable_h3`, `allowed_groups`, `strict_sni_host`, `max_conns_per_ip`, `min_body_rate_bps`/`max_body_timeout_ms`, mTLS `client_auth: "required"`, RFC 9440 `Client-Cert` forwarding), `control` (`bind_host`, `bind_port`, `bearer_token`, `16` slots, `1s` pre-auth deadline), `pools` (`round_robin`, `p2c`, `consistent_hash`, `outlier_detection`, `retry_budget`), `routes` (`host`, `path_prefix`, `strip_prefix`, `allow_websocket`, `rate_limit`, `disable_response_buffering`), `acme` (RFC 8555 HTTP-01), and `runtime` (`workers`, `max_conns_per_worker`, `drain_timeout_sec`, `max_header_bytes`, `trust_xff`, `via_pseudonym`, `log_level`, `log_path`).
 
 Access logs use bounded per-worker queues (`1024` entries, drop-on-full), stripping queries/fragments and truncating `path` at 256 bytes.
 

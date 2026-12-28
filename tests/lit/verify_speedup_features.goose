@@ -8,7 +8,7 @@ import os;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import edge from "../..";
 
 namespace client = wing_client;
@@ -572,6 +572,352 @@ fn test_trusted_proxy_and_client_hello_reasm() {
         dataplane_internal::evict_tier_for_slot(hs_slot));
 }
 
+fn try_edge_handshake_with_group(
+    srv:       tls::TlsEndpoint&,
+    cli_group: u16,
+    cert_pem:  const u8[:],
+    key_pem:   const u8[:],
+) -> bool, u16 {
+    var ccfg = tls::TlsBackendConfig {
+        kind:                 tls::TlsBackendKind.PureGoose,
+        min_version:          tls::TlsMinVersion.Tls13,
+        is_server:            false,
+        insecure_skip_verify: true,
+        enable_pq_hybrid:     cli_group == rfc::GROUP_X25519_MLKEM768,
+        ..
+    };
+    assert(ccfg.server_name.try_set("groups.example.test"));
+    assert(ccfg.alpn_wire.try_set("\x08http/1.1"));
+    assert(ccfg.allowed_groups.try_push(cli_group));
+    var cli, cst = tls::tls_endpoint_open(ccfg);
+    guard cst == tls::TlsBackendStatus.Ok else { return false, 0; }
+    defer tls::tls_endpoint_close(cli);
+
+    var cred_loaded = false;
+    var buf: u8[16384] = [0; 16384];
+    for _ in 16 {
+        let cs = tls::tls_endpoint_step_handshake(cli);
+        if cs != tls::TlsBackendStatus.Ok && cs != tls::TlsBackendStatus.WantRead {
+            return false, 0;
+        }
+        while true {
+            let n, sd = tls::tls_endpoint_drain_wire(cli, buf[..]);
+            if sd != tls::TlsBackendStatus.Ok || n <= 0 { break; }
+            let fed, sf = tls::tls_endpoint_feed_wire(srv, buf[..n]);
+            if sf != tls::TlsBackendStatus.Ok || fed != n { return false, 0; }
+        }
+        var ss = tls::tls_endpoint_step_handshake(srv);
+        if ss == tls::TlsBackendStatus.NeedSniCredentials {
+            if cred_loaded { return false, 0; }
+            if tls::tls_endpoint_set_server_credentials_pem(srv, cert_pem, key_pem) !=
+                tls::TlsBackendStatus.Ok {
+                return false, 0;
+            }
+            cred_loaded = true;
+            ss = tls::tls_endpoint_step_handshake(srv);
+        }
+        if ss != tls::TlsBackendStatus.Ok && ss != tls::TlsBackendStatus.WantRead {
+            return false, 0;
+        }
+        while true {
+            let n, sd = tls::tls_endpoint_drain_wire(srv, buf[..]);
+            if sd != tls::TlsBackendStatus.Ok || n <= 0 { break; }
+            let fed, sf = tls::tls_endpoint_feed_wire(cli, buf[..n]);
+            if sf != tls::TlsBackendStatus.Ok || fed != n { return false, 0; }
+        }
+        if tls::tls_endpoint_is_established(cli) && tls::tls_endpoint_is_established(srv) {
+            return true, tls::tls_endpoint_selected_group(cli);
+        }
+    }
+    return false, 0;
+}
+
+fn check_listener_groups_policy_for_backend(
+    backend:   config::TlsBackendPolicy,
+    cert_path: const u8[:],
+    key_path:  const u8[:],
+    cert_pem:  const u8[:],
+    key_pem:   const u8[:],
+) {
+    var w = dataplane::WorkerRuntime { force_pure_tls: false, .. };
+    defer dataplane_internal::release_worker_tls_ctxs(w);
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    var l = config::ListenerConfig {
+        name:             "grp-https",
+        bind_host:        "127.0.0.1",
+        bind_port:        8443,
+        protocol:         config::ListenerProtocol.Https,
+        tls_enable_mlkem: true,
+        tls_backend:      backend,
+        ..
+    };
+    assert(l.tls.cert_file.try_set(cert_path));
+    assert(l.tls.key_file.try_set(key_path));
+    assert(l.alpn_protocols.try_push("http/1.1"));
+    assert(l.allowed_groups.try_push(rfc::GROUP_X25519));
+    assert(l.allowed_groups.try_push(rfc::GROUP_SECP256R1));
+    snap.listeners.push(l);
+
+    // P-384 is excluded from allowed_groups and must be rejected.
+    var srv_rej, ok_rej = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_rej);
+    let ok_p384, _ = try_edge_handshake_with_group(
+        srv_rej, rfc::GROUP_SECP384R1, cert_pem, key_pem,
+    );
+    tls::tls_endpoint_close(srv_rej);
+    assert(!ok_p384);
+
+    // X25519 is in allowed_groups and must negotiate cleanly.
+    var srv_ok, ok_s = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_s);
+    let ok_x25519, grp = try_edge_handshake_with_group(
+        srv_ok, rfc::GROUP_X25519, cert_pem, key_pem,
+    );
+    tls::tls_endpoint_close(srv_ok);
+    assert(ok_x25519 && grp == rfc::GROUP_X25519);
+}
+
+fn test_allowed_groups_config_and_handshake() {
+    var cert_pem: u8[>..] = [];
+    var key_pem:  u8[>..] = [];
+    assert(acme_mgr::build_tls_alpn01_cert_pem("groups.example.test", "grp.thumb", 1704067200, cert_pem, key_pem));
+    let cert_path = "tmp_grp_edge_cfg.crt";
+    let key_path = "tmp_grp_edge_cfg.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+    assert(write_file(cert_path, cert_pem[..]) && write_file(key_path, key_pem[..]));
+
+    // Array form + default tls_enable_mlkem=true parses, validates, and round-trips via snapshot.
+    var js_arr: u8[>..] = [];
+    js_arr.append("{\"listeners\":[{\"name\":\"h\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,");
+    js_arr.append("\"protocol\":\"https\",\"allowed_groups\":[\"X25519\",\"P-256\"],");
+    js_arr.append("\"tls\":{\"cert_file\":\"tmp_grp_edge_cfg.crt\",\"key_file\":\"tmp_grp_edge_cfg.key\"}}],");
+    js_arr.append("\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,");
+    js_arr.append("\"bearer_token\":\"0123456789abcdef0123456789abcdef\"},");
+    js_arr.append("\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    js_arr.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}");
+    var cfg = config::EdgeConfig { .. };
+    defer config::reset_edge_config(cfg);
+    assert(config::parse_config_json(js_arr[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].allowed_groups.len == 2);
+    assert(cfg.listeners[0].allowed_groups[0] == rfc::GROUP_X25519);
+    assert(cfg.listeners[0].allowed_groups[1] == rfc::GROUP_SECP256R1);
+
+    var st = state::CoordinatorState { .. };
+    var snap = state::RuntimeSnapshot { .. };
+    var snap_dec = state::RuntimeSnapshot { .. };
+    defer {
+        state::zeroize_coordinator_state(st);
+        state::zeroize_runtime_snapshot(snap);
+        state::zeroize_runtime_snapshot(snap_dec);
+    };
+    assert(state::init_coordinator_state(cfg, 4100, st));
+    assert(state::build_runtime_snapshot(st, snap));
+    var wire: u8[>..] = [];
+    assert(state::encode_runtime_snapshot(snap, wire));
+    assert(state::decode_runtime_snapshot(wire[..], snap_dec));
+    assert(snap_dec.listeners[0].allowed_groups.len == 2);
+    assert(snap_dec.listeners[0].allowed_groups[0] == rfc::GROUP_X25519);
+    assert(snap_dec.listeners[0].allowed_groups[1] == rfc::GROUP_SECP256R1);
+
+    // Colon-separated string form parses identically.
+    var js_str: u8[>..] = [];
+    js_str.append("{\"listeners\":[{\"name\":\"h\",\"bind_host\":\"127.0.0.1\",\"bind_port\":8443,");
+    js_str.append("\"protocol\":\"https\",\"allowed_groups\":\"X25519:P-256\",");
+    js_str.append("\"tls\":{\"cert_file\":\"tmp_grp_edge_cfg.crt\",\"key_file\":\"tmp_grp_edge_cfg.key\"}}],");
+    js_str.append("\"control\":{\"bind_host\":\"127.0.0.1\",\"bind_port\":9090,");
+    js_str.append("\"bearer_token\":\"0123456789abcdef0123456789abcdef\"},");
+    js_str.append("\"pools\":[{\"name\":\"p\",\"targets\":[{\"id\":\"t1\",\"host\":\"127.0.0.1\",\"port\":8080}]}],");
+    js_str.append("\"routes\":[{\"name\":\"r\",\"host\":\"*\",\"path_prefix\":\"/\",\"pool\":\"p\"}]}");
+    assert(config::parse_config_json(js_str[..], cfg));
+    assert(config::validate_config(cfg));
+    assert(cfg.listeners[0].allowed_groups.len == 2);
+    assert(cfg.listeners[0].allowed_groups[0] == rfc::GROUP_X25519);
+    assert(cfg.listeners[0].allowed_groups[1] == rfc::GROUP_SECP256R1);
+
+    // Invalid group token and comma inside an array item fail parsing.
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"allowed_groups\":[\"BOGUS\"]}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"allowed_groups\":[\"X25519,P-256\"]}]}", cfg));
+    assert(!config::parse_config_json("{\"listeners\":[{\"name\":\"h\",\"allowed_groups\":123}]}", cfg));
+
+    // Contradictory tls_require_mlkem or non-HTTPS allowed_groups fail with `.allowed_groups`.
+    assert(config::parse_config_json(js_arr[..], cfg));
+    cfg.listeners[0].tls_require_mlkem = true;
+    var err = config::ConfigError { .. };
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "listeners[0].allowed_groups");
+
+    cfg.listeners[0].tls_require_mlkem = false;
+    cfg.listeners[0].protocol = config::ListenerProtocol.Http;
+    cfg.listeners[0].tls.cert_file.clear();
+    cfg.listeners[0].tls.key_file.clear();
+    assert(!config::validate_config_detailed(cfg, err));
+    assert(err.path[..] == "listeners[0].allowed_groups");
+
+    check_listener_groups_policy_for_backend(
+        config::TlsBackendPolicy.Pure, cert_path, key_path, cert_pem[..], key_pem[..],
+    );
+    if tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
+        check_listener_groups_policy_for_backend(
+            config::TlsBackendPolicy.OpenSsl, cert_path, key_path, cert_pem[..], key_pem[..],
+        );
+    }
+}
+
+fn deliver_peer_close_notify(sender: tls::TlsEndpoint&, receiver: tls::TlsEndpoint&) {
+    let _ = tls::tls_endpoint_shutdown(sender);
+    pq_pump_tls(sender, receiver);
+    var drain_buf: u8[64] = [0; 64];
+    let rn, rst = tls::tls_endpoint_read_app(receiver, drain_buf[..]);
+    assert(rn == 0 && rst == tls::TlsBackendStatus.Closed);
+    assert(receiver.peer_closed && !tls::tls_endpoint_is_established(receiver));
+}
+
+fn check_peer_eof_tx_for_backend(
+    backend:   config::TlsBackendPolicy,
+    cert_path: const u8[:],
+    key_path:  const u8[:],
+    cert_pem:  const u8[:],
+    key_pem:   const u8[:],
+) {
+    var w = dataplane::WorkerRuntime { force_pure_tls: false, upstream_insecure_skip_verify: true, .. };
+    defer dataplane_internal::release_worker_tls_ctxs(w);
+    var snap = state::RuntimeSnapshot { .. };
+    defer state::zeroize_runtime_snapshot(snap);
+    var l = config::ListenerConfig {
+        name:        "eof-https",
+        bind_host:   "127.0.0.1",
+        bind_port:   8443,
+        protocol:    config::ListenerProtocol.Https,
+        tls_backend: backend,
+        ..
+    };
+    assert(l.tls.cert_file.try_set(cert_path));
+    assert(l.tls.key_file.try_set(key_path));
+    assert(l.alpn_protocols.try_push("http/1.1"));
+    snap.listeners.push(l);
+
+    var srv, ok_srv = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_srv);
+    defer tls::tls_endpoint_close(srv);
+
+    // Pre-handshake coalesce_tls_app_tx returns true while awaiting handshake completion.
+    var app_tx: u8[..1024]  = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    var tls_tx: u8[..69632] = [];
+    var wire_p = false;
+    assert(dataplane_internal::coalesce_tls_app_tx(
+        srv, app_tx, tls_tx, wire_p, w.io_scratch[..],
+    ));
+
+    var ccfg = tls::TlsBackendConfig {
+        kind:                 tls::TlsBackendKind.PureGoose,
+        min_version:          tls::TlsMinVersion.Tls13,
+        is_server:            false,
+        insecure_skip_verify: true,
+        ..
+    };
+    assert(ccfg.server_name.try_set("eof.example.test"));
+    assert(ccfg.alpn_wire.try_set("\x08http/1.1"));
+    var cli, cst = tls::tls_endpoint_open(ccfg);
+    assert(cst == tls::TlsBackendStatus.Ok);
+    defer tls::tls_endpoint_close(cli);
+
+    pq_complete_edge_handshake(cli, srv, cert_pem, key_pem);
+
+    // Client sends close_notify -> server-side H1 coalesce and H2 write must fail immediately.
+    deliver_peer_close_notify(cli, srv);
+    assert(!dataplane_internal::coalesce_tls_app_tx(
+        srv, app_tx, tls_tx, wire_p, w.io_scratch[..],
+    ));
+
+    let tbi, ok_tb = dataplane_internal::alloc_tls_side_buf(w);
+    assert(ok_tb);
+    var slot = dataplane::ConnSlot {
+        in_use:             true,
+        client_fd:          -1,
+        client_tls_buf_idx: tbi,
+        has_client_tls:     true,
+        client_tls:         srv,
+        ..
+    };
+    var batch_w: i64 = 0;
+    var out_wn:  i64 = 0;
+    let h2_rc = dataplane_internal::step_h2_tls_app_write(w, slot, "frame", batch_w, out_wn);
+    assert(h2_rc < 0 && out_wn == 0);
+
+    // Fresh pair where server sends close_notify -> client-side (upstream) H2/H3 writers fail immediately.
+    var srv2, ok_srv2 = dataplane_internal::open_server_tls_for_slot(w, snap, 0);
+    assert(ok_srv2);
+    defer tls::tls_endpoint_close(srv2);
+    var cli2, cst2 = tls::tls_endpoint_open(ccfg);
+    assert(cst2 == tls::TlsBackendStatus.Ok);
+    defer tls::tls_endpoint_close(cli2);
+    pq_complete_edge_handshake(cli2, srv2, cert_pem, key_pem);
+    deliver_peer_close_notify(srv2, cli2);
+
+    let utbi, ok_utb = dataplane_internal::alloc_tls_side_buf(w);
+    let uio, ok_uio = dataplane_internal::alloc_stream_io_buf(w);
+    assert(ok_utb && ok_uio && w.io_16k_bufs[uio].data.try_set("GET / HTTP/1.1\r\n\r\n"));
+    var hs = dataplane::H2StreamSlot {
+        in_use:               true,
+        upstream_fd:          -1,
+        upstream_tx_buf_idx:  uio,
+        upstream_tls_buf_idx: utbi,
+        has_upstream_tls:     true,
+        upstream_tls:         cli2,
+        ..
+    };
+    assert(!dataplane_internal::pump_h2_stream_tx_to_upstream(w, hs));
+
+    assert(dataplane_internal::h2_slab_append(
+        w, hs.up_head_head_slab, hs.up_head_tail_slab, hs.up_head_bytes, "GET / HTTP/1.1\r\n\r\n",
+    ));
+    assert(!dataplane_internal::send_h2_up_head_slabs_tls_direct(w, hs));
+
+    var act = false;
+    var tx_ok = true;
+    assert(!dataplane_internal::drain_h2_fixed_req_body_tls_once(w, hs, "payload", act, tx_ok));
+    assert(!tx_ok);
+
+    var h3s = dataplane::H3StreamSlot {
+        in_use:               true,
+        upstream_fd:          -1,
+        upstream_tls:         cli2,
+        upstream_tls_buf_idx: utbi,
+        has_upstream_tls:     true,
+        upstream_tx_buf_idx:  uio,
+        ..
+    };
+    var h3_done = false;
+    assert(!dataplane_internal::step_h3_tls_tx_iter(w, h3s, h3_done));
+}
+
+fn test_tls_peer_close_terminates_tx() {
+    var cert_pem: u8[>..] = [];
+    var key_pem:  u8[>..] = [];
+    assert(acme_mgr::build_tls_alpn01_cert_pem("eof.example.test", "eof.thumb", 1704067200, cert_pem, key_pem));
+    let cert_path = "tmp_eof_edge_cfg.crt";
+    let key_path = "tmp_eof_edge_cfg.key";
+    defer {
+        let _ = delete_file(cert_path);
+        let _ = delete_file(key_path);
+    };
+    assert(write_file(cert_path, cert_pem[..]) && write_file(key_path, key_pem[..]));
+
+    check_peer_eof_tx_for_backend(
+        config::TlsBackendPolicy.Pure, cert_path, key_path, cert_pem[..], key_pem[..],
+    );
+    if tls::tls_backend_available(tls::TlsBackendKind.SystemOpenSsl) {
+        check_peer_eof_tx_for_backend(
+            config::TlsBackendPolicy.OpenSsl, cert_path, key_path, cert_pem[..], key_pem[..],
+        );
+    }
+}
+
 fn main() {
     test_proxy_v2_roundtrip_and_errors();
     test_large_http1_limits_spill();
@@ -582,5 +928,7 @@ fn main() {
     test_pq_hybrid_config_and_snapshot();
     test_pq_hybrid_dataplane_endpoints();
     test_trusted_proxy_and_client_hello_reasm();
+    test_allowed_groups_config_and_handshake();
+    test_tls_peer_close_terminates_tx();
     print("SPEEDUP_FEATURES_OK\n");
 }

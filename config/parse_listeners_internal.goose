@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import .types;
 import .parse_primitives_internal;
 
@@ -257,6 +257,59 @@ fn parse_client_auth_mode(raw: const u8[:]) -> config::ClientAuthMode, bool {
     return config::ClientAuthMode.None, false;
 }
 
+// Parses a JSON array of TLS 1.3 NamedGroup names into `l.allowed_groups`.
+//
+// Example:
+//   r = `["X25519","P-256"]`
+//   returns: had_err = false, l.allowed_groups = [0x001D, 0x0017]
+inline fn parse_allowed_groups_arr(
+    r:       json::Reader&,
+    l:       config::ListenerConfig&,
+    had_err: bool&,
+) {
+    l.allowed_groups.clear();
+    json::each_element(r) {
+        var tok: u8[..32] = [];
+        read_json_str(r, tok, had_err);
+        var one: u16[..8] = [];
+        let bad_delim = tok[..].contains_byte(',') || tok[..].contains_byte(':');
+        if tok.len == 0 || bad_delim || !tls::parse_tls_groups_csv(tok[..], one) || one.len != 1 {
+            had_err = true;
+        } else if one.len > 0 && !l.allowed_groups[..].contains(one[0]) &&
+            !l.allowed_groups.try_push(one[0]) {
+            had_err = true;
+        }
+    };
+}
+
+// Parses a listener `allowed_groups` value (JSON array or comma/colon-separated string).
+//
+// Example:
+//   r = `"X25519:P-256"`
+//   returns: had_err = false, l.allowed_groups = [0x001D, 0x0017]
+inline fn parse_allowed_groups_val(
+    r:       json::Reader&,
+    l:       config::ListenerConfig&,
+    had_err: bool&,
+) {
+    let pk = json::peek(r);
+    if pk == '[' {
+        parse_allowed_groups_arr(r, l, had_err);
+        return;
+    }
+    if pk == '"' {
+        var raw: u8[..128] = [];
+        read_json_str(r, raw, had_err);
+        l.allowed_groups.clear();
+        if raw.len > 0 && !tls::parse_tls_groups_csv(raw[..], l.allowed_groups) {
+            had_err = true;
+        }
+        return;
+    }
+    json::skip(r);
+    had_err = true;
+}
+
 // Parses a TLS backend policy string (`"auto"`, `"openssl"`, or `"pure"`).
 //
 // Example:
@@ -323,6 +376,10 @@ inline fn parse_listener_tls_member(
     }
     if key == "tls_require_mlkem" {
         l.tls_require_mlkem = read_json_bool_val(r, had_err);
+        return true;
+    }
+    if key == "allowed_groups" {
+        parse_allowed_groups_val(r, l, had_err);
         return true;
     }
     if key == "client_ca_file" {

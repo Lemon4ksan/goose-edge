@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .proxy_core;
@@ -628,9 +628,14 @@ fn h2_stream_poll_interest(
     let ri = stream.relay_buf_idx as i64;
     let c2u_pend = ri >= 0 && ri < w.relay_bufs.len &&
         w.relay_bufs[ri].c2u.read_pos < w.relay_bufs[ri].c2u.buf.len;
-    let want_write = dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) > 0 ||
-        tls_tx_pend || stream.up_head_bytes > 0 || c2u_pend ||
-        (stream.stage == dataplane::H2StreamStage.RelayBody && stream.req_body_bytes > 0);
+    let up_tls_closed = stream.has_upstream_tls &&
+        (stream.upstream_tls.closed || stream.upstream_tls.peer_closed);
+    let app_tx_pend = !up_tls_closed && (
+        dataplane_internal::stream_io_len(w, stream.upstream_tx_buf_idx) > 0 ||
+        stream.up_head_bytes > 0 || c2u_pend ||
+        (stream.stage == dataplane::H2StreamStage.RelayBody && stream.req_body_bytes > 0)
+    );
+    let want_write = tls_tx_pend || app_tx_pend;
     let rx_room = dataplane_internal::stream_io_has_room(w, stream.upstream_rx_buf_idx) &&
         (!stream.has_upstream_tls || dataplane_internal::tls_side_rx_has_room(w, stream.upstream_tls_buf_idx));
     let want_read = !stream.upstream_eof && !tx_pressured &&

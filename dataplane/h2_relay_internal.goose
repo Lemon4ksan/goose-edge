@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -129,6 +129,7 @@ fn drain_h2_fixed_req_body_plain_once(
     stream:   dataplane::H2StreamSlot&,
     raw:      const u8[:],
     activity: bool&,
+    tx_ok:    bool&,
 ) -> bool {
     let n = net::tcp_send(stream.upstream_fd, raw);
     if n > 0 {
@@ -139,6 +140,8 @@ fn drain_h2_fixed_req_body_plain_once(
     }
     if n == -2 {
         let _ = spill_h2_fixed_req_body_to_tx(w, stream, activity);
+    } else {
+        tx_ok = false;
     }
     return false;
 }
@@ -148,6 +151,7 @@ fn drain_h2_fixed_req_body_tls_once(
     stream:   dataplane::H2StreamSlot&,
     raw:      const u8[:],
     activity: bool&,
+    tx_ok:    bool&,
 ) -> bool {
     let wn, st = tls::tls_endpoint_write_app(stream.upstream_tls, raw);
     if wn > 0 {
@@ -156,8 +160,12 @@ fn drain_h2_fixed_req_body_tls_once(
         consume_h2_fixed_req_body(w, stream, wn);
         activity = true;
     }
+    guard dataplane_internal::is_tls_rx_recoverable(st) else {
+        tx_ok = false;
+        return false;
+    }
     if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
-        let _ = flush_stream_upstream_tls_tx(w, stream);
+        if !flush_stream_upstream_tls_tx(w, stream) { tx_ok = false; }
         return false;
     }
     return st == tls::TlsBackendStatus.Ok;
@@ -169,6 +177,7 @@ fn drain_h2_fixed_req_body_direct(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
+    tx_ok:    bool&,
 ) -> bool {
     while stream.req_body_bytes > 0 {
         let cap_take: i64 = if !stream.has_upstream_tls { 65536 } else { 16384 };
@@ -179,10 +188,11 @@ fn drain_h2_fixed_req_body_direct(
                 w, stream.req_body_head_slab, w.tx_wire_scratch[..], max_take,
             );
             guard n_coal > 0 && n_coal <= w.tx_wire_scratch.len else { break; }
+            let coal_slice = w.tx_wire_scratch[..n_coal];
             let cont = if !stream.has_upstream_tls {
-                drain_h2_fixed_req_body_plain_once(w, stream, w.tx_wire_scratch[..n_coal], activity)
+                drain_h2_fixed_req_body_plain_once(w, stream, coal_slice, activity, tx_ok)
             } else {
-                drain_h2_fixed_req_body_tls_once(w, stream, w.tx_wire_scratch[..n_coal], activity)
+                drain_h2_fixed_req_body_tls_once(w, stream, coal_slice, activity, tx_ok)
             };
             if !cont { break; }
             continue;
@@ -191,14 +201,14 @@ fn drain_h2_fixed_req_body_direct(
         guard raw.len > 0 else { break; }
         guard raw.len <= stream.req_remaining else { return false; }
         let cont = if !stream.has_upstream_tls {
-            drain_h2_fixed_req_body_plain_once(w, stream, raw, activity)
+            drain_h2_fixed_req_body_plain_once(w, stream, raw, activity, tx_ok)
         } else {
-            drain_h2_fixed_req_body_tls_once(w, stream, raw, activity)
+            drain_h2_fixed_req_body_tls_once(w, stream, raw, activity, tx_ok)
         };
         if !cont { break; }
     }
     if stream.has_upstream_tls && stream.upstream_tls_wire_pending {
-        let _ = flush_stream_upstream_tls_tx(w, stream);
+        if !flush_stream_upstream_tls_tx(w, stream) { tx_ok = false; }
     }
     return true;
 }
@@ -229,10 +239,11 @@ fn drain_h2_fixed_req_body(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
+    tx_ok:    bool&,
 ) -> bool {
     if stream.req_body_bytes > 0 {
         if stream.upstream_tx_buf_idx < 0 && stream.relay_buf_idx < 0 && stream.upstream_fd >= 0 {
-            guard drain_h2_fixed_req_body_direct(w, stream, activity) else { return false; }
+            guard drain_h2_fixed_req_body_direct(w, stream, activity, tx_ok) else { return false; }
         } else if stream.relay_buf_idx >= 0 {
             guard drain_h2_fixed_req_body_relay(w, stream, activity) else { return false; }
         }
@@ -247,6 +258,7 @@ fn drain_h2_req_body_slabs_to_relay(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
+    tx_ok:    bool&,
 ) -> bool {
     if stream.req_body_bytes == 0 && stream.req_end_flushed {
         return true;
@@ -254,7 +266,7 @@ fn drain_h2_req_body_slabs_to_relay(
     if stream.req_body_mode == proxy::StreamBodyMode.Chunked {
         return drain_h2_chunked_req_body(w, stream);
     }
-    return drain_h2_fixed_req_body(w, stream, activity);
+    return drain_h2_fixed_req_body(w, stream, activity, tx_ok);
 }
 
 // Parses an HTTP/1.x upstream response head block from `raw` using `out_arena`,
@@ -707,8 +719,8 @@ fn flush_h2_req_body_and_io(
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return false; }
     let stream .= w.h2_streams[si];
-    let tx_ok_pre = pump_h2_stream_tx_to_upstream(w, stream);
-    guard drain_h2_req_body_slabs_to_relay(w, stream, activity) else {
+    var tx_ok_pre = pump_h2_stream_tx_to_upstream(w, stream);
+    guard drain_h2_req_body_slabs_to_relay(w, stream, activity, tx_ok_pre) else {
         fail_h2_stream_upstream(
             w, snap, dec, stream_idx, rfc::STATUS_BAD_REQUEST, "Bad Request",
             dataplane::TelemetryOutcomeFlag.Normal, now_ns,
@@ -717,7 +729,7 @@ fn flush_h2_req_body_and_io(
     }
     if drain_relay_c2u_to_upstream_tx(w, stream) { activity = true; }
     if stream.req_end_seen && !stream.req_end_flushed && stream.req_body_bytes == 0 {
-        guard drain_h2_req_body_slabs_to_relay(w, stream, activity) else {
+        guard drain_h2_req_body_slabs_to_relay(w, stream, activity, tx_ok_pre) else {
             fail_h2_stream_upstream(
                 w, snap, dec, stream_idx, rfc::STATUS_BAD_REQUEST, "Bad Request",
                 dataplane::TelemetryOutcomeFlag.Normal, now_ns,

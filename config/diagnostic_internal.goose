@@ -4,7 +4,7 @@
 namespace config_internal;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import .types;
 import .validate_core_internal;
 import .validate_listeners_internal;
@@ -51,6 +51,7 @@ fn listener_problem_path(
     guard config::is_valid_bind_host(l.bind_host[..]) else { return ".bind_host"; }
     guard l.bind_port > 0 else { return ".bind_port"; }
     guard validate_listener_mtls(l) else { return ".client_auth"; }
+    guard validate_listener_allowed_groups(l) else { return ".allowed_groups"; }
     guard (l.tls.cert_file.len > 0) == (l.tls.key_file.len > 0) else { return ".tls"; }
     if l.protocol == config::ListenerProtocol.Tcp {
         guard l.tcp_pool.len > 0 else { return ".tcp_pool"; }

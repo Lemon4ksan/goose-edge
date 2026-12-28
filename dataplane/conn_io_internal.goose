@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import state.state;
 import .types;
@@ -382,7 +382,10 @@ fn coalesce_tls_app_tx<B, W>(
     wire_pending: bool&,
     scratch:      u8[:],
 ) -> bool {
-    guard app_tx.len > 0 && tls::tls_endpoint_is_established(ep) else { return true; }
+    guard app_tx.len > 0 else { return true; }
+    if !tls::tls_endpoint_is_established(ep) {
+        return !ep.closed && !ep.established && !ep.peer_closed;
+    }
     for _ in 4 {
         guard app_tx.len > 0 && (tls_tx.cap - tls_tx.len) >= 17000 else { break; }
         let wn, wst = tls::tls_endpoint_write_app(ep, app_tx[..]);
@@ -443,34 +446,11 @@ fn flush_upstream_tls_handshake_tx(w: dataplane::WorkerRuntime&, slot: dataplane
     return flush_raw_wire_buf(slot.upstream_fd, tbuf.tx);
 }
 
-fn flush_client_tls_tx_buf<B>(
-    w:      dataplane::WorkerRuntime&,
-    slot:   dataplane::ConnSlot&,
-    app_tx: B&,
-) -> bool {
-    let has_app = app_tx.len > 0;
-    if !has_app && slot.client_tls_buf_idx < 0 && !slot.client_tls_wire_pending {
-        return true;
-    }
-    guard ensure_conn_client_tls_buf(w, slot) else { return false; }
-    let ti = slot.client_tls_buf_idx as i64;
-    guard ti >= 0 && ti < w.tls_bufs.len else { return false; }
-    let ttx .= w.tls_bufs[ti].tx;
-    return flush_tls_side_tx(
-        slot.client_fd, slot.client_tls, app_tx,
-        ttx, slot.client_tls_wire_pending, w.io_scratch[..],
-    );
-}
-
 fn flush_client_tls_tx(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
     bi:   i64,
 ) -> bool {
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        return flush_client_tls_tx_buf(w, slot, w.tunnel_bufs[tbi].client_tx);
-    }
     let has_app = bi >= 0 && bi < w.h1_bufs.len && w.h1_bufs[bi].client_tx.len > 0;
     if !has_app && slot.client_tls_buf_idx < 0 && !slot.client_tls_wire_pending {
         return true;
@@ -494,13 +474,20 @@ fn flush_client_tls_tx(
 }
 
 fn flush_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+    if slot.is_tcp_stream {
+        var ignored_w = false;
+        var ignored_m = false;
+        let added, ok = flush_tcp_dir_buf(
+            w, slot.client_fd, slot.tcp_u2c_buf_idx, ignored_w, ignored_m,
+        );
+        if added > 0 {
+            slot.bytes_sent = goose_core::add_sat_u64(slot.bytes_sent, added as u64);
+        }
+        return ok;
+    }
     let bi = slot.h1_buf_idx as i64;
     if slot.has_client_tls {
         return flush_client_tls_tx(w, slot, bi);
-    }
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        return flush_plain_side_tx(slot.client_fd, w.tunnel_bufs[tbi].client_tx);
     }
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
     return flush_plain_side_tx(slot.client_fd, w.h1_bufs[bi].client_tx);
@@ -539,9 +526,12 @@ fn flush_upstream_tx_buf<B>(
 
 fn flush_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 else { return true; };
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        return flush_upstream_tx_buf(w, slot, w.tunnel_bufs[tbi].upstream_tx);
+    if slot.is_tcp_stream {
+        var ignored_m = false;
+        let _, ok = flush_tcp_dir_buf(
+            w, slot.upstream_fd, slot.tcp_c2u_buf_idx, slot.upstream_wrote_any, ignored_m,
+        );
+        return ok;
     }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return true; }
@@ -807,23 +797,7 @@ fn pump_client_head_or_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlo
     return pump_client_into_buf(w, slot, w.head_4k_bufs[b4].data);
 }
 
-fn pump_client_rx_into<B>(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&, app_rx: B&) -> bool {
-    if slot.head_64k_buf_idx >= 0 {
-        drain_head_64k_spill_into_buf(w, slot, app_rx);
-        if slot.head_64k_buf_idx >= 0 {
-            return true;
-        }
-    }
-    return pump_client_into_buf(w, slot, app_rx);
-}
-
 fn pump_client_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
-    if slot.is_tcp_stream {
-        guard ensure_conn_tunnel_buf(w, slot) else { return false; }
-        let tbi = slot.tunnel_buf_idx as i64;
-        guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
-        return pump_client_rx_into(w, slot, w.tunnel_bufs[tbi].client_rx);
-    }
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
@@ -852,12 +826,6 @@ fn pump_upstream_rx_into<B>(w: dataplane::WorkerRuntime&, slot: dataplane::ConnS
 
 fn pump_upstream_rx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.upstream_fd >= 0 else { return true; };
-    if slot.is_tcp_stream {
-        guard ensure_conn_tunnel_buf(w, slot) else { return false; }
-        let tbi = slot.tunnel_buf_idx as i64;
-        guard tbi >= 0 && tbi < w.tunnel_bufs.len else { return false; }
-        return pump_upstream_rx_into(w, slot, w.tunnel_bufs[tbi].upstream_rx);
-    }
     guard ensure_conn_h1_buf(w, slot) else { return false; }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return false; }
@@ -957,6 +925,7 @@ fn build_listener_openssl_server_ctx(
         enable_session_tickets: true,
         enable_pq_hybrid:       lcfg.tls_enable_mlkem,
         require_client_cert:    lcfg.client_auth == config::ClientAuthMode.Required,
+        allowed_groups:         lcfg.allowed_groups,
         ..
     };
     if cfg.require_client_cert {
@@ -1018,6 +987,10 @@ fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     var h = tls_sig_mix_u64(h_in, lcfg.alpn_protocols.len as u64);
     for &tok in lcfg.alpn_protocols {
         h = tls_sig_mix_slice(h, tok[..]);
+    }
+    var grp_wire: u8[..128] = [];
+    if lcfg.allowed_groups.len > 0 && tls::format_ossl_groups_list(lcfg.allowed_groups[..], grp_wire) {
+        h = tls_sig_mix_slice(h, grp_wire[..]);
     }
     return h;
 }
@@ -1205,6 +1178,7 @@ fn open_sni_mtls_override_endpoint(
     };
     cfg.min_version = lcfg.tls_min_version;
     cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem || lcfg.tls_require_mlkem;
+    cfg.allowed_groups = lcfg.allowed_groups;
     cfg.is_server = true;
     cfg.defer_sni_credentials = false;
     cfg.require_alpn_match = true;
@@ -1262,6 +1236,7 @@ fn open_server_tls_for_slot(
     reset_worker_tls_cfg_scratch(cfg);
     cfg.min_version = lcfg.tls_min_version;
     cfg.enable_pq_hybrid = lcfg.tls_enable_mlkem || lcfg.tls_require_mlkem;
+    cfg.allowed_groups = lcfg.allowed_groups;
     cfg.is_server = true;
     cfg.defer_sni_credentials = true;
     cfg.require_alpn_match = true;

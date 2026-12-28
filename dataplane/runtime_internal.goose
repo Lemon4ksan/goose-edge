@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .runtime_types;
@@ -190,10 +190,6 @@ fn slot_client_rx_len(
     slot: const dataplane::ConnSlot&,
 ) -> i64 {
     let spill = slot_head_64k_spill_len(w, slot);
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len {
-        return goose_core::add_sat_i64(w.tunnel_bufs[ti].client_rx.len, spill);
-    }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
         return goose_core::add_sat_i64(w.h1_bufs[bi].client_rx.len, spill);
@@ -212,9 +208,8 @@ inline fn slot_upstream_rx_has_room(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len {
-        return w.tunnel_bufs[ti].upstream_rx.len < w.tunnel_bufs[ti].upstream_rx.cap;
+    if slot.is_tcp_stream && slot.stage == dataplane::ConnStage.WsTunnel {
+        return tcp_dir_buf_len(w, slot.tcp_u2c_buf_idx) == 0;
     }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
@@ -227,10 +222,6 @@ inline fn slot_client_tx_has_room(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len {
-        return w.tunnel_bufs[ti].client_tx.len < w.tunnel_bufs[ti].client_tx.cap;
-    }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
         return w.h1_bufs[bi].client_tx.len < w.h1_bufs[bi].client_tx.cap;
@@ -242,10 +233,6 @@ inline fn slot_upstream_tx_has_room(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len {
-        return w.tunnel_bufs[ti].upstream_tx.len < w.tunnel_bufs[ti].upstream_tx.cap;
-    }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
         return w.h1_bufs[bi].upstream_tx.len < w.h1_bufs[bi].upstream_tx.cap;
@@ -254,24 +241,20 @@ inline fn slot_upstream_tx_has_room(
 }
 
 fn slot_client_tx_len(w: const dataplane::WorkerRuntime&, slot: const dataplane::ConnSlot&) -> i64 {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len { return w.tunnel_bufs[ti].client_tx.len; }
+    if slot.is_tcp_stream { return tcp_dir_buf_len(w, slot.tcp_u2c_buf_idx); }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len { return w.h1_bufs[bi].client_tx.len; }
     return 0;
 }
 
 fn slot_upstream_tx_len(w: const dataplane::WorkerRuntime&, slot: const dataplane::ConnSlot&) -> i64 {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len { return w.tunnel_bufs[ti].upstream_tx.len; }
+    if slot.is_tcp_stream { return tcp_c2u_pending_len(w, slot); }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len { return w.h1_bufs[bi].upstream_tx.len; }
     return 0;
 }
 
 fn slot_upstream_rx_len(w: const dataplane::WorkerRuntime&, slot: const dataplane::ConnSlot&) -> i64 {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len { return w.tunnel_bufs[ti].upstream_rx.len; }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len { return w.h1_bufs[bi].upstream_rx.len; }
     return 0;
@@ -281,13 +264,8 @@ inline fn slot_client_rx_has_room(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
-    let ti = slot.tunnel_buf_idx as i64;
-    if ti >= 0 && ti < w.tunnel_bufs.len {
-        let b64 = slot.head_64k_buf_idx as i64;
-        if b64 >= 0 && b64 < w.head_64k_bufs.len && w.head_64k_bufs[b64].data.len > 0 {
-            return false;
-        }
-        return w.tunnel_bufs[ti].client_rx.len < w.tunnel_bufs[ti].client_rx.cap;
+    if slot.is_tcp_stream && slot.stage == dataplane::ConnStage.WsTunnel {
+        return tcp_c2u_pending_len(w, slot) == 0;
     }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
@@ -704,12 +682,7 @@ fn close_slot_upstream(
     now_ns: u64,
 ) {
     close_slot_upstream_core(w, snap, slot, mode, now_ns);
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        w.tunnel_bufs[tbi].upstream_rx.clear();
-        w.tunnel_bufs[tbi].upstream_tx.clear();
-        return;
-    }
+    if slot.tcp_c2u_buf_idx >= 0 { free_stream_io_buf(w, slot.tcp_c2u_buf_idx); }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {
         w.h1_bufs[bi].upstream_rx.clear();
@@ -911,13 +884,10 @@ fn emit_h1_slot_access_log(
         state::AccessLogProto.Http1
     };
     let bi = slot.h1_buf_idx as i64;
-    let tbi = slot.tunnel_buf_idx as i64;
     var m_buf:   u8[..16]  = [];
     var uri_buf: u8[..256] = [];
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        let tb .= w.tunnel_bufs[tbi];
-        set_bounded_log_str(m_buf, tb.req_head.method[..]);
-        set_bounded_log_str(uri_buf, tb.req_head.uri[..]);
+    if slot.is_tcp_stream {
+        set_bounded_log_str(m_buf, "TCP");
     } else if bi >= 0 && bi < w.h1_bufs.len {
         let h1 .= w.h1_bufs[bi];
         set_bounded_log_str(m_buf, h1.req_head.method[..]);
@@ -1139,15 +1109,6 @@ fn release_idle_h2_conn_bufs(w: dataplane::WorkerRuntime&, slot: dataplane::Conn
 fn release_idle_conn_h1_buf_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
     release_idle_head_bufs_if_empty(w, slot);
     release_idle_client_tls_buf_if_empty(w, slot);
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        let tb .= w.tunnel_bufs[tbi];
-        if tb.client_rx.len == 0 && tb.client_tx.len == 0 &&
-            tb.upstream_rx.len == 0 && tb.upstream_tx.len == 0 {
-            free_tunnel_buf(w, slot.tunnel_buf_idx);
-        }
-        return;
-    }
     let bi = slot.h1_buf_idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else { return; }
     let b .= w.h1_bufs[bi];
@@ -1169,10 +1130,7 @@ fn reset_slot_request_state(w: dataplane::WorkerRuntime&, slot: dataplane::ConnS
     if bi >= 0 && bi < w.h1_bufs.len {
         dataplane::reset_proxy_request_head(w.h1_bufs[bi].req_head);
     }
-    let tbi = slot.tunnel_buf_idx as i64;
-    if tbi >= 0 && tbi < w.tunnel_bufs.len {
-        dataplane::reset_proxy_request_head(w.tunnel_bufs[tbi].req_head);
-    }
+    free_tcp_tunnel_bufs(w, slot);
     if slot.relay_buf_idx >= 0 {
         free_relay_buf(w, slot.relay_buf_idx);
     }
@@ -1238,7 +1196,7 @@ fn reset_conn_slot_all(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&)
     slot_release_tracked_ip(w, slot);
     free_conn_slot_head_bufs(w, slot);
     if slot.h1_buf_idx >= 0 { free_h1_conn_buf(w, slot.h1_buf_idx); }
-    if slot.tunnel_buf_idx >= 0 { free_tunnel_buf(w, slot.tunnel_buf_idx); }
+    free_tcp_tunnel_bufs(w, slot);
     if slot.relay_buf_idx >= 0 { free_relay_buf(w, slot.relay_buf_idx); }
     if slot.client_tls_buf_idx >= 0 { free_tls_side_buf(w, slot.client_tls_buf_idx); }
     if slot.upstream_tls_buf_idx >= 0 { free_tls_side_buf(w, slot.upstream_tls_buf_idx); }

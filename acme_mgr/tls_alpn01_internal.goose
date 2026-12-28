@@ -6,7 +6,7 @@ namespace acme_mgr_internal;
 import std;
 import json;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import .storage_internal;
 import .tls_alpn01;

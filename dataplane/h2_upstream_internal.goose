@@ -5,7 +5,7 @@ namespace dataplane_internal;
 
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import state.state;
 import .types;
 import .proxy_core_internal;
@@ -332,6 +332,7 @@ fn pump_h2_stream_tx_to_upstream(w: dataplane::WorkerRuntime&, stream: dataplane
                 utx.compact_wire_buffer(wn);
                 stream.upstream_tls_wire_pending = true;
             }
+            guard dataplane_internal::is_tls_rx_recoverable(st) else { return false; }
             if st == tls::TlsBackendStatus.WantWrite || wn == 0 { break; }
             guard st == tls::TlsBackendStatus.Ok else { return false; }
         }
@@ -393,6 +394,7 @@ fn send_h2_up_head_slabs_tls_direct(w: dataplane::WorkerRuntime&, stream: datapl
                 w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes, wn,
             );
         }
+        guard dataplane_internal::is_tls_rx_recoverable(st) else { return false; }
         if st == tls::TlsBackendStatus.WantWrite || wn == 0 {
             break;
         }

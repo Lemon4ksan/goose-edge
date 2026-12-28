@@ -6,7 +6,7 @@ namespace config;
 import std;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.7.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -153,6 +153,7 @@ struct ListenerConfig {
     tls_enable_mlkem:         bool                = true,
     tls_backend:              TlsBackendPolicy    = TlsBackendPolicy.Auto,
     tls_require_mlkem:        bool                = false,
+    allowed_groups:           u16[..8]            = [],
     client_ca_file:           u8[..256]           = [],
     client_auth:              ClientAuthMode      = ClientAuthMode.None,
     client_cert_header:       bool                = false,
