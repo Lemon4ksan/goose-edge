@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Lemon4ksan
+
+name: CodeQL
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'shim/**'
+      - '**/*.c'
+      - '**/*.h'
+      - 'scripts/**/*.py'
+      - 'bench/**/*.py'
+      - '.github/workflows/codeql.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'shim/**'
+      - '**/*.c'
+      - '**/*.h'
+      - 'scripts/**/*.py'
+      - 'bench/**/*.py'
+      - '.github/workflows/codeql.yml'
+  schedule:
+    - cron: '25 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect CodeQL targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      c_code: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.c_code == 'true' }}
+      python_code: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.python_code == 'true' }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Filter file paths
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        with:
+          filters: |
+            c_code:
+              - 'shim/**'
+              - '**/*.c'
+              - '**/*.h'
+              - '.github/workflows/codeql.yml'
+            python_code:
+              - 'scripts/**/*.py'
+              - 'bench/**/*.py'
+              - '.github/workflows/codeql.yml'
+
+  analyze-c:
+    name: CodeQL (c-cpp)
+    needs: changes
+    if: needs.changes.outputs.c_code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+
+      - name: Build Linux C shim
+        shell: bash
+        run: |
+          gcc -Wall -Wextra -Werror -c shim/edge_env.c
+          rm -f -- *.o
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:c-cpp"
+
+  analyze-python:
+    name: CodeQL (python)
+    needs: changes
+    if: needs.changes.outputs.python_code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: python
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:python"
