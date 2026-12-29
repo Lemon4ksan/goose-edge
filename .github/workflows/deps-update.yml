@@ -20,7 +20,7 @@ jobs:
     # Switch @main to @v0.2.0 after Lemon4ksan/goose-dev releases deps-update.
     uses: Lemon4ksan/goose-dev/.github/workflows/deps-update.yml@main
     with:
-      import_files: ".github/workflows/ci.yml"
+      import_files: ".github/workflows/ci.yml,bench/*/Dockerfile"
       goose_release_files: ".github/workflows/ci.yml,.github/workflows/release-artifacts.yml,bench/*/Dockerfile"
       lit_release_files: ".github/workflows/ci.yml"
       labels: "dependencies"
