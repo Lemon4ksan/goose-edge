@@ -12,13 +12,12 @@ updates:
       include: "scope"
     labels:
       - "dependencies"
+      - "ci"
+    open-pull-requests-limit: 2
     groups:
-      github-actions-minor-patch:
+      github-actions:
         patterns:
           - "*"
-        update-types:
-          - "minor"
-          - "patch"
     ignore:
       # Keep reusable workflow SHA and goose_dev_spec SHA in sync together.
       - dependency-name: "Lemon4ksan/goose-dev*"
