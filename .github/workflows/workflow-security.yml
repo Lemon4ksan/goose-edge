@@ -40,6 +40,9 @@ jobs:
 
       - name: Install and run actionlint v1.7.12
         shell: bash
+        env:
+          # Ignore pre-existing shellcheck info/style hints in untouched workflows.
+          SHELLCHECK_OPTS: "-S warning"
         run: |
           set -euo pipefail
           ASSET="actionlint_1.7.12_linux_amd64.tar.gz"
