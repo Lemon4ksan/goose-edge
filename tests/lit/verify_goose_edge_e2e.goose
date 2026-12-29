@@ -8,6 +8,8 @@ import json;
 import crypto from "SorinS/goose-crypto@v1.0.0";
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
 import url from "Lemon4ksan/goose-url@v0.1.0";
+import cli from "Lemon4ksan/goose-cli@v0.1.0";
+import goose_path from "Lemon4ksan/goose-path@v0.1.0";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import edge from "../..";
@@ -857,12 +859,27 @@ fn verify_cli_flag_parser() {
     let args_help: const u8[:][2] = ["goose-edge", "--help"];
     assert(gateway::parse_cli_flags(args_help[..], cli) && cli.show_help);
 
+    let args_help_bad: const u8[:][2] = ["goose-edge", "--help=1"];
+    assert(!gateway::parse_cli_flags(args_help_bad[..], cli));
+
     let args_cfg: const u8[:][4] = ["goose-edge", "--check-config", "--config", "cfg.json"];
     assert(gateway::parse_cli_flags(args_cfg[..], cli));
     assert(cli.check_config && !cli.show_help && cli.config_path[..] == "cfg.json");
 
+    let args_cfg_eq: const u8[:][2] = ["goose-edge", "--config=edge.json"];
+    assert(gateway::parse_cli_flags(args_cfg_eq[..], cli));
+    assert(!cli.check_config && !cli.show_help && cli.config_path[..] == "edge.json");
+
+    let args_cfg_ctl: const u8[:][3] = ["goose-edge", "--config", "bad\x01.json"];
+    assert(!gateway::parse_cli_flags(args_cfg_ctl[..], cli));
+
     let args_bad: const u8[:][2] = ["goose-edge", "--bogus"];
     assert(!gateway::parse_cli_flags(args_bad[..], cli));
+
+    let _, ok_reserved = acme_mgr_internal::validate_and_normalize_domain_stem("CON.example");
+    assert(!ok_reserved);
+    let _, ok_valid_dom = acme_mgr_internal::validate_and_normalize_domain_stem("Edge.Example");
+    assert(ok_valid_dom);
 }
 
 fn wait_gateway_ready(gw_ready: const core::SpscRing&) -> bool {

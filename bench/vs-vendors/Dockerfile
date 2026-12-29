@@ -38,7 +38,7 @@ RUN gcc -O3 -march=native -std=c11 -pthread /tmp/upstream.c -o /out/upstream && 
 
 # Pre-fetch transitive packages into GOOSE_HOME once so local --build-context wing works offline
 RUN mkdir -p /tmp/prefetch && \
-    printf 'import crypto from "SorinS/goose-crypto@v1.0.0";\nimport goose_core from "Lemon4ksan/goose-core@v0.1.0";\nimport url from "Lemon4ksan/goose-url@v0.1.0";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
+    printf 'import crypto from "SorinS/goose-crypto@v1.0.0";\nimport goose_core from "Lemon4ksan/goose-core@v0.1.0";\nimport url from "Lemon4ksan/goose-url@v0.1.0";\nimport cli from "Lemon4ksan/goose-cli@v0.1.0";\nimport goose_path from "Lemon4ksan/goose-path@v0.1.0";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
     goose fetch /tmp/prefetch/stub.goose && \
     rm -rf /tmp/prefetch
 
