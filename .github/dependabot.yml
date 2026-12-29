@@ -19,3 +19,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Keep reusable workflow SHA and goose_dev_spec SHA in sync together.
+      - dependency-name: "Lemon4ksan/goose-dev*"
