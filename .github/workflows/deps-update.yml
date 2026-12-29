@@ -1,0 +1,29 @@
+name: Goose dependency updates
+
+on:
+  schedule:
+    - cron: "15 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print planned updates without opening PRs"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  deps-update:
+    uses: Lemon4ksan/goose-dev/.github/workflows/deps-update.yml@b73d0150cf2053b9e76c45bc91955b1c62721941
+    with:
+      goose_dev_spec: "git+https://github.com/Lemon4ksan/goose-dev.git@b73d0150cf2053b9e76c45bc91955b1c62721941"
+      import_files: ".github/workflows/ci.yml,bench/*/Dockerfile"
+      goose_release_files: ".github/workflows/ci.yml,.github/workflows/release-artifacts.yml,bench/*/Dockerfile"
+      lit_release_files: ".github/workflows/ci.yml"
+      labels: "dependencies"
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets:
+      token: ${{ secrets.DEPS_UPDATE_TOKEN }}
