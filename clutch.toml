@@ -1,4 +1,4 @@
-# Optional modular C-backend configuration for goose-edge (clutch 0.1.0).
+# Optional modular C-backend configuration for goose-edge (clutch 0.2.1+).
 # Automatically loaded by clutch when present on PATH (set GOOSE_NO_CLUTCH=1 to bypass).
 
 [build]
@@ -7,6 +7,8 @@ coalesce_kb = 96
 jobs = 0          # 0 = auto (capped dynamically by CPU count and free RAM)
 lto = "none"      # "none" or "thin" (requires clang/mingw-clang/clang-cl + lld)
 keep_shards = false
+cache_max_gb = 4
+cache_max_days = 14
 
 [toolchain]
 cc = "auto"       # "auto" selects mingw-clang on Windows, gcc/clang on Unix
