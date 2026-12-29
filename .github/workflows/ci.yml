@@ -211,6 +211,66 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $bin.DirectoryName
           Add-Content -Path $env:GITHUB_ENV -Value "GOOSE_CC=gcc"
 
+      - name: Set up clutch v0.2.1 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLUTCH_VER="v0.2.1"
+          ASSET="clutch-${CLUTCH_VER}-linux-x64.tar.gz"
+          SHA="1dd0c4b82daef89917788bfcac010bd4bdfa32a2944b8c8cc62f3539ce73e14c"
+          DIR="${RUNNER_TEMP}/clutch-bin"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
+            "https://github.com/Lemon4ksan/clutch/releases/download/${CLUTCH_VER}/${ASSET}"
+          echo "${SHA}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "$DIR"
+          chmod +x "$DIR/clutch"
+          echo "$DIR" >> "$GITHUB_PATH"
+          echo "CLUTCH_REAL_CC=gcc" >> "$GITHUB_ENV"
+          "$DIR/clutch" version
+
+      - name: Set up clutch v0.2.1 (macOS arm64)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLUTCH_VER="v0.2.1"
+          ASSET="clutch-${CLUTCH_VER}-macos-arm64.tar.gz"
+          SHA="8398df0ee9b20fb38753a2267de4567b93cdeb06e7473713b752e4295e0022d4"
+          DIR="${RUNNER_TEMP}/clutch-bin"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
+            "https://github.com/Lemon4ksan/clutch/releases/download/${CLUTCH_VER}/${ASSET}"
+          echo "${SHA}  ${RUNNER_TEMP}/${ASSET}" | shasum -a 256 -c -
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "$DIR"
+          chmod +x "$DIR/clutch"
+          echo "$DIR" >> "$GITHUB_PATH"
+          echo "CLUTCH_REAL_CC=clang" >> "$GITHUB_ENV"
+          "$DIR/clutch" version
+
+      - name: Set up clutch v0.2.1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v0.2.1"
+          $asset = "clutch-$ver-windows-x64.zip"
+          $expectedSha = "87d4230c5839d802fcaf8b4372e5a9666cd89d0997135c77c940f4e2d07e7461"
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          $dir = Join-Path $env:RUNNER_TEMP "clutch-bin"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          curl.exe -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o $zip `
+            "https://github.com/Lemon4ksan/clutch/releases/download/$ver/$asset"
+          $actualSha = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actualSha -ne $expectedSha) { throw "SHA256 mismatch for ${asset}: $actualSha" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Remove-Item -Force $zip
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          Add-Content -Path $env:GITHUB_ENV -Value "CLUTCH_REAL_CC=gcc"
+          Add-Content -Path $env:GITHUB_ENV -Value "CLUTCH_BIN=$(Join-Path $dir 'clutch.exe')"
+          & (Join-Path $dir "clutch.exe") version
+
       - name: Compile C shim
         shell: bash
         run: |
@@ -231,15 +291,20 @@ jobs:
       - name: Build goose-edge binary and verify CLI smoke checks
         shell: bash
         run: |
-          CC_FLAG="--cc gcc"
+          CC_BIN="gcc"
+          if [ -n "${CLUTCH_BIN:-}" ] && [ -x "${CLUTCH_BIN}" ]; then
+            CC_BIN="${CLUTCH_BIN}"
+          elif command -v clutch >/dev/null 2>&1; then
+            CC_BIN="$(command -v clutch)"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            CC_BIN="clang"
+          fi
           EXT=""
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            CC_FLAG="--cc clang"
-          elif [ "${{ runner.os }}" = "Windows" ]; then
+          if [ "${{ runner.os }}" = "Windows" ]; then
             EXT=".exe"
           fi
           mkdir -p build
-          goose build --offline -O2 ${CC_FLAG} cmd/goose-edge/main.goose -o "build/goose-edge${EXT}"
+          goose build --offline -O2 --cc "${CC_BIN}" cmd/goose-edge/main.goose -o "build/goose-edge${EXT}"
           "./build/goose-edge${EXT}" --help
           "./build/goose-edge${EXT}" --check-config --config config.example.json
 
@@ -258,11 +323,16 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             REPO_DIR="$(pwd -W)"
           fi
-          CC_FLAG="--cc gcc"
+          CC_BIN="gcc"
+          if [ -n "${CLUTCH_BIN:-}" ] && [ -x "${CLUTCH_BIN}" ]; then
+            CC_BIN="${CLUTCH_BIN}"
+          elif command -v clutch >/dev/null 2>&1; then
+            CC_BIN="$(command -v clutch)"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            CC_BIN="clang"
+          fi
           EXT=""
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            CC_FLAG="--cc clang"
-          elif [ "${{ runner.os }}" = "Windows" ]; then
+          if [ "${{ runner.os }}" = "Windows" ]; then
             EXT=".exe"
           fi
           TMP_DIR="${RUNNER_TEMP:-/tmp}/edge_consumer_smoke"
@@ -286,7 +356,7 @@ jobs:
           EOF
 
           goose check --offline "$TMP_DIR/use_edge.goose"
-          goose build --offline ${CC_FLAG} -O2 -o "$TMP_DIR/use_edge${EXT}" "$TMP_DIR/use_edge.goose"
+          goose build --offline --cc "${CC_BIN}" -O2 -o "$TMP_DIR/use_edge${EXT}" "$TMP_DIR/use_edge.goose"
           "$TMP_DIR/use_edge${EXT}"
           rm -rf "$TMP_DIR"
 
@@ -306,6 +376,23 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential gcc curl ca-certificates
           curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz | sudo tar -xz -C /opt
           sudo ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose
+
+      - name: Set up clutch v0.2.1
+        run: |
+          set -euo pipefail
+          CLUTCH_VER="v0.2.1"
+          ASSET="clutch-${CLUTCH_VER}-linux-x64.tar.gz"
+          SHA="1dd0c4b82daef89917788bfcac010bd4bdfa32a2944b8c8cc62f3539ce73e14c"
+          DIR="${RUNNER_TEMP}/clutch-bin"
+          mkdir -p "$DIR"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
+            "https://github.com/Lemon4ksan/clutch/releases/download/${CLUTCH_VER}/${ASSET}"
+          echo "${SHA}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "$DIR"
+          chmod +x "$DIR/clutch"
+          echo "$DIR" >> "$GITHUB_PATH"
+          echo "CLUTCH_REAL_CC=gcc" >> "$GITHUB_ENV"
+          "$DIR/clutch" version
 
       - name: Fetch pinned packages and typecheck all entrypoints
         run: |
@@ -335,6 +422,6 @@ jobs:
             verify_mtls_outlier_retry \
             verify_architecture_contracts; do
             echo "=== Building and running tests/lit/${t}.goose ==="
-            goose build --offline -O0 --cc gcc "tests/lit/${t}.goose" -o "build/${t}"
+            goose build --offline -O0 --cc "$(command -v clutch)" "tests/lit/${t}.goose" -o "build/${t}"
             "./build/${t}"
           done
