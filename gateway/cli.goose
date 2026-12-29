@@ -3,6 +3,7 @@
 // Public CLI flag parser for `goose-edge`.
 namespace gateway;
 
+import cli from "Lemon4ksan/goose-cli@v0.1.0";
 import .types;
 import .cli_internal;
 
@@ -14,14 +15,11 @@ import .cli_internal;
 //   returns: true, out = { check_config: true, config_path: "edge.json", .. }
 fn parse_cli_flags(argv: const u8[:][:], out: CliArgs&) -> bool {
     out = CliArgs { .. };
-    var skip_next = false;
-    for i in argv.len {
-        if i == 0 { continue; }
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        guard gateway_internal::step_cli_arg(argv, i, skip_next, out) else {
+    var sc = cli::new_scanner(1);
+    loop {
+        let tok = cli::next(sc, argv);
+        if tok.kind == cli::TokenKind.End { break; }
+        guard gateway_internal::apply_cli_token(sc, argv, tok, out) else {
             out = CliArgs { .. };
             return false;
         }

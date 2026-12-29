@@ -4,6 +4,8 @@
 namespace gateway_internal;
 
 import std;
+import cli from "Lemon4ksan/goose-cli@v0.1.0";
+import goose_path from "Lemon4ksan/goose-path@v0.1.0";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 import config.config;
 import .types;
@@ -11,9 +13,7 @@ import .types;
 // ---- CLI Parsing & Config Loading ------------------------------------------
 
 fn print_gateway_usage() {
-    write_stdout(
-        "usage: goose-edge [--config <path>] [--check-config] [--help]\n\n",
-    );
+    write_stdout("usage: goose-edge [--config <path>] [--check-config] [--help]\n\n");
     write_stdout("Options:\n");
     write_stdout(
         "  --config <path>   Path to JSON configuration file (fallback: EDGE_CONFIG_PATH)\n",
@@ -24,33 +24,28 @@ fn print_gateway_usage() {
     write_stdout("  --help, -h        Show this help message\n");
 }
 
-inline fn step_cli_arg(
-    argv:      const u8[:][:],
-    idx:       i64,
-    skip_next: bool&,
-    out:       gateway::CliArgs&,
+fn apply_cli_token(
+    sc:   cli::Scanner&,
+    argv: const u8[:][:],
+    tok:  const cli::Token&,
+    out:  gateway::CliArgs&,
 ) -> bool {
-    guard idx >= 0 && idx < argv.len else { return false; }
-    let arg_s = argv[idx];
-    if arg_s == "--help" || arg_s == "-h" {
+    if cli::match_flag(tok, "help", 'h') {
+        guard cli::expect_no_value(tok) == cli::Error.Ok else { return false; }
         out.show_help = true;
         return true;
     }
-    if arg_s == "--check-config" {
+    if cli::match_flag(tok, "check-config") {
+        guard cli::expect_no_value(tok) == cli::Error.Ok else { return false; }
         out.check_config = true;
         return true;
     }
-    if arg_s == "--config" {
-        guard idx < argv.len - 1 else { return false; }
-        let val = argv[idx + 1];
-        guard val.len > 0 else { return false; }
-        skip_next = true;
+    if cli::match_flag(tok, "config") {
+        let val, err = cli::take_value(sc, argv);
+        guard err == cli::Error.Ok && val.len > 0 && !goose_path::has_control_byte(val) else {
+            return false;
+        }
         return out.config_path.try_set(val);
-    }
-    let cfg_eq, is_eq = arg_s.strip_prefix("--config=");
-    if is_eq {
-        guard cfg_eq.len > 0 else { return false; }
-        return out.config_path.try_set(cfg_eq);
     }
     return false;
 }

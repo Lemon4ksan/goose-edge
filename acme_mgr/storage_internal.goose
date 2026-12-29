@@ -6,6 +6,7 @@ namespace acme_mgr_internal;
 import std;
 import os;
 import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import goose_path from "Lemon4ksan/goose-path@v0.1.0";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
 
 namespace core = wing_core;
@@ -132,11 +133,7 @@ fn parse_p256_key_pem_strict(pem: const u8[:], out_priv: u8[32]&) -> bool {
 }
 
 fn is_valid_storage_path_chars(path: const u8[:], max_len: i64) -> bool {
-    guard path.len >= 1 && path.len <= max_len else { return false; }
-    for b in path {
-        guard b >= 0x20 && b != 0x7F else { return false; }
-    }
-    return true;
+    return path.len >= 1 && path.len <= max_len && !goose_path::has_control_byte(path);
 }
 
 fn trim_dir_tail(path: const u8[:]) -> const u8[:] {
@@ -196,10 +193,7 @@ fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
     var stem: u8[..264] = [];
     guard domain.len >= 1 && domain.len <= MAX_DOMAIN_NAME_LEN else { return stem, false; }
     guard domain.contains_byte('.') && !domain.eq_ascii_fold("account") else { return stem, false; }
-    guard !domain.contains_byte('/') && !domain.contains_byte('\\') &&
-        !domain.contains_byte('_') && !domain.contains_byte(':') else {
-        return stem, false;
-    }
+    guard !domain.contains_byte('_') else { return stem, false; }
 
     var label_src = domain;
     if domain.starts_with("*.") {
@@ -217,6 +211,10 @@ fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
         return stem, false;
     }
     goose_core::make_ascii_lowercase(stem[..]);
+    guard goose_path::validate_out_vfs_segment(stem[..], 264) == goose_path::Error.Ok else {
+        stem.clear();
+        return stem, false;
+    }
     return stem, true;
 }
 

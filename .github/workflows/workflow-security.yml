@@ -11,6 +11,7 @@ on:
       - '.github/actions/**'
       - '.github/dependabot.yml'
       - '.github/zizmor.yml'
+      - '**/*.goose'
   pull_request:
     branches: [ main ]
     paths:
@@ -18,6 +19,7 @@ on:
       - '.github/actions/**'
       - '.github/dependabot.yml'
       - '.github/zizmor.yml'
+      - '**/*.goose'
   workflow_dispatch:
 
 permissions:
@@ -28,8 +30,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect security scan targets
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      workflows: ${{ steps.filter.outputs.workflows }}
+      goose: ${{ steps.filter.outputs.goose }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        with:
+          filters: |
+            workflows:
+              - '.github/workflows/**'
+              - '.github/actions/**'
+              - '.github/dependabot.yml'
+              - '.github/zizmor.yml'
+            goose:
+              - '**/*.goose'
+              - '.github/workflows/workflow-security.yml'
+
   actionlint:
     name: actionlint
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.workflows == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -56,6 +91,8 @@ jobs:
 
   zizmor:
     name: zizmor
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.workflows == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -74,3 +111,42 @@ jobs:
           min-severity: high
           advanced-security: true
           online-audits: false
+
+  goose-sast:
+    name: goose-sast
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.changes.result == 'success' && needs.changes.outputs.goose == 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install and run goose-sast v0.16.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="sast-linux-x64"
+          EXPECTED_SHA="8be4f5dfb90a02427c70dc402a2e1cb1dcaab005740caa0c84bf1d050a4034fd"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused \
+            -o "${RUNNER_TEMP}/${ASSET}" \
+            "https://github.com/rekanalar/goose-sast/releases/download/v0.16.0/${ASSET}"
+          echo "${EXPECTED_SHA}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/${ASSET}"
+          "${RUNNER_TEMP}/${ASSET}" \
+            -exclude-path tests,bench,examples,tools,lean \
+            -severity medium -f sarif -no-fail . > "${RUNNER_TEMP}/goose-sast.sarif"
+          "${RUNNER_TEMP}/${ASSET}" \
+            -exclude-path tests,bench,examples,tools,lean \
+            -severity medium -f text -no-fail . | tail -n 25
+
+      - name: Upload goose-sast SARIF
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: ${{ runner.temp }}/goose-sast.sarif
+          category: goose-sast
