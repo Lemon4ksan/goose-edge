@@ -309,7 +309,7 @@ jobs:
           "./build/goose-edge${EXT}" --check-config --config config.example.json
 
       - name: Upload goose-edge binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: goose-edge-${{ matrix.target }}
           path: build/goose-edge${{ matrix.ext }}
