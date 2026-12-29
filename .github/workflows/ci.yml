@@ -218,7 +218,7 @@ jobs:
           set -euo pipefail
           CLUTCH_VER="v0.2.1"
           ASSET="clutch-${CLUTCH_VER}-linux-x64.tar.gz"
-          SHA="1dd0c4b82daef89917788bfcac010bd4bdfa32a2944b8c8cc62f3539ce73e14c"
+          SHA="2a1014b2ce5dc33369969493d88981d4b5778f4d77a8e98f4a72c2a32cbe4370"
           DIR="${RUNNER_TEMP}/clutch-bin"
           mkdir -p "$DIR"
           curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
@@ -237,7 +237,7 @@ jobs:
           set -euo pipefail
           CLUTCH_VER="v0.2.1"
           ASSET="clutch-${CLUTCH_VER}-macos-arm64.tar.gz"
-          SHA="8398df0ee9b20fb38753a2267de4567b93cdeb06e7473713b752e4295e0022d4"
+          SHA="bc97758cf3f5a0ce3284ba95b208cce04359b59f758cb37817338d736ab88520"
           DIR="${RUNNER_TEMP}/clutch-bin"
           mkdir -p "$DIR"
           curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
@@ -256,7 +256,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ver = "v0.2.1"
           $asset = "clutch-$ver-windows-x64.zip"
-          $expectedSha = "87d4230c5839d802fcaf8b4372e5a9666cd89d0997135c77c940f4e2d07e7461"
+          $expectedSha = "ce8d53bf6ccc1e8ab026fc1410c29a8845128686d047ba2925f3269401a7fde4"
           $zip = Join-Path $env:RUNNER_TEMP $asset
           $dir = Join-Path $env:RUNNER_TEMP "clutch-bin"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -382,7 +382,7 @@ jobs:
           set -euo pipefail
           CLUTCH_VER="v0.2.1"
           ASSET="clutch-${CLUTCH_VER}-linux-x64.tar.gz"
-          SHA="1dd0c4b82daef89917788bfcac010bd4bdfa32a2944b8c8cc62f3539ce73e14c"
+          SHA="2a1014b2ce5dc33369969493d88981d4b5778f4d77a8e98f4a72c2a32cbe4370"
           DIR="${RUNNER_TEMP}/clutch-bin"
           mkdir -p "$DIR"
           curl -fsSL --retry 5 --retry-delay 2 --retry-connrefused -o "${RUNNER_TEMP}/${ASSET}" \
