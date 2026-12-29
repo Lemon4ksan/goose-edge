@@ -8,6 +8,7 @@ on:
     branches: [ main ]
     paths:
       - '.github/**'
+      - 'bench/**/Dockerfile'
       - 'SECURITY.md'
       - 'LICENSE'
   schedule:

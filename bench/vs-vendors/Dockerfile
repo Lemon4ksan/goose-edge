@@ -5,10 +5,10 @@
 # goose-wing changes; omit it to fetch the pinned v0.8.0 release automatically.
 FROM scratch AS wing
 
-FROM envoyproxy/envoy:v1.32.2 AS envoy-bin
-FROM caddy:2.9.1 AS caddy-bin
+FROM envoyproxy/envoy:v1.32.2@sha256:2dc1b15d5ee218ae46a5f580375abde14738e3b06ebd78ead2c8e45d17424fa0 AS envoy-bin
+FROM caddy:2.9.1@sha256:748016f285ed8c43a9ce6e3aed6d92d3009d90ca41157950880f40beaf3ff62b AS caddy-bin
 
-FROM ubuntu:24.04 AS goose-builder
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS goose-builder
 ENV DEBIAN_FRONTEND=noninteractive
 ENV GOOSE_HOME=/opt/goose_home
 ENV GOOSE_CC=gcc
@@ -58,7 +58,7 @@ RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.8.0/wing.goose"
         goose build -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
     fi
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 ENV DEBIAN_FRONTEND=noninteractive
 ENV XDG_DATA_HOME=/tmp/caddy_data
 ENV XDG_CONFIG_HOME=/tmp/caddy_cfg

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BASE_IMAGE=ubuntu:24.04
+ARG BASE_IMAGE=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 # Optional local goose-wing build context:
 #   docker build -f bench/speedup/Dockerfile --build-context wing=/path/to/goose-wing -t goose-edge-speedup:latest .
