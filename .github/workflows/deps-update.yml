@@ -17,9 +17,9 @@ permissions:
 
 jobs:
   deps-update:
-    # Switch @main to @v0.2.0 after Lemon4ksan/goose-dev releases deps-update.
-    uses: Lemon4ksan/goose-dev/.github/workflows/deps-update.yml@main
+    uses: Lemon4ksan/goose-dev/.github/workflows/deps-update.yml@b73d0150cf2053b9e76c45bc91955b1c62721941
     with:
+      goose_dev_spec: "git+https://github.com/Lemon4ksan/goose-dev.git@b73d0150cf2053b9e76c45bc91955b1c62721941"
       import_files: ".github/workflows/ci.yml,bench/*/Dockerfile"
       goose_release_files: ".github/workflows/ci.yml,.github/workflows/release-artifacts.yml,bench/*/Dockerfile"
       lit_release_files: ".github/workflows/ci.yml"
