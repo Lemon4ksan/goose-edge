@@ -4,9 +4,9 @@
 namespace config;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 
 namespace core = wing_core;
 namespace proxy = wing_proxy;
@@ -97,6 +97,7 @@ enum ClientAuthMode {
 struct CompressionConfig {
     enabled:   bool = false,
     gzip:      bool = true,
+    brotli:    bool = false,
     zstd:      bool = true,
     min_bytes: i64  = 1024,
     level:     i32  = 3,

@@ -5,9 +5,9 @@ namespace acme_mgr_internal;
 
 import std;
 import os;
-import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import goose_path from "Lemon4ksan/goose-path@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 
 namespace core = wing_core;
 namespace tls = wing_tls;
