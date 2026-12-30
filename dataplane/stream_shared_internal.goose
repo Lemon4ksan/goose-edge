@@ -4,9 +4,9 @@
 namespace dataplane_internal;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.2";
 import url from "Lemon4ksan/goose-url@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 import config.config;
 import state.state;
 import .types;

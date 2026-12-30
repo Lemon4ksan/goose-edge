@@ -5,7 +5,7 @@ namespace config_internal;
 
 import std;
 import json;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 import .types;
 import .parse_primitives_internal;
 
@@ -118,6 +118,29 @@ fn parse_routes_arr(r: json::Reader&, out: config::EdgeConfig&, had_err: bool&) 
     };
 }
 
+inline fn parse_compression_member(
+    key:     const u8[:],
+    r:       json::Reader&,
+    comp:    config::CompressionConfig&,
+    had_err: bool&,
+) {
+    if key == "enabled" {
+        comp.enabled = read_json_bool_val(r, had_err);
+    } else if key == "gzip" {
+        comp.gzip = read_json_bool_val(r, had_err);
+    } else if key == "brotli" {
+        comp.brotli = read_json_bool_val(r, had_err);
+    } else if key == "zstd" {
+        comp.zstd = read_json_bool_val(r, had_err);
+    } else if key == "min_bytes" {
+        comp.min_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
+    } else if key == "level" {
+        comp.level = read_json_i64_bounded(r, 0, 22, had_err) as! i32;
+    } else {
+        json::skip(r);
+    }
+}
+
 // Parses `runtime.compression` JSON object fields into `comp`.
 //
 // Example:
@@ -134,19 +157,7 @@ inline fn parse_compression_obj(
         return;
     }
     json::each_member(r) { key =>
-        if key == "enabled" {
-            comp.enabled = read_json_bool_val(r, had_err);
-        } else if key == "gzip" {
-            comp.gzip = read_json_bool_val(r, had_err);
-        } else if key == "zstd" {
-            comp.zstd = read_json_bool_val(r, had_err);
-        } else if key == "min_bytes" {
-            comp.min_bytes = read_json_i64_bounded(r, 0, 1048576, had_err);
-        } else if key == "level" {
-            comp.level = read_json_i64_bounded(r, 0, 22, had_err) as! i32;
-        } else {
-            json::skip(r);
-        }
+        parse_compression_member(key, r, comp, had_err);
     };
 }
 

@@ -21,6 +21,7 @@ const MAX_PROXY_V2_HEADER_BYTES: i64 = 4096;
 enum ResponseEncoding {
     Identity,
     Gzip,
+    Brotli,
     Zstd,
 }
 

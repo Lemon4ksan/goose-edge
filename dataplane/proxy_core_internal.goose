@@ -4,8 +4,8 @@
 namespace dataplane_internal;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 import config.config;
 import router.router;
 import state.state;
@@ -1369,8 +1369,20 @@ fn parse_encoding_qvalue_milli(params: const u8[:]) -> i32, bool {
     return 1000, true;
 }
 
+inline fn resolve_coding_q(
+    enabled: bool,
+    q:       i32,
+    bit:     u8,
+    seen:    u8,
+    star_q:  i32,
+) -> i32 {
+    guard enabled else { return 0; }
+    if (seen & bit) != 0 { return q; }
+    return if (seen & 8) != 0 { star_q } else { 0 };
+}
+
 // Negotiates preferred response Content-Encoding from `Accept-Encoding` (RFC 9110 §12.5.3).
-// Prefers `zstd` over `gzip` on equal highest non-zero quality values; honors `q=0` exclusions.
+// Prefers `zstd` >= `br` >= `gzip` on equal highest non-zero quality values; honors `q=0`.
 //
 // Example:
 //   accept_encoding = "gzip, zstd;q=1.0" -> ResponseEncoding.Zstd
@@ -1379,15 +1391,14 @@ fn negotiate_response_encoding(
     cfg:             const config::CompressionConfig&,
     accept_encoding: const u8[:],
 ) -> dataplane::ResponseEncoding {
-    guard cfg.enabled && (cfg.gzip || cfg.zstd) && accept_encoding.len > 0 else {
+    guard cfg.enabled && (cfg.gzip || cfg.brotli || cfg.zstd) && accept_encoding.len > 0 else {
         return dataplane::ResponseEncoding.Identity;
     }
-    var zstd_q:    i32  = 0;
-    var gzip_q:    i32  = 0;
-    var star_q:    i32  = 0;
-    var zstd_seen: bool = false;
-    var gzip_seen: bool = false;
-    var star_seen: bool = false;
+    var q_zstd: i32 = 0;
+    var q_br:   i32 = 0;
+    var q_gzip: i32 = 0;
+    var q_star: i32 = 0;
+    var seen:   u8  = 0; // bit0=zstd, bit1=br, bit2=gzip, bit3=*
 
     var tok = goose_core::make_byte_tokenizer(accept_encoding, ',');
     while true {
@@ -1399,38 +1410,28 @@ fn negotiate_response_encoding(
         let qm, ok_q = parse_encoding_qvalue_milli(params);
         if !ok_q { continue; }
         if coding.eq_ascii_fold("zstd") {
-            zstd_q = qm;
-            zstd_seen = true;
+            q_zstd = qm;
+            seen |= 1;
+        } else if coding.eq_ascii_fold("br") {
+            q_br = qm;
+            seen |= 2;
         } else if coding.eq_ascii_fold("gzip") || coding.eq_ascii_fold("x-gzip") {
-            gzip_q = qm;
-            gzip_seen = true;
+            q_gzip = qm;
+            seen |= 4;
         } else if coding == "*" {
-            star_q = qm;
-            star_seen = true;
+            q_star = qm;
+            seen |= 8;
         }
     }
 
-    let eff_zstd = if !cfg.zstd {
-        0
-    } else if zstd_seen {
-        zstd_q
-    } else if star_seen {
-        star_q
-    } else {
-        0
-    };
-    let eff_gzip = if !cfg.gzip {
-        0
-    } else if gzip_seen {
-        gzip_q
-    } else if star_seen {
-        star_q
-    } else {
-        0
-    };
-    if eff_zstd > 0 && eff_zstd >= eff_gzip { return dataplane::ResponseEncoding.Zstd; }
-    if eff_gzip > 0 { return dataplane::ResponseEncoding.Gzip; }
-    return dataplane::ResponseEncoding.Identity;
+    let ez = resolve_coding_q(cfg.zstd, q_zstd, 1, seen, q_star);
+    let eb = resolve_coding_q(cfg.brotli, q_br, 2, seen, q_star);
+    let eg = resolve_coding_q(cfg.gzip, q_gzip, 4, seen, q_star);
+    let best = max(ez, max(eb, eg));
+    guard best > 0 else { return dataplane::ResponseEncoding.Identity; }
+    if ez == best { return dataplane::ResponseEncoding.Zstd; }
+    if eb == best { return dataplane::ResponseEncoding.Brotli; }
+    return dataplane::ResponseEncoding.Gzip;
 }
 
 fn is_compressible_content_type(ct_raw: const u8[:]) -> bool {
@@ -1508,6 +1509,7 @@ fn compress_response_body(
     let eff_lvl = min(max(level, config::MIN_COMPRESSION_LEVEL), config::MAX_COMPRESSION_LEVEL);
     let ok = match enc {
         Zstd => core::zstd_compress_level(raw_body, out_compressed, eff_lvl, true),
+        Brotli => core::brotli_compress(raw_body, out_compressed, eff_lvl),
         Gzip => core::gzip_compress(raw_body, out_compressed, eff_lvl),
         Identity => false,
     };
@@ -1538,6 +1540,7 @@ fn apply_compressed_response_headers_spill(
 ) -> bool {
     let enc_str: const u8[:] = match enc {
         Zstd => "zstd",
+        Brotli => "br",
         Gzip => "gzip",
         Identity => "",
     };

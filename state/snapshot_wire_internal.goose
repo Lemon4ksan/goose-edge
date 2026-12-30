@@ -4,8 +4,8 @@
 namespace state_internal;
 
 import std;
-import goose_core from "Lemon4ksan/goose-core@v0.1.0";
-import wing from "github.com/Lemon4ksan/goose-wing@v0.8.0";
+import goose_core from "Lemon4ksan/goose-core@v0.1.2";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.9.0";
 import config.config;
 import .types;
 
@@ -317,6 +317,11 @@ inline fn encode_snapshot_sni_certs(out: u8[>..]&, snap: const state::RuntimeSna
     return true;
 }
 
+inline fn pack_compression_flags(comp: const config::CompressionConfig&) -> u8 {
+    return (if comp.enabled { 1 as u8 } else { 0 as u8 }) |
+        (if comp.brotli { 2 as u8 } else { 0 as u8 });
+}
+
 inline fn encode_snapshot_header_and_runtime(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
@@ -341,7 +346,7 @@ inline fn encode_snapshot_header_and_runtime(
     goose_core::write_be_u64_at(h[..], 72, snap.runtime.body_rate_window_ms);
     goose_core::write_be_u64_at(h[..], 80, snap.runtime.max_body_timeout_ms);
     goose_core::write_be_u64_at(h[..], 88, snap.runtime.early_response_drain_bytes as! u64);
-    h[96] = if snap.runtime.compression.enabled { 1 } else { 0 };
+    h[96] = pack_compression_flags(snap.runtime.compression);
     h[97] = if snap.runtime.compression.gzip { 1 } else { 0 };
     h[98] = if snap.runtime.compression.zstd { 1 } else { 0 };
     goose_core::write_be_u64_at(h[..], 99, snap.runtime.compression.min_bytes as! u64);
@@ -745,8 +750,9 @@ inline fn decode_snapshot_header_and_runtime(
     out.runtime.max_body_timeout_ms = goose_core::read_be_u64(h, 80);
     out.runtime.early_response_drain_bytes = goose_core::read_be_u64(h, 88) as! i64;
     out.runtime.compression = config::CompressionConfig {
-        enabled:   h[96] != 0,
+        enabled:   (h[96] & 1) != 0,
         gzip:      h[97] != 0,
+        brotli:    (h[96] & 2) != 0,
         zstd:      h[98] != 0,
         min_bytes: goose_core::read_be_u64(h, 99) as! i64,
         level:     goose_core::read_be_u32(h, 107) as! i32,

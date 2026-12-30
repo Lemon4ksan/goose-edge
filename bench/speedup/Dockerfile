@@ -46,7 +46,7 @@ RUN curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
 
 # Pre-fetch transitive packages into GOOSE_HOME once so local --build-context wing works offline
 RUN mkdir -p /tmp/prefetch /out && \
-    printf 'import crypto from "SorinS/goose-crypto@v1.0.0";\nimport goose_core from "Lemon4ksan/goose-core@v0.1.0";\nimport url from "Lemon4ksan/goose-url@v0.1.0";\nimport cli from "Lemon4ksan/goose-cli@v0.1.0";\nimport goose_path from "Lemon4ksan/goose-path@v0.1.0";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
+    printf 'import crypto from "SorinS/goose-crypto@v1.0.0";\nimport goose_core from "Lemon4ksan/goose-core@v0.1.2";\nimport url from "Lemon4ksan/goose-url@v0.1.0";\nimport cli from "Lemon4ksan/goose-cli@v0.1.0";\nimport goose_path from "Lemon4ksan/goose-path@v0.1.0";\nfn main() {}\n' > /tmp/prefetch/stub.goose && \
     goose fetch /tmp/prefetch/stub.goose && \
     rm -rf /tmp/prefetch
 
@@ -62,8 +62,8 @@ RUN gcc -O3 -std=c11 -pthread /tmp/origin.c -lssl -lcrypto -o /out/speedup_origi
 # Optional local goose-wing package layer (cached independently of goose-edge edits)
 COPY --from=wing / /tmp/local_wing
 RUN if [ -f /tmp/local_wing/wing.goose ]; then \
-        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.8.0" && \
-        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.8.0/"; \
+        mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.9.0" && \
+        cp -a /tmp/local_wing/. "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.9.0/"; \
     fi
 
 WORKDIR /src/goose-edge
@@ -78,7 +78,7 @@ COPY acme_mgr /src/goose-edge/acme_mgr
 COPY gateway /src/goose-edge/gateway
 COPY shim /src/goose-edge/shim
 
-RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.8.0/wing.goose" ]; then \
+RUN if [ -f "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.9.0/wing.goose" ]; then \
         goose build --offline -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
     else \
         goose build -O2 --cc gcc cmd/goose-edge/main.goose -o /out/goose-edge; \
