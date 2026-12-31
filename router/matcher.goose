@@ -61,6 +61,7 @@ checkfree fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) 
         guard router_internal::is_valid_domain_char(b) else { return false; }
         guard !(b == '.' && prev_dot) else { return false; }
         prev_dot = (b == '.');
+        guard out_host.len < out_host.cap else { return false; }
         out_host.push(goose_core::ascii_to_lower(b));
     }
     committed = true;

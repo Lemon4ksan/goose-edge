@@ -106,10 +106,10 @@ fn duplicate_listener_problem(
 
 fn describe_listener_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     for &l, i in cfg.listeners {
+        let dup = duplicate_listener_problem(cfg, l, i);
         if describe_one_listener(cfg, l, i, err) {
             return;
         }
-        let dup = duplicate_listener_problem(cfg, l, i);
         if dup.len > 0 {
             set_indexed_detail(err, "config.invalid", "listeners", i, dup, "duplicate listener field");
             return;
