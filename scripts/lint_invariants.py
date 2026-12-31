@@ -410,12 +410,16 @@ def main() -> int:
                             "red",
                         )
 
-            # Rule 2: No primitive or slice type aliases
+            # Rule 2: No primitive or slice type aliases (Goose 8 index/bound aliases are allowed)
+            is_index_alias = re.match(
+                r"^\s*type\s+[A-Za-z0-9_]+\s*=\s*u(?:8|16|32|64)\s+(?:in\??|upto)\s+",
+                line,
+            )
             m_type = re.match(
                 r"^\s*type\s+([A-Za-z0-9_]+)\s*=\s*(?:const\s+)?(u8|u16|u32|u64|i8|i16|i32|i64|bool|f32|f64)(\[.*\])?",
                 line,
             )
-            if m_type:
+            if m_type and not is_index_alias:
                 record_violation(
                     f"[LINT] {rel_path}:{line_num} -> Redundant primitive/slice type alias '{m_type.group(1)}'. "
                     f"Use canonical Goose types directly.",
