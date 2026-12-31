@@ -34,7 +34,12 @@ abortfree fn find_snapshot_listener_idx(snap: const state::RuntimeSnapshot&, nam
     return -1;
 }
 
-abortfree fn find_snapshot_pool_target_idx(pool: const state::SnapshotPool&, tid: const u8[:]) -> i32 {
+abortfree fn find_snapshot_pool_target_idx(
+    pool: const state::SnapshotPool&,
+    tid:  const u8[:],
+) -> at: i32
+    ensures at >= -1 && at < pool.target_ids.len
+{
     for &id, i in pool.target_ids {
         if id[..] == tid {
             return i as i32;
@@ -1867,7 +1872,9 @@ inline fn calc_eff_now_ms(now_ns: u64) -> i64 {
 abortfree fn find_prev_outlier_target_idx(
     ids: const u8[..64][..16]&,
     tid: const u8[:],
-) -> i64 {
+) -> at: i64
+    ensures at >= -1 && at < ids.len
+{
     for &id_ent, i in ids {
         if id_ent[..] == tid { return i; }
     }

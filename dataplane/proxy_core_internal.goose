@@ -363,7 +363,9 @@ fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Con
 checkfree fn find_matching_listener_sni_idx(
     lcfg: const config::ListenerConfig&,
     sni:  const u8[:],
-) -> i64 {
+) -> at: i64
+    ensures at >= -1 && at < lcfg.sni_certs.len
+{
     let clean = sni.trim_end_byte('.');
     guard clean.len > 0 else { return -1; }
     var best_wild: i64 = -1;
@@ -382,7 +384,7 @@ checkfree fn resolve_effective_client_cert_header(
     sni:  const u8[:],
 ) -> bool {
     let si = find_matching_listener_sni_idx(lcfg, sni);
-    if si >= 0 && si < lcfg.sni_certs.len && lcfg.sni_certs[si].has_client_cert_header_override {
+    if si >= 0 && lcfg.sni_certs[si].has_client_cert_header_override {
         return lcfg.sni_certs[si].client_cert_header;
     }
     return lcfg.client_cert_header;

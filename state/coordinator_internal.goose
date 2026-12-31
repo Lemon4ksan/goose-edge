@@ -46,7 +46,9 @@ abortfree fn find_sni_meta_index(
     domain:       const u8[:],
     listener_idx: i32,
     is_default:   bool,
-) -> i64 {
+) -> at: i64
+    ensures at >= -1 && at < certs.len
+{
     for &m, i in certs {
         if is_default {
             if m.is_default && m.listener_idx == listener_idx {

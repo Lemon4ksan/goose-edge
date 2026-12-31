@@ -62,7 +62,9 @@ abortfree inline fn scrub_payload_buf(buf: u8[>..]&) {
     buf.clear();
 }
 
-abortfree fn alloc_spsc_slab() -> i64 {
+abortfree fn alloc_spsc_slab() -> at: i64
+    ensures at >= -1 && at < g_spsc_partial_slabs.len
+{
     if g_spsc_free_slab >= 0 && g_spsc_free_slab < g_spsc_partial_slabs.len {
         let idx = g_spsc_free_slab;
         let slab .= g_spsc_partial_slabs[idx];
@@ -90,7 +92,9 @@ abortfree fn release_spsc_slab_chain(head: i64) {
     }
 }
 
-fn find_spsc_partial_slot(ring_handle: u64) -> i64 {
+fn find_spsc_partial_slot(ring_handle: u64) -> at: i64
+    ensures at >= -1 && at < g_spsc_partial_slots.len
+{
     for &slot, idx in g_spsc_partial_slots {
         if slot.in_use && slot.ring_handle == ring_handle {
             return idx;
@@ -109,7 +113,9 @@ fn has_free_spsc_partial_slot() -> bool {
     return false;
 }
 
-fn alloc_spsc_partial_slot() -> i64 {
+fn alloc_spsc_partial_slot() -> at: i64
+    ensures at >= -1 && at < g_spsc_partial_slots.len
+{
     for &slot, idx in g_spsc_partial_slots {
         if !slot.in_use { return idx; }
     }
