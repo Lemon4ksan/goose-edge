@@ -21,7 +21,7 @@ checkfree fn dispatch_accepted_conn(
     rr_cursor: u64&,
     cfd:       i64,
 ) {
-    guard (cfd as u64) <= FD_PACK_MASK else {
+    guard (cfd as u64) <= FD_PACK_MASK && args.num_workers > 0 else {
         net::tcp_close(cfd);
         return;
     }

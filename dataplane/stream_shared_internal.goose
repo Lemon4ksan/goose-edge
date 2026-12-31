@@ -765,7 +765,10 @@ fn locate_client_hello_extensions_reasm(
             src_end >= TLS_RECORD_HDR_LEN && src_end <= rem.len else {
             return raw[..0], false, false;
         }
-        reasm[acc..acc_end].copy_from(rem[TLS_RECORD_HDR_LEN..src_end]);
+        let dst_slice = reasm[acc..acc_end];
+        let src_slice = rem[TLS_RECORD_HDR_LEN..src_end];
+        guard dst_slice.len == src_slice.len else { return raw[..0], false, false; }
+        dst_slice.copy_from(src_slice);
         acc = acc_end;
         if target < 0 && acc >= 4 {
             guard reasm.len >= 4 && reasm[0] == TLS_HANDSHAKE_CH else { return raw[..0], false, false; }
