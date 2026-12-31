@@ -385,7 +385,9 @@ fn reconcile_acme_domains_alpn_internal<Bridge>(
 
     for idx in total_doms {
         let ex_i = idx - cfg.domains.len;
-        guard idx < cfg.domains.len || (ex_i >= 0 && ex_i < extra_domains.len) else { return -1; }
+        if idx >= cfg.domains.len {
+            guard ex_i >= 0 && ex_i < extra_domains.len else { return -1; }
+        }
         let dom = if idx < cfg.domains.len {
             cfg.domains[idx][..]
         } else {

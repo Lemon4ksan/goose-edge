@@ -311,8 +311,9 @@ fn step_stage_sni_peek(
     let ok_sni = sni_st == dataplane::ClientHelloPeekStatus.Found;
     let li = slot.listener_idx as i64;
     if ok_sni && snap.sni_passthrough.len > 0 && li >= 0 && li < snap.listeners.len {
+        let listener_name = snap.listeners[li].name;
         let pt_i = router::match_sni_passthrough_route(
-            snap.sni_passthrough[..], snap.listeners[li].name[..], sni_buf[..],
+            snap.sni_passthrough[..], listener_name[..], sni_buf[..],
         );
         if pt_i >= 0 && pt_i < snap.sni_passthrough.len {
             if !enter_sni_passthrough_tunnel(w, snap, slot, snap.sni_passthrough[pt_i], now_ns) {
@@ -767,7 +768,8 @@ fn consume_parsed_head_bytes_into_h1(
         if body_off >= 0 && body_off < rem {
             let tail_len = rem - body_off;
             let take = min(tail_len, w.h1_bufs[bi].client_rx.cap);
-            guard take > 0 && w.h1_bufs[bi].client_rx.try_set(
+            guard take > 0 && take <= tail_len && body_off >= 0 else { return false; }
+            guard w.h1_bufs[bi].client_rx.try_set(
                 b64_buf[body_off..(body_off + take)],
             ) else {
                 return false;
@@ -890,6 +892,10 @@ fn step_stage_read_client_head(
         handle_incomplete_client_head(w, slot, eff_max, now_ns);
         return;
     }
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
     if parse_rc == dataplane::H1_PARSE_ERROR {
         reject_client_head_error(w, snap, dec, slot, w.h1_bufs[bi].req_head.error_status, now_ns);
         return;
@@ -912,6 +918,10 @@ fn step_stage_read_client_head(
         raw:     req_arena.spill_raw[..],
     };
     let client_cert_der = slot_client_cert_der_slice(w, slot);
+    guard bi >= 0 && bi < w.h1_bufs.len else {
+        enter_closing_stage(slot, now_ns);
+        return;
+    }
     let _ = evaluate_request_core_slices(
         snap, w.limiters, snap.listeners[li], w.h1_bufs[bi].req_head,
         spill, now_ns, dec, client_cert_der,
