@@ -28,8 +28,8 @@ namespace tls = wing_tls;
 // ---- H2 Stream Relay Body & Response Translation -------------------------
 
 abortfree fn note_h2_req_body_drained(
-    w: dataplane::WorkerRuntime&,
-    stream: const dataplane::H2StreamSlot&,
+    w:        dataplane::WorkerRuntime&,
+    stream:   const dataplane::H2StreamSlot&,
     had_body: bool,
 ) {
     guard had_body && stream.req_body_bytes == 0 else { return; }

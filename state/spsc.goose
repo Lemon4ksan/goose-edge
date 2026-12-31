@@ -33,9 +33,9 @@ inline fn unpack_word_le(word: u64, take: i64, out: u8[>..]&) {
 }
 
 struct SpscPartialSlab {
-    active:   bool        = false,
-    next_idx: SpscSlabId  = null,
-    data:     u8[4096]    = [0; 4096],
+    active:   bool       = false,
+    next_idx: SpscSlabId = null,
+    data:     u8[4096]   = [0; 4096],
 }
 
 struct SpscPartialSlot {
