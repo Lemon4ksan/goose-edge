@@ -90,7 +90,9 @@ fn duplicate_listener_problem(
     cfg: const config::EdgeConfig&,
     l:   const config::ListenerConfig&,
     i:   i64,
-) -> const u8[:] {
+) -> const u8[:]
+    requires 0 <= i && i <= cfg.listeners.len
+{
     for j in i {
         let prev .= cfg.listeners[j];
         if prev.name[..] == l.name[..] { return ".name"; }
@@ -166,10 +168,13 @@ abortfree fn describe_control_acme_error(cfg: const config::EdgeConfig&, err: co
     }
 }
 
-fn find_duplicate_pool_name(pools: const config::PoolConfig[:], limit: i64) -> i64 {
+fn find_duplicate_pool_name(pools: const config::PoolConfig[:], limit: i64) -> i64
+    requires 0 <= limit && limit < pools.len
+{
+    let last = pools[limit];
     for j in limit {
-        let prev .= pools[j];
-        if prev.name[..] == pools[limit].name[..] {
+        let prev = pools[j];
+        if prev.name[..] == last.name[..] {
             return limit;
         }
     }

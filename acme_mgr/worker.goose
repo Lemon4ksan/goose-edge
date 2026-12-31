@@ -43,13 +43,12 @@ fn install_sni_if_changed<Bridge>(
 ) -> bool {
     let fp = acme_mgr_internal::compute_cert_key_fingerprint(dom, cert_pem, key_pem);
     let has_slot = ensure_install_cache_slot(cache, slot);
-    let cache_ok = has_slot && slot >= 0 && slot < cache.entries.len;
-    if cache_ok && cache.entries[slot].valid &&
+    if has_slot && slot >= 0 && slot < cache.entries.len && cache.entries[slot].valid &&
         core::ct_eq_bytes(cache.entries[slot].hash[..], fp[..]) {
         return true;
     }
     guard acme_install_sni_cert(bridge, dom, cert_pem, key_pem) else { return false; }
-    if cache_ok && slot < cache.entries.len {
+    if has_slot && slot >= 0 && slot < cache.entries.len {
         cache.entries[slot].hash = fp;
         cache.entries[slot].valid = true;
     }

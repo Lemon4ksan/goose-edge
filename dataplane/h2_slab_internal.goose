@@ -217,7 +217,10 @@ fn h2_slab_peek_into(
         let src_end = h + take;
         guard dst_end >= out_len && dst_end <= dst.len &&
             src_end >= h && src_end <= H2_SLAB_BYTES && cur < w.h2_slab_data.len else { break; }
-        dst[out_len..dst_end].copy_from(w.h2_slab_data[cur].bytes[h..src_end]);
+        let dst_slice = dst[out_len..dst_end];
+        let src_slice = w.h2_slab_data[cur].bytes[h..src_end];
+        guard dst_slice.len == src_slice.len else { break; }
+        dst_slice.copy_from(src_slice);
         out_len += take;
         cur = m.next;
     }

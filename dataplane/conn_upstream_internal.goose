@@ -1650,8 +1650,9 @@ fn try_fast_process_h1_upstream_head(
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
     }
+    let resp_head = h1.upstream_rx[..local_end];
     http::reset_for_keep_alive(w.tmp_hdrs_scratch);
-    let err = http::parse_response_headers(h1.upstream_rx[..local_end], w.tmp_hdrs_scratch, false);
+    let err = http::parse_response_headers(resp_head, w.tmp_hdrs_scratch, false);
     guard err == http::HeaderParseError.None else {
         fail_exchange_with_502(w, snap, dec, slot, now_ns);
         return -1;
