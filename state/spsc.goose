@@ -95,7 +95,7 @@ abortfree fn release_spsc_slab_chain(head: SpscSlabId) {
     }
 }
 
-fn find_spsc_partial_slot(ring_handle: u64) -> SpscSlotId {
+abortfree fn find_spsc_partial_slot(ring_handle: u64) -> SpscSlotId {
     for &slot, idx in g_spsc_partial_slots {
         if slot.in_use && slot.ring_handle == ring_handle {
             return idx as SpscSlotIndex;
@@ -114,7 +114,7 @@ fn has_free_spsc_partial_slot() -> bool {
     return false;
 }
 
-fn alloc_spsc_partial_slot() -> SpscSlotId {
+abortfree fn alloc_spsc_partial_slot() -> SpscSlotId {
     for &slot, idx in g_spsc_partial_slots {
         if !slot.in_use { return idx as SpscSlotIndex; }
     }

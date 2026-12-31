@@ -20,7 +20,7 @@ namespace core = wing_core;
 namespace net = wing_net;
 namespace proxy = wing_proxy;
 
-fn enter_sni_passthrough_tunnel(
+abortfree fn enter_sni_passthrough_tunnel(
     w:      dataplane::WorkerRuntime&,
     snap:   const state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,

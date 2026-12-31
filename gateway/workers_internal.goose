@@ -16,7 +16,7 @@ namespace net = wing_net;
 
 // ---- Acceptor & Multiplexed Dataplane Worker Threads -----------------------
 
-checkfree fn dispatch_accepted_conn(
+abortfree fn dispatch_accepted_conn(
     args:      const AcceptorArgs&,
     rr_cursor: u64&,
     cfd:       i64,
