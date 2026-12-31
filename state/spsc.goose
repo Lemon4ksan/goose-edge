@@ -33,27 +33,32 @@ inline fn unpack_word_le(word: u64, take: i64, out: u8[>..]&) {
 }
 
 struct SpscPartialSlab {
-    active:   bool     = false,
-    next_idx: i64      = -1,
-    data:     u8[4096] = [0; 4096],
+    active:   bool        = false,
+    next_idx: SpscSlabId  = null,
+    data:     u8[4096]    = [0; 4096],
 }
 
 struct SpscPartialSlot {
-    ring_handle: u64  = 0,
-    tag:         u32  = 0,
-    payload_len: u32  = 0,
-    data_words:  i64  = 0,
-    words_read:  i64  = 0,
-    buf_len:     i64  = 0,
-    head_slab:   i64  = -1,
-    tail_slab:   i64  = -1,
-    in_use:      bool = false,
+    ring_handle: u64        = 0,
+    tag:         u32        = 0,
+    payload_len: u32        = 0,
+    data_words:  i64        = 0,
+    words_read:  i64        = 0,
+    buf_len:     i64        = 0,
+    head_slab:   SpscSlabId = null,
+    tail_slab:   SpscSlabId = null,
+    in_use:      bool       = false,
 }
 
 // Separate top-level resizable arrays match `server/sni.goose` for `thread_fn` compatibility.
 var g_spsc_partial_slots: SpscPartialSlot[>..] = [];
 var g_spsc_partial_slabs: SpscPartialSlab[>..] = [];
-var g_spsc_free_slab:     i64                  = -1;
+var g_spsc_free_slab:     SpscSlabId           = null;
+
+type SpscSlabIndex = u32 in g_spsc_partial_slabs;
+type SpscSlabId = u32 in? g_spsc_partial_slabs;
+type SpscSlotIndex = u32 in g_spsc_partial_slots;
+type SpscSlotId = u32 in? g_spsc_partial_slots;
 
 abortfree inline fn scrub_payload_buf(buf: u8[>..]&) {
     if buf.len > 0 {
@@ -62,26 +67,24 @@ abortfree inline fn scrub_payload_buf(buf: u8[>..]&) {
     buf.clear();
 }
 
-abortfree fn alloc_spsc_slab() -> at: i64
-    ensures at >= -1 && at < g_spsc_partial_slabs.len
-{
-    if g_spsc_free_slab >= 0 && g_spsc_free_slab < g_spsc_partial_slabs.len {
-        let idx = g_spsc_free_slab;
-        let slab .= g_spsc_partial_slabs[idx];
+abortfree fn alloc_spsc_slab() -> SpscSlabId {
+    let free = g_spsc_free_slab;
+    if free {
+        let slab .= g_spsc_partial_slabs[free];
         g_spsc_free_slab = slab.next_idx;
         slab.active = true;
-        slab.next_idx = -1;
-        return idx;
+        slab.next_idx = null;
+        return free;
     }
-    guard g_spsc_partial_slabs.len < MAX_SPSC_PARTIAL_SLABS else { return -1; }
-    g_spsc_partial_slabs.push(SpscPartialSlab { active: true, next_idx: -1, .. });
-    return g_spsc_partial_slabs.len - 1;
+    guard g_spsc_partial_slabs.len < MAX_SPSC_PARTIAL_SLABS else { return null; }
+    g_spsc_partial_slabs.push(SpscPartialSlab { active: true, next_idx: null, .. });
+    return (g_spsc_partial_slabs.len - 1) as SpscSlabIndex;
 }
 
-abortfree fn release_spsc_slab_chain(head: i64) {
+abortfree fn release_spsc_slab_chain(head: SpscSlabId) {
     var cur = head;
     for _ in (MAX_SPSC_PARTIAL_SLABS + 1) {
-        guard cur >= 0 && cur < g_spsc_partial_slabs.len else { break; }
+        guard cur else { break; }
         let slab .= g_spsc_partial_slabs[cur];
         let next = slab.next_idx;
         core::secure_zeroize_slice(slab.data[..]);
@@ -92,15 +95,13 @@ abortfree fn release_spsc_slab_chain(head: i64) {
     }
 }
 
-fn find_spsc_partial_slot(ring_handle: u64) -> at: i64
-    ensures at >= -1 && at < g_spsc_partial_slots.len
-{
+fn find_spsc_partial_slot(ring_handle: u64) -> SpscSlotId {
     for &slot, idx in g_spsc_partial_slots {
         if slot.in_use && slot.ring_handle == ring_handle {
-            return idx;
+            return idx as SpscSlotIndex;
         }
     }
-    return -1;
+    return null;
 }
 
 fn has_free_spsc_partial_slot() -> bool {
@@ -113,19 +114,17 @@ fn has_free_spsc_partial_slot() -> bool {
     return false;
 }
 
-fn alloc_spsc_partial_slot() -> at: i64
-    ensures at >= -1 && at < g_spsc_partial_slots.len
-{
+fn alloc_spsc_partial_slot() -> SpscSlotId {
     for &slot, idx in g_spsc_partial_slots {
-        if !slot.in_use { return idx; }
+        if !slot.in_use { return idx as SpscSlotIndex; }
     }
-    guard g_spsc_partial_slots.len < MAX_SPSC_PARTIAL_SLOTS else { return -1; }
+    guard g_spsc_partial_slots.len < MAX_SPSC_PARTIAL_SLOTS else { return null; }
     g_spsc_partial_slots.push(SpscPartialSlot { .. });
-    return g_spsc_partial_slots.len - 1;
+    return (g_spsc_partial_slots.len - 1) as SpscSlotIndex;
 }
 
-abortfree fn release_spsc_partial_slot(slot_idx: i64) {
-    guard slot_idx >= 0 && slot_idx < g_spsc_partial_slots.len else { return; }
+abortfree fn release_spsc_partial_slot(slot_idx: SpscSlotId) {
+    guard slot_idx else { return; }
     let slot .= g_spsc_partial_slots[slot_idx];
     release_spsc_slab_chain(slot.head_slab);
     slot = SpscPartialSlot { .. };
@@ -136,22 +135,18 @@ abortfree fn spsc_slot_append_byte(slot: SpscPartialSlot&, b: u8) -> bool {
     let slab_off = slot.buf_len % SPSC_SLAB_BYTES;
     if slab_off == 0 {
         let new_idx = alloc_spsc_slab();
-        guard new_idx >= 0 else { return false; }
+        guard new_idx else { return false; }
         let prev_tail = slot.tail_slab;
-        if prev_tail < 0 {
-            slot.head_slab = new_idx;
+        if prev_tail {
+            g_spsc_partial_slabs[prev_tail].next_idx = new_idx;
             slot.tail_slab = new_idx;
         } else {
-            guard prev_tail < g_spsc_partial_slabs.len else {
-                release_spsc_slab_chain(new_idx);
-                return false;
-            }
-            g_spsc_partial_slabs[prev_tail].next_idx = new_idx;
+            slot.head_slab = new_idx;
             slot.tail_slab = new_idx;
         }
     }
     let ts = slot.tail_slab;
-    guard ts >= 0 && ts < g_spsc_partial_slabs.len else { return false; }
+    guard ts else { return false; }
     g_spsc_partial_slabs[ts].data[slab_off] = b;
     slot.buf_len += 1;
     return true;
@@ -170,10 +165,8 @@ abortfree fn spsc_slot_emit_payload(slot: const SpscPartialSlot&, out_payload: u
     var cur = slot.head_slab;
     var steps: i64 = 0;
     while rem > 0 {
-        guard cur >= 0 && cur < g_spsc_partial_slabs.len &&
-            steps <= MAX_SPSC_PARTIAL_SLABS else {
-            return false;
-        }
+        guard cur else { return false; }
+        guard steps <= MAX_SPSC_PARTIAL_SLABS else { return false; }
         let slab .= g_spsc_partial_slabs[cur];
         let chunk = min(rem, SPSC_SLAB_BYTES);
         guard chunk >= 0 && chunk <= SPSC_SLAB_BYTES else { return false; }
@@ -182,7 +175,7 @@ abortfree fn spsc_slot_emit_payload(slot: const SpscPartialSlot&, out_payload: u
         cur = slab.next_idx;
         steps += 1;
     }
-    return cur < 0;
+    return !cur;
 }
 
 inline fn spsc_slot_is_valid(slot: const SpscPartialSlot&, ring: const core::SpscRing&) -> bool {
@@ -196,10 +189,9 @@ inline fn spsc_slot_is_valid(slot: const SpscPartialSlot&, ring: const core::Sps
     guard (1 + (slot.data_words as u64)) <= ring.capacity else { return false; }
     guard slot.buf_len >= 0 && slot.buf_len <= slot.payload_len else { return false; }
     if slot.buf_len == 0 {
-        return slot.head_slab == -1 && slot.tail_slab == -1;
+        return slot.head_slab == null && slot.tail_slab == null;
     }
-    return slot.head_slab >= 0 && slot.head_slab < g_spsc_partial_slabs.len &&
-        slot.tail_slab >= 0 && slot.tail_slab < g_spsc_partial_slabs.len;
+    return slot.head_slab != null && slot.tail_slab != null;
 }
 
 abortfree fn save_spsc_partial_frame(
@@ -215,7 +207,7 @@ abortfree fn save_spsc_partial_frame(
         return false;
     }
     let slot_idx = alloc_spsc_partial_slot();
-    guard slot_idx >= 0 && slot_idx < g_spsc_partial_slots.len else { return false; }
+    guard slot_idx else { return false; }
 
     var committed = false;
     defer if !committed { release_spsc_partial_slot(slot_idx); };
@@ -240,11 +232,11 @@ abortfree fn save_spsc_partial_frame(
 
 abortfree fn resume_spsc_partial_frame(
     ring:        const core::SpscRing&,
-    slot_idx:    i64,
+    slot_idx:    SpscSlotId,
     out_tag:     u32&,
     out_payload: u8[>..]&,
 ) -> bool {
-    guard slot_idx >= 0 && slot_idx < g_spsc_partial_slots.len else { return false; }
+    guard slot_idx else { return false; }
     let slot .= g_spsc_partial_slots[slot_idx];
     guard spsc_slot_is_valid(slot, ring) else {
         release_spsc_partial_slot(slot_idx);
@@ -281,7 +273,7 @@ abortfree fn resume_spsc_partial_frame(
 fn spsc_discard_framed_rx(ring: const core::SpscRing&) {
     guard ring.handle != 0 && g_spsc_partial_slots.len > 0 else { return; }
     let idx = find_spsc_partial_slot(ring.handle);
-    if idx >= 0 {
+    if idx {
         release_spsc_partial_slot(idx);
     }
 }
@@ -370,7 +362,7 @@ fn spsc_try_recv_framed_msg(
 
     if g_spsc_partial_slots.len > 0 {
         let partial_idx = find_spsc_partial_slot(ring.handle);
-        if partial_idx >= 0 {
+        if partial_idx {
             return resume_spsc_partial_frame(ring, partial_idx, out_tag, out_payload);
         }
         guard has_free_spsc_partial_slot() else { return false; }
