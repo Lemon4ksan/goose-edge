@@ -83,7 +83,7 @@ abortfree fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64,
 // Example:
 //   headers = [Host: Example.COM:8080], tracker.host_idx = 0, is_http10 = false
 //   returns: true, out_host = "Example.COM:8080"
-fn extract_validated_h1_host(
+checkfree fn extract_validated_h1_host(
     headers:       const http::HeaderMap&,
     tracker:       const http::HeaderPresenceTracker&,
     is_http10:     bool,
@@ -483,7 +483,7 @@ fn parse_h1_request_line_into(
 // Example:
 //   rest_headers = "Host: a\r\nCookie: <16 KiB>\r\n\r\n", max_val_bytes = 32768
 //   returns: 0, headers stored in `out_head.headers` + `out_arena`
-fn parse_h1_headers_spill_into(
+checkfree fn parse_h1_headers_spill_into(
     rest_headers:  const u8[:],
     max_val_bytes: i64,
     out_head:      dataplane::ProxyRequestHead&,
@@ -560,7 +560,7 @@ fn parse_h1_head_into(
 // Example:
 //   head_block = "GET /long-uri HTTP/1.1\r\nHost: a\r\nCookie: <16 KiB>\r\n\r\n"
 //   returns: 0, headers populated across `out_head.headers` and `out_arena`
-fn parse_h1_head_spill_into(
+checkfree fn parse_h1_head_spill_into(
     head_block:    const u8[:],
     start_off:     i64,
     max_uri_bytes: i64,

@@ -343,7 +343,7 @@ fn pump_h2_stream_tx_to_upstream(w: dataplane::WorkerRuntime&, stream: dataplane
     return flush_stream_upstream_tls_tx(w, stream);
 }
 
-fn feed_h2_up_head_slabs_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
+checkfree fn feed_h2_up_head_slabs_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
     guard stream.up_head_bytes > 0 else { return; }
     guard ensure_h2_stream_tx_buf(w, stream) else { return; }
     let tbi = stream.upstream_tx_buf_idx as i64;

@@ -12,7 +12,7 @@ import .metrics_internal;
 namespace core = wing_core;
 
 // Serializes the live coordinator state (`/_lb/status`) as RFC 8259 JSON into `out`.
-fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
+checkfree fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
     let uptime_sec = max(0, goose_core::sub_sat_i64(now_sec, st.started_at_sec));
     state_internal::append_json_kv_str(out, "{\"node_id\":", st.node_id[..]);
@@ -26,7 +26,7 @@ fn render_status_json(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) 
 }
 
 // Formats live gateway, pool, target, and certificate metrics in Prometheus text exposition 0.0.4 format.
-fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
+checkfree fn render_prometheus_metrics(st: const CoordinatorState&, now_sec: i64, out: u8[>..]&) {
     out.clear();
     let uptime_sec = max(0, goose_core::sub_sat_i64(now_sec, st.started_at_sec));
 

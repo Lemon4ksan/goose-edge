@@ -272,7 +272,7 @@ fn pump_h3_stream_upstream_rx(w: dataplane::WorkerRuntime&, stream: dataplane::H
     return ok;
 }
 
-fn copy_h3_up_head_chunk(
+checkfree fn copy_h3_up_head_chunk(
     chunk:  const u8[:],
     skip:   i64,
     utx:    u8[..16384]&,
@@ -294,7 +294,7 @@ fn copy_h3_up_head_chunk(
     return 0, true;
 }
 
-fn copy_h3_up_head_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) {
+checkfree fn copy_h3_up_head_to_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) {
     let txi = stream.upstream_tx_buf_idx as i64;
     guard txi >= 0 && txi < w.io_16k_bufs.len else { return; }
     var skip = stream.up_head_sent_off;
@@ -355,7 +355,7 @@ fn step_h3_stream_send_head(
     }
 }
 
-fn feed_h3_chunked_req_slice(
+checkfree fn feed_h3_chunked_req_slice(
     rel:     proxy::StreamRelayState&,
     payload: const u8[:],
     free_sp: i64,
@@ -372,7 +372,7 @@ fn feed_h3_chunked_req_slice(
     return 1;
 }
 
-fn feed_one_h3_req_body_chunk(
+checkfree fn feed_one_h3_req_body_chunk(
     w:      dataplane::WorkerRuntime&,
     stream: dataplane::H3StreamSlot&,
     moved:  bool&,
@@ -403,7 +403,7 @@ fn feed_one_h3_req_body_chunk(
     return 1;
 }
 
-fn flush_h3_req_body_end(
+checkfree fn flush_h3_req_body_end(
     w:      dataplane::WorkerRuntime&,
     stream: dataplane::H3StreamSlot&,
     moved:  bool&,

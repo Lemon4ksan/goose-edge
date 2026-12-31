@@ -14,7 +14,7 @@ namespace core = wing_core;
 namespace rfc = wing_rfc;
 namespace tls = wing_tls;
 
-fn validate_listener_allowed_groups(l: const config::ListenerConfig&) -> bool {
+checkfree fn validate_listener_allowed_groups(l: const config::ListenerConfig&) -> bool {
     guard l.allowed_groups.len > 0 else { return true; }
     guard l.protocol == config::ListenerProtocol.Https else { return false; }
     var wire: u8[..128] = [];
@@ -38,7 +38,7 @@ fn validate_listener_mtls(l: const config::ListenerConfig&) -> bool {
     return true;
 }
 
-fn validate_listener(
+checkfree fn validate_listener(
     l:     const config::ListenerConfig&,
     l_idx: i32,
     cfg:   const config::EdgeConfig&,

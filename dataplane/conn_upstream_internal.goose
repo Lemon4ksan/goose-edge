@@ -74,7 +74,7 @@ abortfree fn listener_has_sni_mtls_override(
     return false;
 }
 
-fn seed_tls_rx_from_head_bufs(
+checkfree fn seed_tls_rx_from_head_bufs(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
     tbi:  i32,
@@ -194,7 +194,7 @@ fn begin_post_proxy_v2_stage(
     return true;
 }
 
-fn apply_proxy_v2_client_ip(
+checkfree fn apply_proxy_v2_client_ip(
     w:      dataplane::WorkerRuntime&,
     snap:   const state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,
@@ -404,7 +404,7 @@ fn step_server_tls_handshake_iter(
     return if is_tls_rx_recoverable(hs) { 0 } else { -1 };
 }
 
-fn maybe_enter_h2_multiplex(
+checkfree fn maybe_enter_h2_multiplex(
     snap:   const state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,
     now_ns: u64,
@@ -439,7 +439,7 @@ fn pump_server_tls_handshake_io(
         pump_client_tls_handshake_rx(w, slot);
 }
 
-fn capture_slot_verified_client_cert(
+checkfree fn capture_slot_verified_client_cert(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     slot: dataplane::ConnSlot&,
@@ -491,7 +491,7 @@ fn step_stage_tls_handshake(
     }
 }
 
-fn handle_non_forward_decision(
+checkfree fn handle_non_forward_decision(
     w:      dataplane::WorkerRuntime&,
     snap:   const state::RuntimeSnapshot&,
     dec:    dataplane::CoreDecision&,
@@ -547,7 +547,7 @@ fn handle_non_forward_decision(
     enter_closing_stage(slot, now_ns);
 }
 
-fn dispatch_forward_upstream(
+checkfree fn dispatch_forward_upstream(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
     dec:    dataplane::CoreDecision&,
@@ -1239,7 +1239,7 @@ fn fail_exchange_client_write(
 // Example:
 //   raw = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", method = "GET"
 //   returns: 1, out_res.status_code = 200, out_res.body_offset = 38
-fn parse_upstream_head_for_worker(
+checkfree fn parse_upstream_head_for_worker(
     raw:         const u8[:],
     method:      const u8[:],
     tmp_hdrs:    http::HeaderMap&,

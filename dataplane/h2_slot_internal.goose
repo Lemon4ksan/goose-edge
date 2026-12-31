@@ -299,7 +299,7 @@ fn calc_h3_stream_relay_deadline(
     );
 }
 
-fn emit_h2_stream_access_log(
+checkfree fn emit_h2_stream_access_log(
     w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     stream:      dataplane::H2StreamSlot&,

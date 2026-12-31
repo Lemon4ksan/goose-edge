@@ -206,7 +206,7 @@ fn init_coordinator_state(
     return true;
 }
 
-fn handle_add_target(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
+checkfree fn handle_add_target(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
     let p_i = find_pool_index(st, cmd.pool_name[..]) as i64;
     guard p_i >= 0 && p_i < st.pools.len else {
         state_internal::set_json_reply(out_reply, cmd.req_id, 404, "pool not found", false);
@@ -288,7 +288,7 @@ fn handle_delete_target(
     return true;
 }
 
-fn handle_set_drain(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
+checkfree fn handle_set_drain(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
     if cmd.pool_name.len == 0 && cmd.target_id.len == 0 {
         st.is_draining = cmd.draining;
         bump_health_version(st);
@@ -317,7 +317,7 @@ fn handle_set_drain(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: Co
     return true;
 }
 
-fn handle_set_weight(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
+checkfree fn handle_set_weight(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: ControlReply&) -> bool {
     guard cmd.weight >= MIN_TARGET_WEIGHT && cmd.weight <= MAX_TARGET_WEIGHT else {
         state_internal::set_json_reply(out_reply, cmd.req_id, 400, "weight must be between 1 and 1000", false);
         return false;
@@ -626,7 +626,7 @@ abortfree fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordina
     return true;
 }
 
-fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+checkfree fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
     guard ev.token.len > 0 else { return false; }
     var found_idx: i64 = -1;
     for &ch, i in st.acme_challenges {
@@ -694,7 +694,7 @@ abortfree fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoor
     return true;
 }
 
-fn handle_clear_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+checkfree fn handle_clear_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
     let norm_dom = tls::x509_strip_trailing_dot(ev.domain[..]);
     guard norm_dom.len > 0 else { return false; }
     var found_idx: i64 = -1;

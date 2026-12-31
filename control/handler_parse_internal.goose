@@ -301,7 +301,7 @@ inline fn parse_force_bool_str(val: const u8[:], out_force: bool&) -> bool {
 // Example:
 //   raw_query = "force=1"
 //   returns: true, out_force = true
-fn parse_delete_force_flag(
+checkfree fn parse_delete_force_flag(
     req:       const http::Request&,
     raw_query: const u8[:],
     out_force: bool&,

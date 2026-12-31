@@ -190,7 +190,7 @@ fn process_h3_stream_response_head(
     return si >= 0 && si < w.h3_streams.len && w.h3_streams[si].in_use;
 }
 
-fn feed_h3_stream_upstream_resp(
+checkfree fn feed_h3_stream_upstream_resp(
     w:      dataplane::WorkerRuntime&,
     stream: dataplane::H3StreamSlot&,
     moved:  bool&,

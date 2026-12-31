@@ -126,7 +126,7 @@ fn wire_to_enum<E>(raw: u8) -> E, bool {
     return default<E>(), false;
 }
 
-inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
+checkfree inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
     out.append_u16_be(l.sni_certs.len as! u16);
     for &sc in l.sni_certs {
         guard put_str_u16(out, sc.domain[..]) &&
@@ -146,7 +146,7 @@ inline fn encode_listener_sni_certs(out: u8[>..]&, l: const config::ListenerConf
     return true;
 }
 
-inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
+checkfree inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
     let hdr: u8[5] = [
         if l.acme_enabled { 1 } else { 0 },
         if l.enable_h2 { 1 } else { 0 },
@@ -168,7 +168,7 @@ inline fn encode_listener_caps_and_alpn(out: u8[>..]&, l: const config::Listener
     return true;
 }
 
-inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
+checkfree inline fn encode_listener_cfg(out: u8[>..]&, l: const config::ListenerConfig&) -> bool {
     guard put_str_u8(out, l.name[..]) && put_str_u8(out, l.bind_host[..]) else { return false; }
     var h: u8[4] = [0; 4];
     goose_core::write_be_u16_at(h[..], 0, l.bind_port);
@@ -270,7 +270,7 @@ abortfree inline fn encode_snapshot_pool(out: u8[>..]&, p: const state::Snapshot
     return true;
 }
 
-inline fn encode_snapshot_route(
+checkfree inline fn encode_snapshot_route(
     out:      u8[>..]&,
     rt:       const config::RouteConfig&,
     pool_idx: i32,
@@ -296,7 +296,7 @@ inline fn encode_snapshot_route(
     return true;
 }
 
-inline fn encode_snapshot_sni_certs(out: u8[>..]&, snap: const state::RuntimeSnapshot&) -> bool {
+checkfree inline fn encode_snapshot_sni_certs(out: u8[>..]&, snap: const state::RuntimeSnapshot&) -> bool {
     out.append_u16_be(snap.sni_certs.len as! u16);
     for &meta in snap.sni_certs {
         let creds, ok_c = state::extract_sni_arena_creds(
@@ -322,7 +322,7 @@ inline fn pack_compression_flags(comp: const config::CompressionConfig&) -> u8 {
         (if comp.brotli { 2 as u8 } else { 0 as u8 });
 }
 
-inline fn encode_snapshot_header_and_runtime(
+checkfree inline fn encode_snapshot_header_and_runtime(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
@@ -361,7 +361,7 @@ inline fn encode_snapshot_header_and_runtime(
         put_str_u16(out, snap.maintenance_html[..]);
 }
 
-inline fn encode_snapshot_sni_passthrough(
+checkfree inline fn encode_snapshot_sni_passthrough(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
@@ -377,7 +377,7 @@ inline fn encode_snapshot_sni_passthrough(
     return true;
 }
 
-inline fn encode_snapshot_acme_alpn_certs(
+checkfree inline fn encode_snapshot_acme_alpn_certs(
     out:  u8[>..]&,
     snap: const state::RuntimeSnapshot&,
 ) -> bool {
@@ -396,7 +396,7 @@ inline fn encode_snapshot_acme_alpn_certs(
     return true;
 }
 
-inline fn encode_snapshot_routes_and_acme(out: u8[>..]&, snap: const state::RuntimeSnapshot&) -> bool {
+checkfree inline fn encode_snapshot_routes_and_acme(out: u8[>..]&, snap: const state::RuntimeSnapshot&) -> bool {
     out.append_u16_be(snap.routes.len as! u16);
     for &rt, i in snap.routes {
         let pid = if i < snap.route_pool_indices.len { snap.route_pool_indices[i] } else { -1 };
@@ -611,7 +611,7 @@ abortfree fn decode_pool_timeouts_and_hc(c: core::ByteCursor&, p: state::Snapsho
 //
 // Example:
 //   decode_snapshot_pool(c, pool) -> true
-fn decode_snapshot_pool(c: core::ByteCursor&, p: state::SnapshotPool&) -> bool {
+checkfree fn decode_snapshot_pool(c: core::ByteCursor&, p: state::SnapshotPool&) -> bool {
     p.target_ids.clear();
     p.cluster.targets.clear();
     p.cluster.ketama_ring.points.clear();
@@ -790,7 +790,7 @@ fn decode_snapshot_acme_challenges(c: core::ByteCursor&, out: state::RuntimeSnap
 //
 // Example:
 //   c.buf = [0x00, 0x00] -> returns true, out.listeners.len = 0, c.buf = []
-fn decode_snapshot_listeners(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
+checkfree fn decode_snapshot_listeners(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
     let l_cnt, ok_lc = core::read_u16(c);
     guard ok_lc && l_cnt <= config::MAX_LISTENERS else { return false; }
     for i in (l_cnt as i64) {
@@ -810,7 +810,7 @@ fn decode_snapshot_listeners(c: core::ByteCursor&, out: state::RuntimeSnapshot&)
 //
 // Example:
 //   c.buf = [0x00, 0x00] -> returns true, out.pools.len = 0, c.buf = []
-fn decode_snapshot_pools(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
+checkfree fn decode_snapshot_pools(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
     let p_cnt, ok_pc = core::read_u16(c);
     guard ok_pc && p_cnt <= config::MAX_POOLS else { return false; }
     for i in (p_cnt as i64) {
@@ -830,7 +830,7 @@ fn decode_snapshot_pools(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> 
 //
 // Example:
 //   c.buf = [0x00, 0x00] -> returns true, out.routes.len = 0, c.buf = []
-fn decode_snapshot_routes(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
+checkfree fn decode_snapshot_routes(c: core::ByteCursor&, out: state::RuntimeSnapshot&) -> bool {
     let r_cnt, ok_rc = core::read_u16(c);
     guard ok_rc && r_cnt <= config::MAX_ROUTES else { return false; }
     let pool_count = out.pools.len;

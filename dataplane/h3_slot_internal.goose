@@ -287,7 +287,7 @@ fn close_h3_stream_upstream(
     stream.up_head_sent_off = 0;
 }
 
-fn emit_h3_stream_access_log(
+checkfree fn emit_h3_stream_access_log(
     w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     stream:      dataplane::H3StreamSlot&,
@@ -311,7 +311,7 @@ fn emit_h3_stream_access_log(
     );
 }
 
-fn emit_h3_head_access_log(
+checkfree fn emit_h3_head_access_log(
     w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     conn_slot:   i32,

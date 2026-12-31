@@ -26,7 +26,7 @@ fn set_detail(
     let _ = err.message.try_set(message);
 }
 
-fn set_indexed_detail(
+checkfree fn set_indexed_detail(
     err:     config::ConfigError&,
     code:    const u8[:],
     prefix:  const u8[:],
@@ -43,7 +43,7 @@ fn set_indexed_detail(
     set_detail(err, code, path[..], message);
 }
 
-fn listener_problem_path(
+checkfree fn listener_problem_path(
     cfg: const config::EdgeConfig&,
     l:   const config::ListenerConfig&,
 ) -> const u8[:] {

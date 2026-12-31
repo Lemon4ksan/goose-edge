@@ -110,7 +110,7 @@ fn drain_and_shutdown_plain_tcp(conn_fd: i64) {
     }
 }
 
-fn close_control_slot(mux: ControlMux&, slot_idx: i64) {
+checkfree fn close_control_slot(mux: ControlMux&, slot_idx: i64) {
     guard slot_idx >= 0 && slot_idx < mux.slots.len else { return; }
     let slot .= mux.slots[slot_idx];
     guard slot.stage != ControlConnStage.Free else { return; }
@@ -244,7 +244,7 @@ fn admit_control_conn(
     slot.needs_step = true;
 }
 
-fn ctrl_tls_drain_to_buf(slot: ControlConnSlot&, scratch: u8[:]) -> bool {
+checkfree fn ctrl_tls_drain_to_buf(slot: ControlConnSlot&, scratch: u8[:]) -> bool {
     for _ in 32 {
         if slot.tls_tx_buf.len >= slot.tls_tx_buf.cap { break; }
         let avail = slot.tls_tx_buf.cap - slot.tls_tx_buf.len;
@@ -282,7 +282,7 @@ fn ctrl_tls_flush_wire(slot: ControlConnSlot&, scratch: u8[:]) -> bool {
     return true;
 }
 
-fn ctrl_tls_feed_staged(slot: ControlConnSlot&) -> bool {
+checkfree fn ctrl_tls_feed_staged(slot: ControlConnSlot&) -> bool {
     let pos = slot.tls_rx_pos;
     guard pos >= 0 && pos < slot.tls_rx_buf.len else {
         slot.tls_rx_buf.clear();

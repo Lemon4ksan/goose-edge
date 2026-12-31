@@ -189,7 +189,7 @@ abortfree fn ensure_parent_dir(file_path: const u8[:]) -> bool {
 // Example:
 //   domain = "*.Example.Test" -> returns: ("_wildcard.example.test", true)
 //   domain = "../evil"        -> returns: ("", false)
-fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
+checkfree fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
     var stem: u8[..264] = [];
     guard domain.len >= 1 && domain.len <= MAX_DOMAIN_NAME_LEN else { return stem, false; }
     guard domain.contains_byte('.') && !domain.eq_ascii_fold("account") else { return stem, false; }
@@ -223,7 +223,7 @@ fn validate_and_normalize_domain_stem(domain: const u8[:]) -> u8[..264], bool {
 // Example:
 //   storage_dir = "/var/acme", stem = "example.com", suffix = ".key.pem"
 //   returns: ("/var/acme/example.com.key.pem", true)
-fn build_domain_pem_path(
+checkfree fn build_domain_pem_path(
     storage_dir: const u8[:],
     stem:        const u8[:],
     suffix:      const u8[:],

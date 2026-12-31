@@ -46,7 +46,7 @@ fn mark_h2_stream_window_stalled(slot: dataplane::ConnSlot&, stream: dataplane::
     }
 }
 
-fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> i32 {
+checkfree fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> i32 {
     guard ensure_h2_stream_relay_buf(w, stream) else { return -1; }
     let ri = stream.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return -1; }
@@ -72,7 +72,7 @@ fn feed_one_h2_chunked_body_slice(w: dataplane::WorkerRuntime&, stream: dataplan
     return 1;
 }
 
-fn drain_h2_chunked_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+checkfree fn drain_h2_chunked_req_body(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
     while stream.req_body_bytes > 0 {
         let rc = feed_one_h2_chunked_body_slice(w, stream);
         if rc < 0 { return false; }
@@ -109,7 +109,7 @@ fn consume_h2_fixed_req_body(
 
 // Spills one request-body slab chunk into the upstream TX buffer after a plain-TCP EAGAIN
 // so the stream keeps a real pending buffer and the poller waits for EPOLLOUT instead of spin.
-fn spill_h2_fixed_req_body_to_tx(
+checkfree fn spill_h2_fixed_req_body_to_tx(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
@@ -217,7 +217,7 @@ fn drain_h2_fixed_req_body_direct(
     return true;
 }
 
-fn drain_h2_fixed_req_body_relay(
+checkfree fn drain_h2_fixed_req_body_relay(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     activity: bool&,
@@ -323,7 +323,7 @@ fn parse_h2_upstream_head(
     return 1;
 }
 
-fn append_h2_proxy_policy_headers(
+checkfree fn append_h2_proxy_policy_headers(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
     status_code:  i32,
@@ -578,7 +578,7 @@ fn process_h2_stream_response_head(
     return false;
 }
 
-fn feed_h2_stream_upstream_resp(
+checkfree fn feed_h2_stream_upstream_resp(
     w:      dataplane::WorkerRuntime&,
     stream: dataplane::H2StreamSlot&,
     moved:  bool&,
@@ -615,7 +615,7 @@ fn feed_h2_stream_upstream_resp(
     return !stream_upstream_plaintext_drained_len(w, stream, urx.len) || rel.resp_done;
 }
 
-fn send_next_h2_resp_chunk(
+checkfree fn send_next_h2_resp_chunk(
     w:      dataplane::WorkerRuntime&,
     slot:   dataplane::ConnSlot&,
     stream: dataplane::H2StreamSlot&,
@@ -670,7 +670,7 @@ fn pump_h2_stream_resp_to_session(
     return drain_h2_session_or_abort(w, snap, c_idx, now_ns);
 }
 
-fn drain_relay_c2u_to_upstream_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+checkfree fn drain_relay_c2u_to_upstream_tx(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
     let ri = stream.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return false; }
     let rel .= w.relay_bufs[ri];
@@ -869,7 +869,7 @@ fn try_direct_h2_fixed_resp_send(
     return 1;
 }
 
-fn spill_scratch_to_h2_stream_rx(
+checkfree fn spill_scratch_to_h2_stream_rx(
     w:      dataplane::WorkerRuntime&,
     stream: dataplane::H2StreamSlot&,
     off:    i64,
@@ -1027,7 +1027,7 @@ fn try_send_compressed_h2_fast_resp(
     return 1;
 }
 
-fn append_h2_proxy_policy_headers_no_spill(
+checkfree fn append_h2_proxy_policy_headers_no_spill(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
     status_code:  i32,

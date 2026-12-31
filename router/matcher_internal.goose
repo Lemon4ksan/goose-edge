@@ -31,7 +31,7 @@ inline fn is_valid_domain_char(b: u8) -> bool {
     return b < 128 && ((VALID_HOST_HI >> (b - 64)) & 1) != 0;
 }
 
-fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
+checkfree fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     let close_idx = raw_host.index_of_byte(']');
     guard close_idx > 1 && close_idx < raw_host.len else { return false; }
     let inner = raw_host[1..close_idx];

@@ -311,7 +311,7 @@ abortfree fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload
     return true;
 }
 
-fn recv_spsc_data_words(
+checkfree fn recv_spsc_data_words(
     ring:        const core::SpscRing&,
     tag:         u32,
     payload_len: u32,

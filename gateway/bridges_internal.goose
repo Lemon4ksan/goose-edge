@@ -155,7 +155,7 @@ fn submit_acme_coord_event(
     return wait_acme_coord_ack(b.ack_ring, req_id);
 }
 
-fn wing_client::acme_publish_http01(
+checkfree fn wing_client::acme_publish_http01(
     b:        gateway_internal::GatewayAcmeBridge&,
     token:    const u8[:],
     key_auth: const u8[:],
@@ -179,7 +179,7 @@ fn wing_client::acme_publish_http01(
     return true;
 }
 
-fn wing_client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token: const u8[:]) {
+checkfree fn wing_client::acme_clear_http01(b: gateway_internal::GatewayAcmeBridge&, token: const u8[:]) {
     if b.acme_storage_dir.len > 0 {
         let _ = acme_mgr::delete_http01_challenge_file(b.acme_storage_dir[..], token);
     }

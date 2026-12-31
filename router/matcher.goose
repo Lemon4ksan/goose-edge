@@ -31,7 +31,7 @@ inline fn reset_route_match(out_match: RouteMatch&) {
 // Example:
 //   raw_host = "API.Example.COM.:443"
 //   returns: true, out_host = "api.example.com"
-fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
+checkfree fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     out_host.clear();
     guard raw_host.len > 0 else { return false; }
 
@@ -67,7 +67,7 @@ fn normalize_host_header(raw_host: const u8[:], out_host: u8[..255]&) -> bool {
     return true;
 }
 
-fn rewrite_route_uri(
+checkfree fn rewrite_route_uri(
     path:         const u8[:],
     query:        const u8[:],
     has_query:    bool,

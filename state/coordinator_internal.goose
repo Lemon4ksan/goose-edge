@@ -66,7 +66,7 @@ abortfree inline fn zeroize_arena_span(arena: u8[>..]&, off: i64, len: i64) {
     core::secure_zeroize_slice(arena[off..end]);
 }
 
-fn init_single_pool(p_cfg: const config::PoolConfig&, out: state::CoordinatorState&) -> bool {
+checkfree fn init_single_pool(p_cfg: const config::PoolConfig&, out: state::CoordinatorState&) -> bool {
     guard out.pools.len < config::MAX_POOLS else { return false; }
     out.pools.push(state::CoordinatorPool { .. });
     let last = out.pools.len - 1;
@@ -149,7 +149,7 @@ inline fn set_json_reply(
     out.body.push('}');
 }
 
-fn remove_target_metadata_at(pool: state::CoordinatorPool&, target_idx: i32) {
+checkfree fn remove_target_metadata_at(pool: state::CoordinatorPool&, target_idx: i32) {
     let n = min(pool.target_ids.len, pool.target_stats.len);
     guard target_idx >= 0 && target_idx < n else { return; }
     let last = n - 1;
@@ -410,7 +410,7 @@ abortfree fn contains_ascii_ip(ips: const u8[..64][..16]&, cand: const u8[:]) ->
     return false;
 }
 
-fn collect_unique_dns_targets(
+checkfree fn collect_unique_dns_targets(
     raw_ips: const u8[..64][..16]&,
     out_ips: u8[..64][..16]&,
     out_ids: u8[..64][..16]&,
@@ -488,7 +488,7 @@ fn prune_stale_dns_targets(
     return removed;
 }
 
-fn append_new_dns_targets(
+checkfree fn append_new_dns_targets(
     pool:       state::CoordinatorPool&,
     unique_ips: const u8[..64][..16]&,
     unique_ids: const u8[..64][..16]&,

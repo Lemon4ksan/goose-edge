@@ -170,7 +170,7 @@ fn try_direct_fixed_client_body(
     return 1;
 }
 
-fn accept_fed_client_body(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> i32 {
+checkfree fn accept_fed_client_body(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> i32 {
     let ri = slot.relay_buf_idx as i64;
     let bi = slot.h1_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len && bi >= 0 && bi < w.h1_bufs.len else { return 1; }
@@ -360,7 +360,7 @@ fn complete_relay_exchange(
     }
 }
 
-fn feed_relay_upstream_resp(
+checkfree fn feed_relay_upstream_resp(
     w:     dataplane::WorkerRuntime&,
     slot:  dataplane::ConnSlot&,
     moved: bool&,
@@ -399,7 +399,7 @@ fn feed_relay_upstream_resp(
     return true;
 }
 
-fn try_direct_fixed_resp_copy(
+checkfree fn try_direct_fixed_resp_copy(
     w:     dataplane::WorkerRuntime&,
     slot:  dataplane::ConnSlot&,
     moved: bool&,
@@ -744,7 +744,7 @@ fn pump_relay_upstream_head_phase(
     return true;
 }
 
-fn discard_buffered_client_body_once(
+checkfree fn discard_buffered_client_body_once(
     w:     dataplane::WorkerRuntime&,
     slot:  dataplane::ConnSlot&,
     moved: bool&,

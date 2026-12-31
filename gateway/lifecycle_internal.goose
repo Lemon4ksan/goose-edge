@@ -22,7 +22,7 @@ namespace net = wing_net;
 
 // ---- Gateway Boot, Coordinator Run Loop & Graceful Drain -------------------
 
-fn stop_and_close_acceptors(gw: GatewayHandles&) {
+checkfree fn stop_and_close_acceptors(gw: GatewayHandles&) {
     for li in (config::MAX_LISTENERS as i64) {
         if li >= gw.num_listeners { break; }
         if gw.acceptor_stop_rings[li].is_open {
@@ -60,7 +60,7 @@ abortfree fn signal_workers_and_services_stop(gw: GatewayHandles&) {
     }
 }
 
-fn join_workers_and_services(gw: GatewayHandles&) {
+checkfree fn join_workers_and_services(gw: GatewayHandles&) {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
         if gw.worker_spawned[wi] {
@@ -447,7 +447,7 @@ fn graceful_drain_gateway(
 // Example:
 //   process invoked with `--config /etc/edge.json --check-config`
 //   returns: true, cli = { check_config: true, config_path: "/etc/edge.json", .. }
-fn parse_process_cli(cli: gateway::CliArgs&) -> bool {
+checkfree fn parse_process_cli(cli: gateway::CliArgs&) -> bool {
     let raw_argc = arg_count();
     guard raw_argc >= 0 && raw_argc <= 64 else { return false; }
     var text:   u8[..4096] = [];

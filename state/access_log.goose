@@ -90,7 +90,7 @@ inline fn push_log_kv_str(out: u8[>..]&, pre_key: const u8[:], val: const u8[:])
 }
 
 // Appends one RFC 8259 JSON line terminated by `\n` for `entry` into `out`.
-fn format_access_log_json_line(entry: const AccessLogEntry&, out: u8[>..]&) {
+checkfree fn format_access_log_json_line(entry: const AccessLogEntry&, out: u8[>..]&) {
     out.append("{\"ts\":");
     entry.ts_sec.format_i64_dec(out);
     out.append(",\"worker\":");
