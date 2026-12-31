@@ -28,7 +28,7 @@ root struct AcmeScratchBuffers {
     new_key_pem:  u8[>..] = [],
 }
 
-fn zeroize_acme_scratch(s: AcmeScratchBuffers&) {
+abortfree fn zeroize_acme_scratch(s: AcmeScratchBuffers&) {
     s.cert_pem.clear();
     core::secure_zeroize_slice(s.key_pem[..]);
     s.key_pem.clear();
@@ -41,7 +41,7 @@ fn zeroize_acme_scratch(s: AcmeScratchBuffers&) {
 //
 // Example:
 //   cfg.directory_url = "https://acme.example/dir", cfg.accept_tos = true -> ok = true
-fn build_acme_client_config(cfg: const config::AcmeConfig&) -> client::AcmeClientConfig, bool {
+abortfree fn build_acme_client_config(cfg: const config::AcmeConfig&) -> client::AcmeClientConfig, bool {
     var ac = client::AcmeClientConfig { accept_tos: cfg.accept_tos, .. };
     guard cfg.directory_url.len > 0 && cfg.accept_tos else { return ac, false; }
     guard cfg.contact_email.len <= MAX_ACME_CONTACT_LEN else { return ac, false; }

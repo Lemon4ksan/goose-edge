@@ -30,7 +30,7 @@ fn is_valid_node_id(id: const u8[:]) -> bool {
 }
 
 // Copies bounded domain bytes into a fixed buffer so `make_byte_tokenizer` never holds a grow-shrink slice.
-fn validate_san_dns_name_from_bounded(dom: const u8[:]) -> bool {
+abortfree fn validate_san_dns_name_from_bounded(dom: const u8[:]) -> bool {
     guard dom.len >= 1 && dom.len <= 253 else { return false; }
     var buf: u8[256] = [0; 256];
     buf[..dom.len].copy_from(dom);
@@ -54,7 +54,7 @@ fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
     return !dom.contains_byte('*') && validate_san_dns_name_from_bounded(dom);
 }
 
-fn listener_has_sni_passthrough(
+abortfree fn listener_has_sni_passthrough(
     lname:  const u8[:],
     routes: const config::SniPassthroughRoute[:],
 ) -> bool {

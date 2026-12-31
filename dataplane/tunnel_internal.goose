@@ -299,7 +299,7 @@ fn close_ws_tunnel_and_sync(
     enter_closing_stage(slot, now_ns);
 }
 
-inline fn is_ws_tunnel_eof(w: const dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+abortfree inline fn is_ws_tunnel_eof(w: const dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     let ri = slot.relay_buf_idx as i64;
     let c2u_empty = ri < 0 || ri >= w.relay_bufs.len ||
         proxy::relay_drain_to_upstream(w.relay_bufs[ri]).len == 0;
@@ -375,7 +375,7 @@ fn step_stage_ws_tunnel(
     }
 }
 
-fn init_tcp_stream_accept_slot(
+abortfree fn init_tcp_stream_accept_slot(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     slot:         dataplane::ConnSlot&,

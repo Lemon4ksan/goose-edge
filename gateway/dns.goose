@@ -8,7 +8,7 @@ import state.state;
 import .types_internal;
 
 // Returns true if `upd` matches an enabled discovery configuration on a coordinator pool.
-fn is_dns_update_matching_pool(
+abortfree fn is_dns_update_matching_pool(
     st:  const state::CoordinatorState&,
     upd: const state::DnsDiscoveryUpdate&,
 ) -> bool {

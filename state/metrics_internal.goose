@@ -29,7 +29,7 @@ inline fn health_state_to_name(s: proxy::UpstreamHealthState) -> const u8[:] {
     };
 }
 
-inline fn cert_display_domain(
+abortfree inline fn cert_display_domain(
     st:   const state::CoordinatorState&,
     meta: const state::SniCertMeta&,
 ) -> const u8[:] {
@@ -276,7 +276,7 @@ inline fn each_pool_target_stat<F>(st: const state::CoordinatorState&) {
     }
 }
 
-inline fn each_pool_cluster_target<F>(st: const state::CoordinatorState&) {
+abortfree inline fn each_pool_cluster_target<F>(st: const state::CoordinatorState&) {
     for &p in st.pools {
         let cnt = min(p.cluster.targets.len, p.target_ids.len);
         for j in cnt {

@@ -120,7 +120,7 @@ fn describe_listener_error(cfg: const config::EdgeConfig&, err: config::ConfigEr
     set_detail(err, "config.invalid", "extra_sni_certs", "invalid extra SNI certificate or total SNI limit");
 }
 
-fn describe_control_acme_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
+abortfree fn describe_control_acme_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     let ctrl = cfg.control;
     if !config::is_valid_bind_host(ctrl.bind_host[..]) {
         set_detail(err, "config.invalid", "control.bind_host", "invalid bind host");
@@ -176,7 +176,7 @@ fn find_duplicate_pool_name(pools: const config::PoolConfig[:], limit: i64) -> i
     return -1;
 }
 
-fn pool_problem_suffix(pool: const config::PoolConfig&) -> const u8[:] {
+abortfree fn pool_problem_suffix(pool: const config::PoolConfig&) -> const u8[:] {
     guard pool.name.len > 0 else { return ".name"; }
     guard pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else { return ".max_fails"; }
     guard pool.timeouts.connect_ms > 0 else { return ".timeouts.connect_ms"; }
@@ -246,7 +246,7 @@ fn describe_passthrough_error(cfg: const config::EdgeConfig&, err: config::Confi
     return false;
 }
 
-fn route_problem_suffix(
+abortfree fn route_problem_suffix(
     rt:    const config::RouteConfig&,
     pools: const config::PoolConfig[:],
 ) -> const u8[:] {
@@ -292,7 +292,7 @@ fn describe_route_error(cfg: const config::EdgeConfig&, err: config::ConfigError
     }
 }
 
-fn describe_runtime_error(rt: const config::RuntimeConfig&, err: config::ConfigError&) {
+abortfree fn describe_runtime_error(rt: const config::RuntimeConfig&, err: config::ConfigError&) {
     if rt.node_id.len > 0 && !is_valid_node_id(rt.node_id[..]) {
         set_detail(err, "config.invalid", "runtime.node_id", "invalid node_id");
         return;

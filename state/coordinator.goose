@@ -343,7 +343,7 @@ fn handle_set_weight(st: CoordinatorState&, cmd: const ControlCmd&, out_reply: C
     return true;
 }
 
-fn preserve_acme_alpn_certs_on_reload(
+abortfree fn preserve_acme_alpn_certs_on_reload(
     old_st: const CoordinatorState&,
     staged: CoordinatorState&,
 ) -> bool {
@@ -409,7 +409,7 @@ fn load_reload_target_config(
 }
 
 // Verifies that hot-reloading `new_cfg` preserves boot-pinned listener sockets, control API, and ACME settings.
-fn is_reload_topology_compatible(
+abortfree fn is_reload_topology_compatible(
     st:      const CoordinatorState&,
     new_cfg: const config::EdgeConfig&,
 ) -> bool {
@@ -525,7 +525,7 @@ fn apply_control_cmd(
 
 // Aggregates a worker `TelemetryBatch` into pool/target counters, active connection snapshots,
 // and passive circuit-breaker failure state.
-fn apply_telemetry_batch(
+abortfree fn apply_telemetry_batch(
     st:      CoordinatorState&,
     batch:   const TelemetryBatch&,
     now_sec: i64,
@@ -607,7 +607,7 @@ fn step_coordinator_health(st: CoordinatorState&, now_ms: u64) -> bool {
     return any_changed;
 }
 
-fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+abortfree fn handle_publish_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
     guard ev.token.len > 0 && ev.key_auth.len > 0 else { return false; }
     for &ch in st.acme_challenges {
         if core::ct_eq_bytes(ch.token[..], ev.token[..]) {
@@ -652,7 +652,7 @@ fn handle_clear_http01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -
     return true;
 }
 
-fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
+abortfree fn handle_publish_tls_alpn01(st: CoordinatorState&, ev: const AcmeCoordinatorEvent&) -> bool {
     let norm_dom = tls::x509_strip_trailing_dot(ev.domain[..]);
     guard norm_dom.len > 0 && norm_dom.len <= 255 &&
         ev.cert_pem.len > 0 && ev.cert_pem.len <= server::MAX_SNI_CERT_PEM_LEN &&

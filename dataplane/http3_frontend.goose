@@ -17,7 +17,7 @@ namespace net = wing_net;
 namespace quic = wing_quic;
 
 // Binds an opened dual-stack UDP socket to a QUIC server endpoint on `w.poller`.
-fn worker_attach_h3_listener(
+abortfree fn worker_attach_h3_listener(
     w:            WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     udp_fd:       i64,

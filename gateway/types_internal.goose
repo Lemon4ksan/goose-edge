@@ -154,7 +154,7 @@ inline fn pack_acme_coord_ack(req_id: u64, ok: bool) -> u64 {
 // Example:
 //   req = { req_id: 7, pool_idx: 0, target_idx: 1 }
 //   returns: 16-byte big-endian frame payload
-fn pack_drain_check_req(req: state::DrainCheckReq) -> u8[16] {
+abortfree fn pack_drain_check_req(req: state::DrainCheckReq) -> u8[16] {
     var out: u8[16] = [0; 16];
     goose_core::write_be_u64_at(out[..], 0, req.req_id);
     goose_core::write_be_u32_at(out[..], 8, req.pool_idx as! u32);

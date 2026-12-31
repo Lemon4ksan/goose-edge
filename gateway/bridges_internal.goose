@@ -32,12 +32,12 @@ inline fn control::is_control_draining(exec: const gateway_internal::GatewayCont
     return exec.draining || net::shutdown_requested();
 }
 
-inline fn zeroize_control_reply(rep: state::ControlReply&) {
+abortfree inline fn zeroize_control_reply(rep: state::ControlReply&) {
     core::secure_zeroize_slice(rep.body[..]);
     rep.body.clear();
 }
 
-inline fn copy_control_cmd_for_queue(cmd: const state::ControlCmd&, q_req_id: u64) -> state::ControlCmd {
+abortfree inline fn copy_control_cmd_for_queue(cmd: const state::ControlCmd&, q_req_id: u64) -> state::ControlCmd {
     var out = state::ControlCmd {
         req_id:      q_req_id,
         op:          cmd.op,
@@ -59,7 +59,7 @@ inline fn copy_control_cmd_for_queue(cmd: const state::ControlCmd&, q_req_id: u6
     return out;
 }
 
-inline fn apply_matched_control_reply(
+abortfree inline fn apply_matched_control_reply(
     exec:      GatewayControlExec&,
     cmd:       const state::ControlCmd&,
     rep:       const state::ControlReply&,
@@ -267,7 +267,7 @@ fn build_dns_discovery_sync(st: const state::CoordinatorState&) -> DnsDiscoveryS
     return sync;
 }
 
-fn poll_latest_dns_sync(
+abortfree fn poll_latest_dns_sync(
     active_sync:     DnsDiscoverySync&,
     needs_immediate: bool[16]&,
 ) {
@@ -300,7 +300,7 @@ fn push_dns_update_bounded(
     return false;
 }
 
-fn resolve_and_push_dns_spec(
+abortfree fn resolve_and_push_dns_spec(
     stop_ring: const core::SpscRing&,
     spec:      const DnsPoolSpec&,
 ) {
@@ -319,7 +319,7 @@ fn resolve_and_push_dns_spec(
     let _ = push_dns_update_bounded(stop_ring, upd);
 }
 
-fn step_dns_discovery_specs(
+abortfree fn step_dns_discovery_specs(
     stop_ring:       const core::SpscRing&,
     active_sync:     const DnsDiscoverySync&,
     needs_immediate: bool[16]&,

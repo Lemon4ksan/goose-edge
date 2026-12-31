@@ -235,13 +235,13 @@ root struct CoordinatorState {
 }
 
 // Scrubs sensitive JSON configuration bytes from `cmd`.
-fn zeroize_control_cmd(cmd: ControlCmd&) {
+abortfree fn zeroize_control_cmd(cmd: ControlCmd&) {
     core::secure_zeroize_slice(cmd.config_json[..]);
     cmd.config_json.clear();
 }
 
 // Scrubs sensitive key PEM bytes from `ev`.
-fn zeroize_acme_event(ev: AcmeCoordinatorEvent&) {
+abortfree fn zeroize_acme_event(ev: AcmeCoordinatorEvent&) {
     core::secure_zeroize_slice(ev.key_pem[..]);
     ev.key_pem.clear();
     ev.cert_pem.clear();
@@ -299,7 +299,7 @@ fn zeroize_coordinator_state(st: CoordinatorState&) {
 }
 
 // Returns the 0-based index of `pool_name` in `st.pools`, or -1 if missing.
-fn find_pool_index(st: const CoordinatorState&, pool_name: const u8[:]) -> i32 {
+abortfree fn find_pool_index(st: const CoordinatorState&, pool_name: const u8[:]) -> i32 {
     for &p, i in st.pools {
         if p.name[..] == pool_name {
             return i as i32;
@@ -309,7 +309,7 @@ fn find_pool_index(st: const CoordinatorState&, pool_name: const u8[:]) -> i32 {
 }
 
 // Returns the 0-based index of `target_id` in `pool.target_ids`, or -1 if missing.
-fn find_target_index(pool: const CoordinatorPool&, target_id: const u8[:]) -> i32 {
+abortfree fn find_target_index(pool: const CoordinatorPool&, target_id: const u8[:]) -> i32 {
     for &tid, i in pool.target_ids {
         if tid[..] == target_id {
             return i as i32;
@@ -319,7 +319,7 @@ fn find_target_index(pool: const CoordinatorPool&, target_id: const u8[:]) -> i3
 }
 
 // Returns the 0-based index of `pool_name` in `snap.pools`, or -1 if missing.
-fn find_snapshot_pool_index(snap: const RuntimeSnapshot&, pool_name: const u8[:]) -> i32 {
+abortfree fn find_snapshot_pool_index(snap: const RuntimeSnapshot&, pool_name: const u8[:]) -> i32 {
     for &p, i in snap.pools {
         if p.name[..] == pool_name {
             return i as i32;
@@ -332,7 +332,7 @@ fn find_snapshot_pool_index(snap: const RuntimeSnapshot&, pool_name: const u8[:]
 //
 // Example:
 //   extract_sni_arena_creds(cert_arena, key_arena, meta) -> SniCredentials { .. }, true
-fn extract_sni_arena_creds(
+abortfree fn extract_sni_arena_creds(
     cert_arena: const u8[:],
     key_arena:  const u8[:],
     meta:       const SniCertMeta&,
@@ -360,7 +360,7 @@ fn extract_sni_arena_creds(
 }
 
 // Resolves the default TLS certificate and key PEM pair configured on `listener_idx`.
-fn resolve_default_listener_cert(
+abortfree fn resolve_default_listener_cert(
     snap:         const RuntimeSnapshot&,
     listener_idx: i32,
 ) -> server::SniCredentials, bool {
@@ -378,7 +378,7 @@ fn resolve_default_listener_cert(
 //
 // Example:
 //   extract_alpn_arena_creds(cert_arena, key_arena, meta) -> SniCredentials { .. }, true
-fn extract_alpn_arena_creds(
+abortfree fn extract_alpn_arena_creds(
     cert_arena: const u8[:],
     key_arena:  const u8[:],
     meta:       const AcmeAlpnCertMeta&,
@@ -400,7 +400,7 @@ fn extract_alpn_arena_creds(
 }
 
 // Resolves an active ACME `tls-alpn-01` challenge certificate and key PEM for `domain`.
-fn resolve_acme_alpn_cert(
+abortfree fn resolve_acme_alpn_cert(
     snap:   const RuntimeSnapshot&,
     domain: const u8[:],
 ) -> server::SniCredentials, bool {

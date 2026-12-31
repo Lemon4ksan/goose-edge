@@ -25,7 +25,7 @@ namespace rfc = wing_rfc;
 
 // ---- QUIC Event & HTTP/3 Session Event Dispatchers -----------------------
 
-fn init_h3_stream_from_decision(
+abortfree fn init_h3_stream_from_decision(
     w:          dataplane::WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
     dec:        dataplane::CoreDecision&,
@@ -291,7 +291,7 @@ struct H3EvPostAction {
     err_code:  u64          = 0,
 }
 
-fn queue_h3_req_data_slice(
+abortfree fn queue_h3_req_data_slice(
     w:     dataplane::WorkerRuntime&,
     s_idx: i32,
     data:  const u8[:],
@@ -319,7 +319,7 @@ fn queue_h3_req_data_slice(
     return H3EvPostKind.None;
 }
 
-fn handle_h3_req_data_event(
+abortfree fn handle_h3_req_data_event(
     w:         dataplane::WorkerRuntime&,
     conn_slot: i32,
     ev:        const http3::H3EdgeEventView&,

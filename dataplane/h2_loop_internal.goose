@@ -30,7 +30,7 @@ namespace tls = wing_tls;
 
 // ---- H2 Session Event Handling (RequestHead / Data / End / Reset / GoAway) -
 
-fn init_h2_stream_from_decision(
+abortfree fn init_h2_stream_from_decision(
     w:          dataplane::WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
     dec:        dataplane::CoreDecision&,
@@ -307,7 +307,7 @@ fn try_direct_h2_req_data_write(
     return 0, ok_s;
 }
 
-fn queue_h2_req_data_remainder(
+abortfree fn queue_h2_req_data_remainder(
     w:        dataplane::WorkerRuntime&,
     conn_idx: i32,
     stream:   dataplane::H2StreamSlot&,
@@ -469,7 +469,7 @@ fn h2_stream_dial_or_tls_work(
     return false;
 }
 
-fn h2_stream_relay_req_work(
+abortfree fn h2_stream_relay_req_work(
     w:  const dataplane::WorkerRuntime&,
     hs: const dataplane::H2StreamSlot&,
 ) -> bool {
@@ -501,7 +501,7 @@ fn h2_stream_relay_req_work(
     return false;
 }
 
-fn h2_stream_resp_head_work(
+abortfree fn h2_stream_resp_head_work(
     w:            const dataplane::WorkerRuntime&,
     hs:           const dataplane::H2StreamSlot&,
     tx_pressured: bool,
@@ -522,7 +522,7 @@ fn h2_stream_resp_head_work(
     return !tx_pressured && (has_crlf || urx_len >= H2_MAX_UPSTREAM_HEADER_BYTES);
 }
 
-fn h2_stream_relay_resp_work(
+abortfree fn h2_stream_relay_resp_work(
     w:            const dataplane::WorkerRuntime&,
     hs:           const dataplane::H2StreamSlot&,
     tx_pressured: bool,
@@ -590,7 +590,7 @@ fn h2_conn_has_local_slot_work(
     return ingress_ok && crx_room && slot.client_tls_more_in;
 }
 
-fn note_h2_deadlines_and_check_local_work(
+abortfree fn note_h2_deadlines_and_check_local_work(
     w:        dataplane::WorkerRuntime&,
     conn_idx: i32,
     slot:     const dataplane::ConnSlot&,
@@ -613,7 +613,7 @@ fn note_h2_deadlines_and_check_local_work(
     return has_local;
 }
 
-fn h2_stream_poll_interest(
+abortfree fn h2_stream_poll_interest(
     w:            const dataplane::WorkerRuntime&,
     stream:       const dataplane::H2StreamSlot&,
     tx_pressured: bool,
@@ -663,7 +663,7 @@ fn sync_h2_stream_upstream_poll(
     return dataplane_internal::sync_slot_upstream_poll(w, stream, tag, interest);
 }
 
-fn sync_h2_conn_poll_interests(
+abortfree fn sync_h2_conn_poll_interests(
     w:        dataplane::WorkerRuntime&,
     conn_idx: i32,
     slot:     dataplane::ConnSlot&,
@@ -705,7 +705,7 @@ fn sync_h2_conn_poll_interests(
     return ok_all;
 }
 
-fn clear_h2_conn_stream_window_stalls(w: dataplane::WorkerRuntime&, conn_idx: i32) {
+abortfree fn clear_h2_conn_stream_window_stalls(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return; }
     guard w.conns[ci].h2_window_stalled_streams > 0 else { return; }
@@ -920,7 +920,7 @@ fn step_h2_multiplex_conn(
     finish_h2_conn_step(w, snap, conn_idx, slot, now_ns);
 }
 
-fn h2_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
+abortfree fn h2_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
     let si = (ev.tag >> 3) as i64;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let hs .= w.h2_streams[si];

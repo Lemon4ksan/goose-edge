@@ -24,7 +24,7 @@ namespace rfc = wing_rfc;
 
 // ---- H2StreamSlot Lifecycle & Pool Management ----------------------------
 
-fn link_h2_stream_to_conn(w: dataplane::WorkerRuntime&, conn_idx: i32, stream_idx: i32) {
+abortfree fn link_h2_stream_to_conn(w: dataplane::WorkerRuntime&, conn_idx: i32, stream_idx: i32) {
     let ci: i64 = conn_idx;
     let si: i64 = stream_idx;
     guard ci >= 0 && ci < w.conns.len && si >= 0 && si < w.h2_streams.len else { return; }
@@ -40,7 +40,7 @@ fn link_h2_stream_to_conn(w: dataplane::WorkerRuntime&, conn_idx: i32, stream_id
     w.conns[ci].h2_stream_tail = stream_idx;
 }
 
-fn unlink_h2_stream_from_conn(w: dataplane::WorkerRuntime&, stream_idx: i32) {
+abortfree fn unlink_h2_stream_from_conn(w: dataplane::WorkerRuntime&, stream_idx: i32) {
     let si: i64 = stream_idx;
     guard si >= 0 && si < w.h2_streams.len else { return; }
     let c_idx = w.h2_streams[si].conn_idx;
@@ -96,7 +96,7 @@ fn ensure_h2_stream_tx_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2St
     return true;
 }
 
-fn ensure_h2_stream_relay_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
+abortfree fn ensure_h2_stream_relay_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) -> bool {
     if stream.relay_buf_idx >= 0 && stream.relay_buf_idx < w.relay_bufs.len {
         return true;
     }
@@ -113,7 +113,7 @@ fn ensure_h2_stream_relay_buf(w: dataplane::WorkerRuntime&, stream: dataplane::H
     return true;
 }
 
-fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
+abortfree fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H2StreamSlot&) {
     let ci = stream.conn_idx as i64;
     if ci >= 0 && ci < w.conns.len {
         let c .= w.conns[ci];
@@ -147,7 +147,7 @@ fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H2Strea
     stream = dataplane::H2StreamSlot { .. };
 }
 
-fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream_id: u32) -> i32 {
+abortfree fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream_id: u32) -> i32 {
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return -1; }
     var cur = w.conns[ci].h2_stream_head;
@@ -162,7 +162,7 @@ fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream
     return -1;
 }
 
-fn alloc_h2_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_h2_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h2_streams.len > 0 {
         let last_i = w.free_h2_streams.len - 1;
         let idx = w.free_h2_streams[last_i];
@@ -323,7 +323,7 @@ fn emit_h2_stream_access_log(
     );
 }
 
-fn capture_h2_conn_log_meta(
+abortfree fn capture_h2_conn_log_meta(
     w:            const dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     conn_idx:     i32,

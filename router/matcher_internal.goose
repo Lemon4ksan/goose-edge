@@ -44,7 +44,7 @@ fn normalize_bracketed_ipv6(raw_host: const u8[:], out_host: u8[..255]&) -> bool
     return url::format_ip_addr(ip, out_host);
 }
 
-fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
+abortfree fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
     if route_host == "*" { return HOST_TIER_CATCHALL; }
     var pat = route_host.trim_end_byte('.');
     guard pat.len > 0 else { return HOST_TIER_NONE; }
@@ -60,7 +60,7 @@ fn classify_host_match(route_host: const u8[:], norm_host: const u8[:]) -> i32 {
     return if norm_host.eq_ascii_fold(pat) { HOST_TIER_EXACT } else { HOST_TIER_NONE };
 }
 
-fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
+abortfree fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
     guard prefix.len > 0 && prefix[0] == '/' else { return false; }
     if prefix.len == 1 { return path.len > 0 && path[0] == '/'; }
     let plen = prefix.len;
@@ -74,12 +74,12 @@ fn matches_path_prefix(path: const u8[:], prefix: const u8[:]) -> bool {
     return path.starts_with(prefix);
 }
 
-inline fn is_pct_dot_at(seg: const u8[:], off: i64) -> bool {
+abortfree inline fn is_pct_dot_at(seg: const u8[:], off: i64) -> bool {
     guard off >= 0 && off + 2 < seg.len else { return false; }
     return seg[off] == '%' && seg[off + 1] == '2' && ((seg[off + 2] | 0x20) == 'e');
 }
 
-fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
+abortfree fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
     return match seg.len {
         1 => seg[0] == '.',
         2 => seg[0] == '.' && seg[1] == '.',
@@ -90,7 +90,7 @@ fn is_dot_segment_encoded(seg: const u8[:]) -> bool {
     };
 }
 
-fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
+abortfree fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
     guard i + 2 < s.len else { return false; }
     let hi = goose_core::hex_digit_to_val(s[i + 1]);
     let lo = goose_core::hex_digit_to_val(s[i + 2]);
@@ -99,7 +99,7 @@ fn is_valid_pct_escape(s: const u8[:], i: i64, is_path: bool) -> bool {
     return val != 0x00 && val != 0x0A && val != 0x0D && (!is_path || (val != 0x2F && val != 0x5C));
 }
 
-fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
+abortfree fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
     var skip:        i64  = 0;
     var seg_start:   i64  = 1;
     var seg_suspect: bool = false;
@@ -132,13 +132,13 @@ fn validate_uri_part(s: const u8[:], is_path: bool) -> bool {
     return true;
 }
 
-fn validate_match_uri_parts(path: const u8[:], query: const u8[:], has_query: bool) -> bool {
+abortfree fn validate_match_uri_parts(path: const u8[:], query: const u8[:], has_query: bool) -> bool {
     guard path.len > 0 && path[0] == '/' else { return false; }
     guard validate_uri_part(path, true) else { return false; }
     return !has_query || validate_uri_part(query, false);
 }
 
-fn select_best_route_idx(
+abortfree fn select_best_route_idx(
     routes:    const config::RouteConfig[:],
     norm_host: const u8[:],
     path:      const u8[:],

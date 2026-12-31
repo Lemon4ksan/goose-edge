@@ -12,7 +12,7 @@ import .validate_core_internal;
 namespace core = wing_core;
 namespace proxy = wing_proxy;
 
-fn validate_pool_health_check(hc: const config::HealthCheckConfig&) -> bool {
+abortfree fn validate_pool_health_check(hc: const config::HealthCheckConfig&) -> bool {
     guard hc.path.len <= 64 else { return false; }
     if !hc.enabled { return true; }
     guard hc.interval_ms > 0 && hc.timeout_ms > 0 && hc.timeout_ms <= hc.interval_ms else {
@@ -26,7 +26,7 @@ fn validate_pool_health_check(hc: const config::HealthCheckConfig&) -> bool {
     return hc.expected_status >= 100 && hc.expected_status <= 599;
 }
 
-fn validate_pool_targets(targets: const config::TargetConfig[:]) -> bool {
+abortfree fn validate_pool_targets(targets: const config::TargetConfig[:]) -> bool {
     guard targets.len > 0 else { return false; }
     for i in targets.len {
         let t .= targets[i];
@@ -53,7 +53,7 @@ fn is_valid_discovery_host(host: const u8[:]) -> bool {
     return true;
 }
 
-fn validate_dns_discovery(disc: const config::DnsDiscoveryConfig&) -> bool {
+abortfree fn validate_dns_discovery(disc: const config::DnsDiscoveryConfig&) -> bool {
     if !disc.enabled { return true; }
     guard is_valid_discovery_host(disc.hostname[..]) else { return false; }
     guard disc.port > 0 else { return false; }
@@ -99,7 +99,7 @@ inline fn validate_pool_outlier_and_retry(
     return true;
 }
 
-fn validate_pool(pool: const config::PoolConfig&) -> bool {
+abortfree fn validate_pool(pool: const config::PoolConfig&) -> bool {
     guard pool.name.len > 0 && pool.max_fails >= 0 && pool.max_conns_per_target >= 1 else {
         return false;
     }
@@ -130,7 +130,7 @@ fn validate_pool(pool: const config::PoolConfig&) -> bool {
     return validate_pool_targets(pool.targets[..]);
 }
 
-fn validate_pools(pools: const config::PoolConfig[:]) -> bool {
+abortfree fn validate_pools(pools: const config::PoolConfig[:]) -> bool {
     guard pools.len > 0 && pools.len <= config::MAX_POOLS else { return false; }
     for i in pools.len {
         let p .= pools[i];

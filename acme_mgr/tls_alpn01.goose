@@ -61,7 +61,7 @@ fn append_x509_time_tlv(out: u8[>..]&, unix_sec: i64) -> bool {
     return tls::csr_append_tlv(out, tag, ts[..]);
 }
 
-fn encode_x509_cn_name(cn: const u8[:], out: u8[>..]&) -> bool {
+abortfree fn encode_x509_cn_name(cn: const u8[:], out: u8[>..]&) -> bool {
     var atv_body: u8[>..] = [];
     guard tls::csr_append_tlv(atv_body, rfc::ASN1_TAG_OID, OID_COMMON_NAME[..]) &&
         tls::csr_append_tlv(atv_body, ASN1_TAG_UTF8_STRING, cn) else {

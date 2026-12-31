@@ -18,13 +18,13 @@ fn free_tcp_tunnel_bufs(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&
     if slot.tcp_u2c_buf_idx >= 0 { free_stream_io_buf(w, slot.tcp_u2c_buf_idx); }
 }
 
-fn tcp_dir_buf_len(w: const dataplane::WorkerRuntime&, idx: i32) -> i64 {
+abortfree fn tcp_dir_buf_len(w: const dataplane::WorkerRuntime&, idx: i32) -> i64 {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.io_16k_bufs.len else { return 0; }
     return w.io_16k_bufs[bi].data.len;
 }
 
-fn tcp_c2u_pending_len(w: const dataplane::WorkerRuntime&, slot: const dataplane::ConnSlot&) -> i64 {
+abortfree fn tcp_c2u_pending_len(w: const dataplane::WorkerRuntime&, slot: const dataplane::ConnSlot&) -> i64 {
     var total = tcp_dir_buf_len(w, slot.tcp_c2u_buf_idx);
     guard slot.stage == dataplane::ConnStage.WsTunnel else { return total; }
     let b4 = slot.head_4k_buf_idx as i64;

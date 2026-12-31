@@ -352,7 +352,7 @@ fn desired_client_poll_interest(w: const WorkerRuntime&, slot: const ConnSlot&) 
     });
 }
 
-fn head_64k_drain_has_room(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
+abortfree fn head_64k_drain_has_room(w: const WorkerRuntime&, slot: const ConnSlot&) -> bool {
     if slot.is_tcp_stream { return false; }
     let bi = slot.h1_buf_idx as i64;
     if bi >= 0 && bi < w.h1_bufs.len {

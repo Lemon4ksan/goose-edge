@@ -300,7 +300,7 @@ root struct EdgeConfig {
 }
 
 // Wipes sensitive token material from `cfg` in constant-time-safe fashion and clears slices.
-fn zeroize_config_secrets(cfg: EdgeConfig&) {
+abortfree fn zeroize_config_secrets(cfg: EdgeConfig&) {
     core::secure_zeroize_slice(cfg.control.bearer_token[..]);
     cfg.control.bearer_token.clear();
 }
@@ -319,7 +319,7 @@ fn reset_edge_config(cfg: EdgeConfig&) {
     cfg.runtime = RuntimeConfig { .. };
 }
 
-fn is_loopback_bind_host(host: const u8[:]) -> bool {
+abortfree fn is_loopback_bind_host(host: const u8[:]) -> bool {
     guard host.len > 0 else { return false; }
     if host.eq_ascii_fold("localhost") { return true; }
     let ip, ok = url::parse_ip_addr(host);

@@ -50,7 +50,7 @@ fn apply_cli_token(
     return false;
 }
 
-fn resolve_config_path(cli: const gateway::CliArgs&, out_path: u8[..256]&) -> bool {
+abortfree fn resolve_config_path(cli: const gateway::CliArgs&, out_path: u8[..256]&) -> bool {
     out_path.clear();
     if cli.config_path.len > 0 {
         return out_path.try_set(cli.config_path[..]);

@@ -45,7 +45,7 @@ enum H3TxFlushState {
 
 // ---- Listener Registration & Poller Dispatch ----------------------------
 
-fn h3_sync_listener_poll(w: dataplane::WorkerRuntime&, ep_slot: i32) {
+abortfree fn h3_sync_listener_poll(w: dataplane::WorkerRuntime&, ep_slot: i32) {
     guard ep_slot >= 0 && ep_slot < w.h3_listeners.len else { return; }
     let l .= w.h3_listeners[ep_slot];
     guard l.in_use && l.udp_fd >= 0 else { return; }
@@ -71,7 +71,7 @@ fn h3_stream_wants_upstream_read(
     return !paused && dataplane_internal::stream_io_has_room(w, stream.upstream_rx_buf_idx) && tls_room;
 }
 
-fn h3_stream_wants_upstream_write(
+abortfree fn h3_stream_wants_upstream_write(
     w:      const dataplane::WorkerRuntime&,
     stream: const dataplane::H3StreamSlot&,
 ) -> bool {
@@ -135,7 +135,7 @@ fn h3_desired_stream_upstream_interest(
     };
 }
 
-fn h3_sync_stream_upstream_poll(w: dataplane::WorkerRuntime&, stream_idx: i32) {
+abortfree fn h3_sync_stream_upstream_poll(w: dataplane::WorkerRuntime&, stream_idx: i32) {
     guard stream_idx >= 0 && stream_idx < w.h3_streams.len else { return; }
     let s .= w.h3_streams[stream_idx];
     let want = h3_desired_stream_upstream_interest(w, s);
@@ -143,7 +143,7 @@ fn h3_sync_stream_upstream_poll(w: dataplane::WorkerRuntime&, stream_idx: i32) {
     let _ = dataplane_internal::sync_slot_upstream_poll(w, s, tag, want);
 }
 
-fn h3_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
+abortfree fn h3_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollReadyEvent&) {
     let sub = (ev.tag >> 2) & 1;
     let slot = (ev.tag >> 3) as i64;
     if sub == 0 {
@@ -168,7 +168,7 @@ fn h3_dispatch_poller_event(w: dataplane::WorkerRuntime&, ev: const core::PollRe
 
 // ---- Slot Lifecycle & Target Accounting ---------------------------------
 
-fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) {
+abortfree fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3StreamSlot&) {
     free_h2_slab_chain(w, stream.up_head_head_slab, stream.up_head_tail_slab, stream.up_head_bytes);
     free_h2_slab_chain(w, stream.req_body_head_slab, stream.req_body_tail_slab, stream.req_body_bytes_queued);
     free_h2_slab_chain(w, stream.tx_head_slab, stream.tx_tail_slab, stream.tx_slab_bytes);
@@ -196,7 +196,7 @@ fn reset_h3_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplane::H3Strea
 const H3_STREAM_MAX_PER_WORKER: i64 = 1024;
 const H3_CONN_MAX_PER_WORKER:   i64 = 256;
 
-fn alloc_h3_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_h3_stream_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h3_streams.len > 0 {
         let last = w.free_h3_streams.len - 1;
         let idx = w.free_h3_streams[last];
@@ -221,7 +221,7 @@ fn find_h3_stream_slot(w: const dataplane::WorkerRuntime&, h3_conn_slot: i32, st
     return -1;
 }
 
-fn alloc_h3_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_h3_conn_slot(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h3_conns.len > 0 {
         let last = w.free_h3_conns.len - 1;
         let idx = w.free_h3_conns[last];
@@ -248,7 +248,7 @@ fn find_h3_conn_slot(w: const dataplane::WorkerRuntime&, ep_slot: i32, conn_id: 
     return -1;
 }
 
-fn add_h3_target_active(
+abortfree fn add_h3_target_active(
     w:          dataplane::WorkerRuntime&,
     snap:       state::RuntimeSnapshot&,
     pool_idx:   i32,
@@ -504,7 +504,7 @@ fn h3_reconcile_listeners_on_snapshot(w: dataplane::WorkerRuntime&, snap: state:
     }
 }
 
-fn remap_one_h3_stream(
+abortfree fn remap_one_h3_stream(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     hs:   dataplane::H3StreamSlot&,
@@ -525,7 +525,7 @@ fn h3_remap_streams_on_snapshot(w: dataplane::WorkerRuntime&, snap: const state:
     }
 }
 
-inline fn h3_stream_has_tx_headroom(
+abortfree inline fn h3_stream_has_tx_headroom(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {

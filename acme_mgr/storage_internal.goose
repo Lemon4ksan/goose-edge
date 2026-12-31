@@ -45,7 +45,7 @@ struct StagedCertPaths {
 }
 
 // Constant-time validation checking 0 < priv_key < P256_ORDER_BYTES (SEC 2 Section 2.4.2).
-fn is_valid_p256_scalar(priv_key: const u8[32]&) -> bool {
+abortfree fn is_valid_p256_scalar(priv_key: const u8[32]&) -> bool {
     var nonzero: i32 = 0;
     var borrow:  i32 = 0;
     for rev in 32 {
@@ -59,7 +59,7 @@ fn is_valid_p256_scalar(priv_key: const u8[32]&) -> bool {
     return nonzero != 0 && borrow == 1;
 }
 
-fn generate_p256_private_key(out_priv: u8[32]&) -> bool {
+abortfree fn generate_p256_private_key(out_priv: u8[32]&) -> bool {
     core::secure_zeroize_32(out_priv);
     var committed = false;
     defer if !committed { core::secure_zeroize_32(out_priv); };
@@ -136,7 +136,7 @@ fn is_valid_storage_path_chars(path: const u8[:], max_len: i64) -> bool {
     return path.len >= 1 && path.len <= max_len && !goose_path::has_control_byte(path);
 }
 
-fn trim_dir_tail(path: const u8[:]) -> const u8[:] {
+abortfree fn trim_dir_tail(path: const u8[:]) -> const u8[:] {
     var end = path.len;
     while end > 1 && end <= path.len {
         let tail = path[end - 1];
@@ -153,7 +153,7 @@ inline fn ensure_single_dir(dir: const u8[:]) -> bool {
     return is_dir(dir);
 }
 
-inline fn should_create_dir_prefix(target: const u8[:], idx: i64) -> bool {
+abortfree inline fn should_create_dir_prefix(target: const u8[:], idx: i64) -> bool {
     guard idx > 0 && idx < target.len else { return false; }
     let b = target[idx];
     if b != '/' && b != '\\' { return false; }
@@ -162,7 +162,7 @@ inline fn should_create_dir_prefix(target: const u8[:], idx: i64) -> bool {
     return prev != '/' && prev != '\\';
 }
 
-fn ensure_dir_recursive(dir_path: const u8[:]) -> bool {
+abortfree fn ensure_dir_recursive(dir_path: const u8[:]) -> bool {
     guard is_valid_storage_path_chars(dir_path, MAX_STORAGE_PATH_LEN) else { return false; }
     let target = trim_dir_tail(dir_path);
     if is_dir(target) { return true; }
@@ -175,7 +175,7 @@ fn ensure_dir_recursive(dir_path: const u8[:]) -> bool {
     return ensure_single_dir(target);
 }
 
-fn ensure_parent_dir(file_path: const u8[:]) -> bool {
+abortfree fn ensure_parent_dir(file_path: const u8[:]) -> bool {
     let last_fwd = file_path.last_index_of_byte('/');
     let last_bak = file_path.last_index_of_byte('\\');
     let sep_idx = max(last_fwd, last_bak);
@@ -266,12 +266,12 @@ fn build_staged_cert_paths(storage_dir: const u8[:], stem: const u8[:]) -> Stage
     return p, ok;
 }
 
-fn has_staged_dir_collision(p: const StagedCertPaths&) -> bool {
+abortfree fn has_staged_dir_collision(p: const StagedCertPaths&) -> bool {
     return is_dir(p.cert_path[..]) || is_dir(p.key_path[..]) ||
         is_dir(p.cert_new[..]) || is_dir(p.key_new[..]) || is_dir(p.key_bak[..]);
 }
 
-fn promote_staged_cert_pair(p: const StagedCertPaths&) -> bool {
+abortfree fn promote_staged_cert_pair(p: const StagedCertPaths&) -> bool {
     let had_prev_key = file_exists(p.key_path[..]);
     if had_prev_key {
         guard rename_file(p.key_path[..], p.key_bak[..]) else { return false; }
@@ -330,7 +330,7 @@ inline fn is_valid_acme_leader_node_id(node_id: const u8[:]) -> bool {
 //
 // Example:
 //   raw = "edge-1\n1700000300\n" -> returns ("edge-1", 1700000300, true)
-fn parse_acme_leader_lock_payload(raw: const u8[:]) -> const u8[:], i64, bool {
+abortfree fn parse_acme_leader_lock_payload(raw: const u8[:]) -> const u8[:], i64, bool {
     let line1, rest, has_nl = raw.split_once_byte('\n');
     guard has_nl else { return raw[..0], 0, false; }
     let holder = line1.trim_end_byte('\r');

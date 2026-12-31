@@ -73,7 +73,7 @@ fn pump_h3_listener_rx(
     return rx_cnt > 0;
 }
 
-fn send_pending_h3_udp_pkt(l: dataplane::H3ListenerSlot&) -> bool {
+abortfree fn send_pending_h3_udp_pkt(l: dataplane::H3ListenerSlot&) -> bool {
     guard l.tx_pending else { return true; }
     let sent = net::udp_sendto_dual(l.udp_fd, l.tx_pkt[..], l.tx_peer_ip[..], l.tx_peer_port);
     if sent == l.tx_pkt.len as i32 {
@@ -246,7 +246,7 @@ fn h3_step_listeners(
     return stepped;
 }
 
-fn h3_stream_resp_head_work(
+abortfree fn h3_stream_resp_head_work(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {
@@ -260,7 +260,7 @@ fn h3_stream_resp_head_work(
     return stream_upstream_plaintext_drained_len(w, s, urx.len);
 }
 
-fn h3_stream_dial_or_tls_work(
+abortfree fn h3_stream_dial_or_tls_work(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {
@@ -286,7 +286,7 @@ fn h3_stream_dial_or_tls_work(
     return false;
 }
 
-fn h3_stream_req_body_work(
+abortfree fn h3_stream_req_body_work(
     w: const dataplane::WorkerRuntime&,
     s: const dataplane::H3StreamSlot&,
 ) -> bool {
@@ -308,7 +308,7 @@ fn h3_stream_req_body_work(
     return s.req_body_mode != proxy::StreamBodyMode.Chunked || c2u_free >= H2_CHUNK_EOF_LEN;
 }
 
-fn h3_stream_resp_body_work(
+abortfree fn h3_stream_resp_body_work(
     w:         const dataplane::WorkerRuntime&,
     s:         const dataplane::H3StreamSlot&,
     pressured: bool,

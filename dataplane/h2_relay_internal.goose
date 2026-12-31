@@ -27,7 +27,11 @@ namespace tls = wing_tls;
 
 // ---- H2 Stream Relay Body & Response Translation -------------------------
 
-fn note_h2_req_body_drained(w: dataplane::WorkerRuntime&, stream: const dataplane::H2StreamSlot&, had_body: bool) {
+abortfree fn note_h2_req_body_drained(
+    w: dataplane::WorkerRuntime&,
+    stream: const dataplane::H2StreamSlot&,
+    had_body: bool,
+) {
     guard had_body && stream.req_body_bytes == 0 else { return; }
     let ci = stream.conn_idx as i64;
     if ci >= 0 && ci < w.conns.len && w.conns[ci].in_use && w.conns[ci].h2_req_body_streams > 0 {
@@ -357,7 +361,7 @@ enum RespHeadStep {
     Invalid,
 }
 
-fn apply_h2_stream_resp_framing(
+abortfree fn apply_h2_stream_resp_framing(
     w:        dataplane::WorkerRuntime&,
     stream:   dataplane::H2StreamSlot&,
     meta:     const dataplane_internal::UpstreamSpillHeadMeta&,

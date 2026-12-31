@@ -96,7 +96,7 @@ fn rewrite_route_uri(
     return true;
 }
 
-fn is_valid_match_uri(uri: const u8[:]) -> bool {
+abortfree fn is_valid_match_uri(uri: const u8[:]) -> bool {
     guard uri.len > 0 && uri[0] == '/' else { return false; }
     let path, query, has_query = uri.split_once_byte('?');
     return router_internal::validate_match_uri_parts(path, query, has_query);
@@ -153,7 +153,7 @@ fn match_route(
 // Example:
 //   routes = [{ domain: "pass.example.com", pool: "raw" }], sni_host = "PASS.example.com."
 //   returns: 0
-fn match_sni_passthrough_route(
+abortfree fn match_sni_passthrough_route(
     routes:        const config::SniPassthroughRoute[:],
     listener_name: const u8[:],
     sni_host:      const u8[:],
