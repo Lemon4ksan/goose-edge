@@ -86,7 +86,7 @@ fn describe_one_listener(
     return true;
 }
 
-fn duplicate_listener_problem(
+abortfree fn duplicate_listener_problem(
     cfg: const config::EdgeConfig&,
     l:   const config::ListenerConfig&,
     i:   i64,
@@ -104,7 +104,7 @@ fn duplicate_listener_problem(
     return "";
 }
 
-fn describe_listener_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
+checkfree fn describe_listener_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     for &l, i in cfg.listeners {
         let dup = duplicate_listener_problem(cfg, l, i);
         if describe_one_listener(cfg, l, i, err) {
@@ -168,7 +168,7 @@ abortfree fn describe_control_acme_error(cfg: const config::EdgeConfig&, err: co
     }
 }
 
-fn find_duplicate_pool_name(pools: const config::PoolConfig[:], limit: i64) -> at: i64
+abortfree fn find_duplicate_pool_name(pools: const config::PoolConfig[:], limit: i64) -> at: i64
     requires 0 <= limit && limit < pools.len
     ensures at >= -1 && at < pools.len && at <= limit
 {
@@ -200,7 +200,7 @@ abortfree fn pool_problem_suffix(pool: const config::PoolConfig&) -> const u8[:]
     return "";
 }
 
-fn describe_pool_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
+checkfree fn describe_pool_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     if cfg.pools.len == 0 || cfg.pools.len > config::MAX_POOLS {
         set_detail(err, "config.invalid", "pools", "pool count out of range");
         return;
@@ -223,7 +223,7 @@ fn describe_pool_error(cfg: const config::EdgeConfig&, err: config::ConfigError&
     }
 }
 
-fn describe_passthrough_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) -> bool {
+checkfree fn describe_passthrough_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) -> bool {
     if cfg.sni_passthrough.len > config::MAX_SNI_PASSTHROUGH_ROUTES {
         set_detail(err, "config.invalid", "sni_passthrough", "too many SNI passthrough routes");
         return true;
@@ -268,7 +268,7 @@ abortfree fn route_problem_suffix(
     return "";
 }
 
-fn describe_route_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
+checkfree fn describe_route_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     guard !describe_passthrough_error(cfg, err) else { return; }
     for &l, i in cfg.listeners {
         if l.protocol == config::ListenerProtocol.Tcp &&
@@ -351,7 +351,7 @@ abortfree fn describe_runtime_error(rt: const config::RuntimeConfig&, err: confi
     set_detail(err, "config.invalid", "runtime", "invalid runtime configuration");
 }
 
-fn describe_config_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
+checkfree fn describe_config_error(cfg: const config::EdgeConfig&, err: config::ConfigError&) {
     if !validate_listeners(cfg) {
         describe_listener_error(cfg, err);
         return;

@@ -717,7 +717,7 @@ abortfree fn parse_client_hello_msg_extensions(ch_msg: const u8[:]) -> const u8[
 // Example:
 //   raw = <ClientHello fragmented across 2 TLS records>
 //   returns: (extensions_bytes, true, false)
-fn locate_client_hello_extensions_reasm(
+abortfree fn locate_client_hello_extensions_reasm(
     raw:   const u8[:],
     reasm: u8[:],
 ) -> const u8[:], bool, bool {

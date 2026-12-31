@@ -15,7 +15,7 @@ import .validate_routes_runtime_internal;
 namespace core = wing_core;
 
 // Validates semantic invariants, cross-references, and security bounds on `cfg`.
-fn validate_config(cfg: const EdgeConfig&) -> bool {
+checkfree fn validate_config(cfg: const EdgeConfig&) -> bool {
     guard config_internal::validate_listeners(cfg) else { return false; }
     guard config_internal::validate_control(cfg.control) else { return false; }
     guard config_internal::validate_acme(cfg.acme, cfg.extra_acme_domains[..]) else {

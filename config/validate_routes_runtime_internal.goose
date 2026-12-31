@@ -116,7 +116,7 @@ abortfree fn listener_name_exists(listeners: const config::ListenerConfig[:], na
     return false;
 }
 
-fn validate_sni_passthrough_routes(cfg: const config::EdgeConfig&) -> bool {
+abortfree fn validate_sni_passthrough_routes(cfg: const config::EdgeConfig&) -> bool {
     guard cfg.sni_passthrough.len <= config::MAX_SNI_PASSTHROUGH_ROUTES else { return false; }
     for &pt in cfg.sni_passthrough {
         guard is_valid_sni_passthrough_domain(pt.domain[..]) else { return false; }
@@ -137,7 +137,7 @@ abortfree fn validate_tcp_listener_pool_ref(
     return l.tcp_pool.len == 0 || pool_exists(pools, l.tcp_pool[..]);
 }
 
-fn validate_tcp_listeners_and_routes(cfg: const config::EdgeConfig&) -> bool {
+abortfree fn validate_tcp_listeners_and_routes(cfg: const config::EdgeConfig&) -> bool {
     guard validate_sni_passthrough_routes(cfg) else { return false; }
     var has_l7_listener = false;
     for &l in cfg.listeners {
