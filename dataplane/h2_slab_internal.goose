@@ -190,7 +190,7 @@ abortfree fn h2_slab_peek(w: const dataplane::WorkerRuntime&, head: i32) -> cons
 
 // Copies consecutive 4 KiB slabs starting at `head` into `dst` (up to `min(dst.len, max_len)`)
 // without consuming them so callers can coalesce small H2 DATA frames into larger sends.
-fn h2_slab_peek_into(
+abortfree fn h2_slab_peek_into(
     w:       const dataplane::WorkerRuntime&,
     head:    i32,
     dst:     u8[:],

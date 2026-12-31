@@ -98,7 +98,7 @@ checkfree fn validate_listener(
     return true;
 }
 
-fn validate_listeners(cfg: const config::EdgeConfig&) -> bool {
+checkfree fn validate_listeners(cfg: const config::EdgeConfig&) -> bool {
     let listeners = cfg.listeners[..];
     guard listeners.len > 0 && listeners.len <= config::MAX_LISTENERS else { return false; }
     var total_sni = cfg.extra_sni_certs.len;

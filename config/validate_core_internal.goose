@@ -44,7 +44,7 @@ fn is_valid_acme_domain(dom: const u8[:]) -> bool {
     return validate_san_dns_name_from_bounded(dom);
 }
 
-fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
+abortfree fn is_valid_sni_passthrough_domain(dom: const u8[:]) -> bool {
     guard dom.len > 0 && dom.len <= config::MAX_DOMAIN_NAME_LEN else { return false; }
     if dom.len >= 2 && dom.starts_with("*.") {
         let rest = dom[2..];
@@ -104,7 +104,7 @@ inline fn validate_sni_mtls_fields(
     return true;
 }
 
-fn validate_extra_sni_certs(cfg: const config::EdgeConfig&, total_sni: i64) -> bool {
+abortfree fn validate_extra_sni_certs(cfg: const config::EdgeConfig&, total_sni: i64) -> bool {
     guard total_sni <= config::MAX_SNI_CERTS else { return false; }
     for &ex in cfg.extra_sni_certs {
         let li = ex.listener_idx as i64;
