@@ -47,7 +47,7 @@ fn load_config_file(path: const u8[:], out: EdgeConfig&) -> bool {
 // Applies `EDGE_CONTROL_TOKEN`, `EDGE_CONTROL_ALLOW_INSECURE_HTTP`, `EDGE_LOG_LEVEL`,
 // `EDGE_NODE_ID`, `EDGE_ACME_EMAIL`, `EDGE_ACME_DOMAINS`, and `GOOSE_EDGE_TLS_BACKEND`
 // environment overrides onto `cfg`. Validates overrides before mutating `cfg` (transactional).
-fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
+abortfree fn apply_env_overrides(cfg: EdgeConfig&) -> bool {
     var scratch: u8[>..]   = [];
     var tok_buf: u8[..256] = [];
     var lvl_buf: u8[..16]  = [];

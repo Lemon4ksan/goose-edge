@@ -55,7 +55,7 @@ fn should_emit_access_log(log_level: const u8[:], status_code: i32, has_err: boo
 // Example:
 //   raw_uri = "/hook/endpoint?token=secret#frag"
 //   returns: "/hook/endpoint"
-fn strip_query_for_access_log(raw_uri: const u8[:]) -> const u8[:] {
+abortfree fn strip_query_for_access_log(raw_uri: const u8[:]) -> const u8[:] {
     let q_idx = raw_uri.index_of_byte('?');
     var end = raw_uri.len;
     if q_idx >= 0 && q_idx <= raw_uri.len {

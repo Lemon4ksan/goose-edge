@@ -22,7 +22,7 @@ inline fn exchange_retry_connect_allowed(st: ExchangeRetryState) -> bool {
         st.retry_count < st.max_retries;
 }
 
-inline fn exchange_target_sni(target: const proxy::UpstreamTarget&) -> const u8[:] {
+abortfree inline fn exchange_target_sni(target: const proxy::UpstreamTarget&) -> const u8[:] {
     return if target.sni_host.len > 0 { target.sni_host[..] } else { target.host[..] };
 }
 

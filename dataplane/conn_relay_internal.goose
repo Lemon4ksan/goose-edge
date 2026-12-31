@@ -496,7 +496,7 @@ fn pump_relay_upstream_to_client(
     return true;
 }
 
-fn relay_body_upstream_stalled(
+abortfree fn relay_body_upstream_stalled(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> bool {
@@ -885,7 +885,7 @@ fn init_relay_body_rate_state(
     slot.deadline_ns = calc_relay_activity_deadline(snap, slot, now_ns);
 }
 
-fn relay_response_completed(
+abortfree fn relay_response_completed(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
 ) -> bool {

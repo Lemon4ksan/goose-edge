@@ -55,14 +55,14 @@ var g_spsc_partial_slots: SpscPartialSlot[>..] = [];
 var g_spsc_partial_slabs: SpscPartialSlab[>..] = [];
 var g_spsc_free_slab:     i64                  = -1;
 
-inline fn scrub_payload_buf(buf: u8[>..]&) {
+abortfree inline fn scrub_payload_buf(buf: u8[>..]&) {
     if buf.len > 0 {
         core::secure_zeroize_slice(buf[..]);
     }
     buf.clear();
 }
 
-fn alloc_spsc_slab() -> i64 {
+abortfree fn alloc_spsc_slab() -> i64 {
     if g_spsc_free_slab >= 0 && g_spsc_free_slab < g_spsc_partial_slabs.len {
         let idx = g_spsc_free_slab;
         let slab .= g_spsc_partial_slabs[idx];
@@ -76,7 +76,7 @@ fn alloc_spsc_slab() -> i64 {
     return g_spsc_partial_slabs.len - 1;
 }
 
-fn release_spsc_slab_chain(head: i64) {
+abortfree fn release_spsc_slab_chain(head: i64) {
     var cur = head;
     for _ in (MAX_SPSC_PARTIAL_SLABS + 1) {
         guard cur >= 0 && cur < g_spsc_partial_slabs.len else { break; }
@@ -118,14 +118,14 @@ fn alloc_spsc_partial_slot() -> i64 {
     return g_spsc_partial_slots.len - 1;
 }
 
-fn release_spsc_partial_slot(slot_idx: i64) {
+abortfree fn release_spsc_partial_slot(slot_idx: i64) {
     guard slot_idx >= 0 && slot_idx < g_spsc_partial_slots.len else { return; }
     let slot .= g_spsc_partial_slots[slot_idx];
     release_spsc_slab_chain(slot.head_slab);
     slot = SpscPartialSlot { .. };
 }
 
-fn spsc_slot_append_byte(slot: SpscPartialSlot&, b: u8) -> bool {
+abortfree fn spsc_slot_append_byte(slot: SpscPartialSlot&, b: u8) -> bool {
     guard slot.buf_len >= 0 && slot.buf_len < MAX_SPSC_FRAME_BYTES else { return false; }
     let slab_off = slot.buf_len % SPSC_SLAB_BYTES;
     if slab_off == 0 {
@@ -159,7 +159,7 @@ inline fn spsc_slot_append_word(slot: SpscPartialSlot&, word: u64, take: i64) ->
     return true;
 }
 
-fn spsc_slot_emit_payload(slot: const SpscPartialSlot&, out_payload: u8[>..]&) -> bool {
+abortfree fn spsc_slot_emit_payload(slot: const SpscPartialSlot&, out_payload: u8[>..]&) -> bool {
     var rem = slot.buf_len;
     var cur = slot.head_slab;
     var steps: i64 = 0;
@@ -196,7 +196,7 @@ inline fn spsc_slot_is_valid(slot: const SpscPartialSlot&, ring: const core::Sps
         slot.tail_slab >= 0 && slot.tail_slab < g_spsc_partial_slabs.len;
 }
 
-fn save_spsc_partial_frame(
+abortfree fn save_spsc_partial_frame(
     ring_handle: u64,
     tag:         u32,
     payload_len: u32,
@@ -232,7 +232,7 @@ fn save_spsc_partial_frame(
     return true;
 }
 
-fn resume_spsc_partial_frame(
+abortfree fn resume_spsc_partial_frame(
     ring:        const core::SpscRing&,
     slot_idx:    i64,
     out_tag:     u32&,
@@ -286,7 +286,7 @@ fn spsc_discard_framed_rx(ring: const core::SpscRing&) {
 // Example:
 //   tag = 1, payload = "hello"
 //   pushes 2 words (header + 8-byte padded "hello\0\0\0") and returns true
-fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8[:]) -> bool {
+abortfree fn spsc_send_framed_msg(ring: const core::SpscRing&, tag: u32, payload: const u8[:]) -> bool {
     guard ring.is_open && ring.handle != 0 else { return false; }
     guard payload.len >= 0 && payload.len <= MAX_SPSC_FRAME_BYTES else { return false; }
 

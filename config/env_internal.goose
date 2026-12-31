@@ -19,7 +19,7 @@ struct CheckedAcmeEnv {
     extra_domains: u8[..255][>..<] = [],
 }
 
-fn read_checked_acme_env(
+abortfree fn read_checked_acme_env(
     email_cap: i64,
     scratch:   u8[>..]&,
     out:       CheckedAcmeEnv&,
@@ -51,7 +51,7 @@ fn read_checked_acme_env(
     return true;
 }
 
-fn commit_acme_env_overrides(cfg: config::EdgeConfig&, acme_env: const CheckedAcmeEnv&) -> bool {
+abortfree fn commit_acme_env_overrides(cfg: config::EdgeConfig&, acme_env: const CheckedAcmeEnv&) -> bool {
     if acme_env.has_email {
         guard cfg.acme.contact_email.try_set(acme_env.email[..]) else { return false; }
     }

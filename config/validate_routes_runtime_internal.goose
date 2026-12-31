@@ -12,14 +12,14 @@ import .validate_pools_internal;
 
 namespace core = wing_core;
 
-inline fn pool_exists(pools: const config::PoolConfig[:], name: const u8[:]) -> bool {
+abortfree inline fn pool_exists(pools: const config::PoolConfig[:], name: const u8[:]) -> bool {
     for &p in pools {
         if p.name[..] == name { return true; }
     }
     return false;
 }
 
-fn validate_single_route(
+abortfree fn validate_single_route(
     rt:    const config::RouteConfig&,
     pools: const config::PoolConfig[:],
 ) -> bool {
@@ -86,7 +86,7 @@ fn validate_runtime_limits(rt: const config::RuntimeConfig&) -> bool {
     return true;
 }
 
-fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
+abortfree fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
     if rt.node_id.len > 0 {
         guard is_valid_node_id(rt.node_id[..]) else { return false; }
     }
@@ -109,7 +109,7 @@ fn validate_runtime(rt: const config::RuntimeConfig&) -> bool {
     return true;
 }
 
-fn listener_name_exists(listeners: const config::ListenerConfig[:], name: const u8[:]) -> bool {
+abortfree fn listener_name_exists(listeners: const config::ListenerConfig[:], name: const u8[:]) -> bool {
     for &l in listeners {
         if l.name[..] == name { return true; }
     }
@@ -130,7 +130,7 @@ fn validate_sni_passthrough_routes(cfg: const config::EdgeConfig&) -> bool {
     return true;
 }
 
-fn validate_tcp_listener_pool_ref(
+abortfree fn validate_tcp_listener_pool_ref(
     l:     const config::ListenerConfig&,
     pools: const config::PoolConfig[:],
 ) -> bool {

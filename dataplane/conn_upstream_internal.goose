@@ -34,7 +34,7 @@ namespace rfc = wing_rfc;
 namespace server = wing_server;
 namespace tls = wing_tls;
 
-fn is_trusted_proxy_peer(trusted: const u8[..64][:], peer_ip: const u8[:]) -> bool {
+abortfree fn is_trusted_proxy_peer(trusted: const u8[..64][:], peer_ip: const u8[:]) -> bool {
     guard trusted.len > 0 && peer_ip.len > 0 else { return false; }
     let peer, ok_peer = url::parse_ip_addr(peer_ip);
     guard ok_peer else { return false; }
@@ -50,7 +50,7 @@ fn is_trusted_proxy_peer(trusted: const u8[..64][:], peer_ip: const u8[:]) -> bo
     return false;
 }
 
-fn listener_has_sni_passthrough(
+abortfree fn listener_has_sni_passthrough(
     snap:          const state::RuntimeSnapshot&,
     listener_name: const u8[:],
 ) -> bool {
@@ -62,7 +62,7 @@ fn listener_has_sni_passthrough(
     return false;
 }
 
-fn listener_has_sni_mtls_override(
+abortfree fn listener_has_sni_mtls_override(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
 ) -> bool {

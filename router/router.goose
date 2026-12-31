@@ -17,7 +17,7 @@ namespace http = wing_http;
 // Example:
 //   spec = { kind: Query, param: "shard" }, uri = "/items?shard=s3"
 //   returns: true, out_key = "s3"
-fn extract_hash_key(
+abortfree fn extract_hash_key(
     spec:      const config::HashKeySpec&,
     client_ip: const u8[:],
     uri:       const u8[:],

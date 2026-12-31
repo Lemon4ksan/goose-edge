@@ -71,7 +71,7 @@ root struct ControlMux {
     poll_tags:  u64[..64]            = [],
 }
 
-inline fn zeroize_control_request(req: http::Request&) {
+abortfree inline fn zeroize_control_request(req: http::Request&) {
     core::secure_zeroize_slice(req.headers.raw_buf[..]);
     core::secure_zeroize_slice(req.rewind_buf[..]);
     core::secure_zeroize_slice(req.body[..]);
@@ -143,7 +143,7 @@ fn close_all_control_slots(mux: ControlMux&) {
     mux.wire_bufs.clear();
 }
 
-fn sync_control_slot_poll(mux: ControlMux&, slot_idx: i64) -> bool {
+abortfree fn sync_control_slot_poll(mux: ControlMux&, slot_idx: i64) -> bool {
     guard slot_idx >= 0 && slot_idx < mux.slots.len else { return false; }
     let slot .= mux.slots[slot_idx];
     guard slot.stage != ControlConnStage.Free && slot.fd > 0 && mux.epfd >= 0 else { return true; }
@@ -494,7 +494,7 @@ fn accept_pending_control_conns(
 //
 // Example:
 //   build_control_tls_config(cfg, tls_cfg) -> true
-fn build_control_tls_config(
+abortfree fn build_control_tls_config(
     cfg:     const config::ControlConfig&,
     out_cfg: tls::TlsBackendConfig&,
 ) -> bool {

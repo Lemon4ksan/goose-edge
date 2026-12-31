@@ -42,7 +42,7 @@ enum H2RxPressure {
 
 // ---- Shared 4 KiB Linked Slab FIFO (Worker-Owned) ------------------------
 
-fn alloc_h2_slab(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_h2_slab(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h2_slabs.len > 0 {
         let last_i = w.free_h2_slabs.len - 1;
         let idx = w.free_h2_slabs[last_i];
@@ -59,7 +59,7 @@ fn alloc_h2_slab(w: dataplane::WorkerRuntime&) -> i32, bool {
     return idx, true;
 }
 
-fn free_h2_slab_chain(
+abortfree fn free_h2_slab_chain(
     w:     dataplane::WorkerRuntime&,
     head:  i32&,
     tail:  i32&,
@@ -80,7 +80,7 @@ fn free_h2_slab_chain(
     bytes = 0;
 }
 
-fn rollback_h2_slab_append(
+abortfree fn rollback_h2_slab_append(
     w:           dataplane::WorkerRuntime&,
     head:        i32&,
     tail:        i32&,
@@ -106,7 +106,7 @@ fn rollback_h2_slab_append(
     total = saved_total;
 }
 
-fn ensure_h2_tail_slab(
+abortfree fn ensure_h2_tail_slab(
     w:    dataplane::WorkerRuntime&,
     head: i32&,
     tail: i32&,
@@ -126,7 +126,7 @@ fn ensure_h2_tail_slab(
     return true;
 }
 
-fn h2_slab_append(
+abortfree fn h2_slab_append(
     w:     dataplane::WorkerRuntime&,
     head:  i32&,
     tail:  i32&,
@@ -179,7 +179,7 @@ inline fn h2_conn_has_tx_backpressure(slot: const dataplane::ConnSlot&) -> bool 
     return slot.h2_tx_bytes >= H2_MAX_CONN_TX_SLAB_BYTES;
 }
 
-fn h2_slab_peek(w: const dataplane::WorkerRuntime&, head: i32) -> const u8[:] {
+abortfree fn h2_slab_peek(w: const dataplane::WorkerRuntime&, head: i32) -> const u8[:] {
     guard head >= 0 && head < w.h2_slab_meta.len && head < w.h2_slab_data.len else { return ""; }
     let m .= w.h2_slab_meta[head];
     let h: i64 = m.head;
@@ -224,7 +224,7 @@ fn h2_slab_peek_into(
     return out_len;
 }
 
-fn h2_slab_consume(
+abortfree fn h2_slab_consume(
     w:     dataplane::WorkerRuntime&,
     head:  i32&,
     tail:  i32&,
@@ -274,7 +274,7 @@ struct H2PseudoAccum {
     parsed_cl:      i64  = -1,
 }
 
-fn apply_h2_authority_pseudo(
+abortfree fn apply_h2_authority_pseudo(
     val:      const u8[:],
     acc:      H2PseudoAccum&,
     out_head: dataplane::ProxyRequestHead&,
@@ -469,7 +469,7 @@ fn handle_h2_tls_tx_want_write(
     return if ttx.len > 0 || wn == 0 { 0 } else { 1 };
 }
 
-fn spill_h2_drain_tail(
+abortfree fn spill_h2_drain_tail(
     w:         dataplane::WorkerRuntime&,
     slot:      dataplane::ConnSlot&,
     off:       i64,
@@ -591,7 +591,7 @@ fn pump_h2_tx_to_tls(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -
     return true;
 }
 
-fn h2_conn_has_ingress_backpressure(w: const dataplane::WorkerRuntime&, conn_idx: i32) -> bool {
+abortfree fn h2_conn_has_ingress_backpressure(w: const dataplane::WorkerRuntime&, conn_idx: i32) -> bool {
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return false; }
     guard w.conns[ci].h2_req_body_streams > 0 else { return false; }

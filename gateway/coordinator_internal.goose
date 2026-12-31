@@ -36,7 +36,7 @@ fn send_framed_with_retry(
     return false;
 }
 
-fn all_workers_have_space(gw: const GatewayHandles&, total_words: u64) -> bool {
+abortfree fn all_workers_have_space(gw: const GatewayHandles&, total_words: u64) -> bool {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
         let ring .= gw.coord_rings[wi];
@@ -104,14 +104,14 @@ fn drain_coordinator_telemetry(st: state::CoordinatorState&, now_sec: i64) -> bo
     return version_bumped;
 }
 
-fn sync_coordinator_log_path(log_path: const u8[:], sink: CoordinatorLogSink&) {
+abortfree fn sync_coordinator_log_path(log_path: const u8[:], sink: CoordinatorLogSink&) {
     if log_path != sink.last_path[..] {
         sink.err_reported = false;
         let _ = sink.last_path.try_set(log_path);
     }
 }
 
-fn emit_coordinator_log_buffer(
+abortfree fn emit_coordinator_log_buffer(
     log_path: const u8[:],
     sink:     CoordinatorLogSink&,
 ) {
@@ -277,7 +277,7 @@ fn preflight_reload_snapshot_fits(
     return wait_for_all_workers_space(gw, total_words);
 }
 
-fn capture_cmd_rollback(
+abortfree fn capture_cmd_rollback(
     st:  const state::CoordinatorState&,
     cmd: const state::ControlCmd&,
 ) -> CmdRollbackMark {

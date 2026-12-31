@@ -21,7 +21,7 @@ const CONN_FLAG_CLOSE:      u8 = 2;
 const CONN_FLAG_KEEP_ALIVE: u8 = 4;
 const CONN_FLAG_UPGRADE:    u8 = 8;
 
-fn has_bare_lf_or_cr(s: const u8[:]) -> bool {
+abortfree fn has_bare_lf_or_cr(s: const u8[:]) -> bool {
     var rem = s;
     while rem.len > 0 {
         let cr = rem.index_of_byte('\r');
@@ -37,7 +37,7 @@ fn has_bare_lf_or_cr(s: const u8[:]) -> bool {
     return false;
 }
 
-fn skip_leading_h1_crlf(raw: const u8[:]) -> i64, i32, i32 {
+abortfree fn skip_leading_h1_crlf(raw: const u8[:]) -> i64, i32, i32 {
     guard raw.len > 0 else { return 0, dataplane::H1_PARSE_INCOMPLETE, 0; }
     guard raw[0] != ' ' && raw[0] != '\t' && raw[0] != '\n' else {
         return 0, dataplane::H1_PARSE_ERROR, rfc::STATUS_BAD_REQUEST;
@@ -53,7 +53,7 @@ fn skip_leading_h1_crlf(raw: const u8[:]) -> i64, i32, i32 {
     return 2, dataplane::H1_PARSE_OK, 0;
 }
 
-fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 {
+abortfree fn locate_h1_request_head(raw: const u8[:], max_hdr: i64) -> i64, i64, i32, i32 {
     let start_off, pre_st, pre_err = skip_leading_h1_crlf(raw);
     guard pre_st == dataplane::H1_PARSE_OK else { return 0, -1, pre_st, pre_err; }
     guard start_off >= 0 && start_off <= raw.len else {
@@ -241,7 +241,7 @@ fn validate_h1_expect_headers_spill(
     return true, !is_http10;
 }
 
-fn validate_h1_framing_headers(
+abortfree fn validate_h1_framing_headers(
     headers:    const http::HeaderMap&,
     tracker:    const http::HeaderPresenceTracker&,
     conn_flags: u8,
@@ -416,7 +416,7 @@ inline fn is_valid_h1_method_token(m: const u8[:]) -> bool {
 // Example:
 //   req_line = "GET /api/v1?x=1 HTTP/1.1", max_uri_bytes = 8192
 //   returns: 0, out_head.method = "GET", out_head.uri = "/api/v1?x=1", out_head.is_http10 = false
-fn parse_h1_request_line_limited(
+abortfree fn parse_h1_request_line_limited(
     req_line:      const u8[:],
     max_uri_bytes: i64,
     out_head:      dataplane::ProxyRequestHead&,

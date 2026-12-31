@@ -13,7 +13,7 @@ namespace core = wing_core;
 namespace proxy = wing_proxy;
 namespace tls = wing_tls;
 
-fn validate_control(ctrl: const config::ControlConfig&) -> bool {
+abortfree fn validate_control(ctrl: const config::ControlConfig&) -> bool {
     guard config::is_valid_bind_host(ctrl.bind_host[..]) && ctrl.bind_port > 0 else {
         return false;
     }
@@ -27,14 +27,14 @@ fn validate_control(ctrl: const config::ControlConfig&) -> bool {
     return true;
 }
 
-fn validate_acme_domain_slice(domains: const u8[..255][:]) -> bool {
+abortfree fn validate_acme_domain_slice(domains: const u8[..255][:]) -> bool {
     for &dom in domains {
         guard is_valid_acme_domain(dom[..]) else { return false; }
     }
     return true;
 }
 
-fn validate_acme(acme: const config::AcmeConfig&, extra_domains: const u8[..255][:]) -> bool {
+abortfree fn validate_acme(acme: const config::AcmeConfig&, extra_domains: const u8[..255][:]) -> bool {
     if !acme.enabled { return true; }
     let dir_url = acme.directory_url[..];
     let has_http_scheme = dir_url.starts_with("https://") || dir_url.starts_with("http://");

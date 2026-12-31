@@ -45,7 +45,7 @@ enum RetryActiveSyncMode {
     SyncSnapshot,
 }
 
-fn unpack_h2_slab_chain(w: const dataplane::WorkerRuntime&, head: i32, out: u8[>..]&) {
+abortfree fn unpack_h2_slab_chain(w: const dataplane::WorkerRuntime&, head: i32, out: u8[>..]&) {
     out.clear();
     var cur = head;
     while cur >= 0 {
@@ -153,7 +153,7 @@ fn emit_stream_access_log_common<S>(
     );
 }
 
-fn init_stream_common_metadata<S>(
+abortfree fn init_stream_common_metadata<S>(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     dec:          const dataplane::CoreDecision&,
@@ -204,7 +204,7 @@ fn init_stream_common_metadata<S>(
     return true;
 }
 
-fn init_stream_common_from_decision<S>(
+abortfree fn init_stream_common_from_decision<S>(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     dec:          const dataplane::CoreDecision&,
@@ -685,7 +685,7 @@ inline fn is_valid_proxy_v2_fam_proto(fam: u8, proto: u8) -> bool {
 // Example:
 //   ch_msg = <ClientHello handshake message bytes>
 //   returns: (extensions_bytes, true)
-fn parse_client_hello_msg_extensions(ch_msg: const u8[:]) -> const u8[:], bool {
+abortfree fn parse_client_hello_msg_extensions(ch_msg: const u8[:]) -> const u8[:], bool {
     var rec_c = core::cursor_from(ch_msg);
     let hs_type, ok_t = rec_c.read_u8();
     let hs_len_u, ok_l = rec_c.read_u24();
@@ -813,7 +813,7 @@ fn locate_client_hello_extensions(raw: const u8[:]) -> const u8[:], bool, bool {
 //
 // Example:
 //   ext_data = <SNI extension bytes for "example.com"> -> returns ("example.com", true)
-fn extract_sni_from_ext_payload(ext_data: const u8[:]) -> const u8[:], bool {
+abortfree fn extract_sni_from_ext_payload(ext_data: const u8[:]) -> const u8[:], bool {
     var c = core::cursor_from(ext_data);
     let list_bytes, ok_l = c.read_u16_prefixed();
     guard ok_l && c.buf.len == 0 && list_bytes.len > 0 else { return ext_data[..0], false; }

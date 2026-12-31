@@ -25,7 +25,7 @@ inline fn upstream_effective_write_ms(write_ms: u64) -> u64 {
     return if write_ms > 0 { write_ms } else { dataplane::CONN_DEFAULT_WRITE_MS };
 }
 
-fn upstream_begin_tcp_connect(target: const proxy::UpstreamTarget&) -> i64, i32 {
+abortfree fn upstream_begin_tcp_connect(target: const proxy::UpstreamTarget&) -> i64, i32 {
     var cstate: i32 = 0;
     let fd = net::tcp_connect_begin(target.host[..], target.port, cstate);
     if fd <= 0 || cstate < 0 {

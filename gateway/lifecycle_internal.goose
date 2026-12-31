@@ -42,7 +42,7 @@ fn stop_and_close_acceptors(gw: GatewayHandles&) {
     }
 }
 
-fn signal_workers_and_services_stop(gw: GatewayHandles&) {
+abortfree fn signal_workers_and_services_stop(gw: GatewayHandles&) {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
         if gw.worker_spawned[wi] && gw.worker_stop_rings[wi].is_open {
@@ -137,7 +137,7 @@ fn drain_leftover_process_queues() {
     drain_leftover_dns_queues();
 }
 
-fn close_gateway_rings_and_sockets(gw: GatewayHandles&) {
+abortfree fn close_gateway_rings_and_sockets(gw: GatewayHandles&) {
     if gw.ctrl_fd > 0 {
         net::tcp_close(gw.ctrl_fd);
         gw.ctrl_fd = -1;
@@ -175,7 +175,7 @@ fn shutdown_gateway_immediate(
     state::zeroize_coordinator_state(st);
 }
 
-fn init_accept_rings(gw: GatewayHandles&) -> bool {
+abortfree fn init_accept_rings(gw: GatewayHandles&) -> bool {
     for li in (config::MAX_LISTENERS as i64) {
         if li >= gw.num_listeners { break; }
         var s_ring, ok_s = core::spsc_init(STOP_RING_CAP);
@@ -191,7 +191,7 @@ fn init_accept_rings(gw: GatewayHandles&) -> bool {
     return true;
 }
 
-fn init_worker_and_service_rings(gw: GatewayHandles&) -> bool {
+abortfree fn init_worker_and_service_rings(gw: GatewayHandles&) -> bool {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
         var c_ring, ok_c = core::spsc_init(COORD_TO_WORKER_RING_CAP);
@@ -244,7 +244,7 @@ fn bind_gateway_sockets(cfg: const config::EdgeConfig&, gw: GatewayHandles&) -> 
     return true;
 }
 
-fn spawn_dataplane_workers(gw: GatewayHandles&) {
+abortfree fn spawn_dataplane_workers(gw: GatewayHandles&) {
     for wi in (config::MAX_WORKERS as i64) {
         if wi >= gw.num_workers { break; }
         var w_args = WorkerArgs {
@@ -267,7 +267,7 @@ fn spawn_dataplane_workers(gw: GatewayHandles&) {
     }
 }
 
-fn spawn_acceptor_threads(gw: GatewayHandles&) {
+abortfree fn spawn_acceptor_threads(gw: GatewayHandles&) {
     for li in (config::MAX_LISTENERS as i64) {
         if li >= gw.num_listeners { break; }
         var a_args = AcceptorArgs {

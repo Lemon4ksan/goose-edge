@@ -41,7 +41,7 @@ fn parse_leaf_cert_expiry_unix(cert_pem: const u8[:]) -> i64, bool {
     return 0, false;
 }
 
-fn find_sni_meta_index(
+abortfree fn find_sni_meta_index(
     certs:        const state::SniCertMeta[:],
     domain:       const u8[:],
     listener_idx: i32,
@@ -59,7 +59,7 @@ fn find_sni_meta_index(
     return -1;
 }
 
-inline fn zeroize_arena_span(arena: u8[>..]&, off: i64, len: i64) {
+abortfree inline fn zeroize_arena_span(arena: u8[>..]&, off: i64, len: i64) {
     guard off >= 0 && len > 0 && off <= arena.len && len <= arena.len - off else { return; }
     let end = off + len;
     guard end >= off && end <= arena.len else { return; }
@@ -339,7 +339,7 @@ fn pool_has_other_live_target(
 
 const PASSIVE_FAIL_RECOVERY_MS: i64 = 10000;
 
-fn step_passive_target_recovery(pool: state::CoordinatorPool&, now_ms: u64) -> bool {
+abortfree fn step_passive_target_recovery(pool: state::CoordinatorPool&, now_ms: u64) -> bool {
     let eff_ms = max(1, now_ms as! i64);
     let eject_until = goose_core::add_sat_i64(eff_ms, PASSIVE_FAIL_RECOVERY_MS);
     var changed = false;
@@ -403,7 +403,7 @@ fn format_dns_target_id(ip: const u8[:]) -> u8[..64], bool {
     return tid, true;
 }
 
-fn contains_ascii_ip(ips: const u8[..64][..16]&, cand: const u8[:]) -> bool {
+abortfree fn contains_ascii_ip(ips: const u8[..64][..16]&, cand: const u8[:]) -> bool {
     for &existing in ips {
         if existing[..].eq_ascii_fold(cand) { return true; }
     }
@@ -430,7 +430,7 @@ fn collect_unique_dns_targets(
     }
 }
 
-fn match_existing_dns_target(
+abortfree fn match_existing_dns_target(
     pool:       const state::CoordinatorPool&,
     t_idx:      i64,
     unique_ips: const u8[..64][..16]&,

@@ -629,7 +629,7 @@ root struct WorkerRuntime {
 }
 
 // Returns current worker-local live connection count for `(pool_idx, target_idx)`.
-fn worker_live_target_conns(
+abortfree fn worker_live_target_conns(
     w:          const WorkerRuntime&,
     pool_idx:   i32,
     target_idx: i32,

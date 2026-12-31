@@ -135,7 +135,7 @@ fn parse_control_route(raw_url: const u8[:], out_route: ParsedControlRoute&) -> 
 // Example:
 //   req.headers["Authorization"] = "Bearer secret123"
 //   returns: "secret123"
-fn extract_bearer_token_slice(req: const http::Request&) -> const u8[:] {
+abortfree fn extract_bearer_token_slice(req: const http::Request&) -> const u8[:] {
     let auth = http::header(req, "Authorization").trim_lws();
     guard auth.len >= 7 && auth[..6].eq_ascii_fold("bearer") && goose_core::is_lws(auth[6]) else {
         return "";

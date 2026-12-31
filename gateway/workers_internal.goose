@@ -62,7 +62,7 @@ thread_fn acceptor_thread(args: AcceptorArgs) {
     }
 }
 
-fn count_pending_accept_fds(args: const WorkerArgs&) -> i32 {
+abortfree fn count_pending_accept_fds(args: const WorkerArgs&) -> i32 {
     let l_cnt = min(args.num_listeners, config::MAX_LISTENERS as i32);
     var pending: i64 = 0;
     for li in (config::MAX_LISTENERS as i64) {
@@ -72,7 +72,7 @@ fn count_pending_accept_fds(args: const WorkerArgs&) -> i32 {
     return min(pending, 0x7FFFFFFF) as! i32;
 }
 
-fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
+abortfree fn count_worker_inflight_conns(w: const dataplane::WorkerRuntime&) -> i32 {
     var total: i32 = 0;
     for &slot, i in w.conns {
         if !slot.in_use { continue; }
@@ -177,7 +177,7 @@ inline fn handle_worker_drain_check(
     });
 }
 
-fn attach_pending_worker_h3_listeners(
+abortfree fn attach_pending_worker_h3_listeners(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     args: WorkerArgs&,
@@ -217,7 +217,7 @@ fn process_worker_coord_messages(
     }
 }
 
-fn drain_unused_accept_rings(args: const WorkerArgs&) {
+abortfree fn drain_unused_accept_rings(args: const WorkerArgs&) {
     let l_cnt = min(args.num_listeners, config::MAX_LISTENERS as i32);
     for li in (config::MAX_LISTENERS as i64) {
         if li >= l_cnt { break; }
@@ -254,7 +254,7 @@ fn flush_worker_access_logs(
     log_buf.clear();
 }
 
-fn drain_unused_h3_udp_fds(args: WorkerArgs&) {
+abortfree fn drain_unused_h3_udp_fds(args: WorkerArgs&) {
     for li in (config::MAX_LISTENERS as i64) {
         if args.h3_udp_fds[li] > 0 {
             net::tcp_close(args.h3_udp_fds[li]);

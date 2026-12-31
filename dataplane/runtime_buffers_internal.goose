@@ -11,7 +11,7 @@ import .runtime_types;
 namespace core = wing_core;
 namespace proxy = wing_proxy;
 
-fn alloc_head_4k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_head_4k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_head_4k_bufs.len > 0 {
         let last_i = w.free_head_4k_bufs.len - 1;
         let idx = w.free_head_4k_bufs[last_i];
@@ -25,7 +25,7 @@ fn alloc_head_4k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.head_4k_bufs.push(dataplane::Head4kBuf { .. });
     return idx, true;
 }
-fn free_head_4k_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_head_4k_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.head_4k_bufs.len else {
         idx = -1;
@@ -44,7 +44,7 @@ fn ensure_conn_head_4k_buf(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSl
     slot.head_4k_buf_idx = idx;
     return true;
 }
-fn alloc_head_64k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_head_64k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_head_64k_bufs.len > 0 {
         let last_i = w.free_head_64k_bufs.len - 1;
         let idx = w.free_head_64k_bufs[last_i];
@@ -58,7 +58,7 @@ fn alloc_head_64k_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.head_64k_bufs.push(dataplane::Head64kBuf { .. });
     return idx, true;
 }
-fn free_head_64k_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_head_64k_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.head_64k_bufs.len else {
         idx = -1;
@@ -75,7 +75,7 @@ fn ensure_conn_head_64k_buf(w: dataplane::WorkerRuntime&, slot: dataplane::ConnS
     slot.head_64k_buf_idx = idx;
     return true;
 }
-fn alloc_h1_conn_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_h1_conn_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_h1_bufs.len > 0 {
         let last_i = w.free_h1_bufs.len - 1;
         let idx = w.free_h1_bufs[last_i];
@@ -94,7 +94,7 @@ fn alloc_h1_conn_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.h1_bufs.push(dataplane::H1ConnBufs { .. });
     return idx, true;
 }
-fn free_h1_conn_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_h1_conn_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.h1_bufs.len else {
         idx = -1;
@@ -118,7 +118,7 @@ fn ensure_conn_h1_buf(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) 
     slot.h1_buf_idx = idx;
     return true;
 }
-fn alloc_tls_side_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_tls_side_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_tls_bufs.len > 0 {
         let last_i = w.free_tls_bufs.len - 1;
         let idx = w.free_tls_bufs[last_i];
@@ -133,7 +133,7 @@ fn alloc_tls_side_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.tls_bufs.push(dataplane::TlsSideBufs { .. });
     return idx, true;
 }
-fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.tls_bufs.len else {
         idx = -1;
@@ -147,7 +147,7 @@ fn free_tls_side_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     w.free_tls_bufs.push(idx);
     idx = -1;
 }
-fn alloc_client_cert_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_client_cert_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_client_cert_bufs.len > 0 {
         let last_i = w.free_client_cert_bufs.len - 1;
         let idx = w.free_client_cert_bufs[last_i];
@@ -161,7 +161,7 @@ fn alloc_client_cert_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.client_cert_bufs.push(dataplane::ClientCertDerBuf { .. });
     return idx, true;
 }
-fn free_client_cert_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_client_cert_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.client_cert_bufs.len else {
         idx = -1;
@@ -173,7 +173,7 @@ fn free_client_cert_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     w.free_client_cert_bufs.push(idx);
     idx = -1;
 }
-fn slot_client_cert_der_slice(
+abortfree fn slot_client_cert_der_slice(
     w:    const dataplane::WorkerRuntime&,
     slot: const dataplane::ConnSlot&,
 ) -> const u8[:] {
@@ -184,7 +184,7 @@ fn slot_client_cert_der_slice(
     guard n > 0 && n <= 4096 && n <= cb.der.cap else { return ""; }
     return cb.der[..n];
 }
-fn store_slot_client_cert_der(
+abortfree fn store_slot_client_cert_der(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
     der:  const u8[:],
@@ -217,7 +217,7 @@ fn ensure_slot_upstream_tls_buf<S>(w: dataplane::WorkerRuntime&, slot: S&) -> bo
     slot.upstream_tls_buf_idx = idx;
     return true;
 }
-fn release_idle_client_tls_buf_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
+abortfree fn release_idle_client_tls_buf_if_empty(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) {
     guard slot.has_client_tls && !slot.client_tls_wire_pending else { return; }
     let ti = slot.client_tls_buf_idx as i64;
     guard ti >= 0 && ti < w.tls_bufs.len else { return; }
@@ -247,7 +247,7 @@ inline fn drain_head_64k_spill_into_buf<B>(
         free_head_64k_buf(w, slot.head_64k_buf_idx);
     }
 }
-fn alloc_relay_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_relay_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_relay_bufs.len > 0 {
         let last_i = w.free_relay_bufs.len - 1;
         let idx = w.free_relay_bufs[last_i];
@@ -271,7 +271,7 @@ fn alloc_relay_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.relay_bufs.push(proxy::StreamRelayState { .. });
     return idx, true;
 }
-fn free_relay_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_relay_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.relay_bufs.len else {
         idx = -1;
@@ -285,7 +285,7 @@ fn free_relay_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     w.free_relay_bufs.push(idx);
     idx = -1;
 }
-fn alloc_stream_io_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
+abortfree fn alloc_stream_io_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     if w.free_io_16k_bufs.len > 0 {
         let last_i = w.free_io_16k_bufs.len - 1;
         let idx = w.free_io_16k_bufs[last_i];
@@ -299,7 +299,7 @@ fn alloc_stream_io_buf(w: dataplane::WorkerRuntime&) -> i32, bool {
     w.io_16k_bufs.push(dataplane::StreamIoBuf { .. });
     return idx, true;
 }
-fn free_stream_io_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
+abortfree fn free_stream_io_buf(w: dataplane::WorkerRuntime&, idx: i32&) {
     let bi = idx as i64;
     guard bi >= 0 && bi < w.io_16k_bufs.len else {
         idx = -1;

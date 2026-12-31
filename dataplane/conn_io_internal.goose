@@ -870,7 +870,7 @@ fn release_worker_tls_ctxs(w: dataplane::WorkerRuntime&) {
     }
 }
 
-fn load_listener_sni_and_acme_certs(
+abortfree fn load_listener_sni_and_acme_certs(
     ctx:          const tls::TlsServerCtx&,
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
@@ -995,7 +995,7 @@ fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     return h;
 }
 
-fn tls_sig_mix_sni_config(h_in: u64, sc: const config::SniCertConfig&) -> u64 {
+abortfree fn tls_sig_mix_sni_config(h_in: u64, sc: const config::SniCertConfig&) -> u64 {
     var h = tls_sig_mix_slice(h_in, sc.domain[..]);
     h = tls_sig_mix_slice(h, sc.cert_file[..]);
     h = tls_sig_mix_slice(h, sc.key_file[..]);
@@ -1117,7 +1117,7 @@ fn ensure_worker_client_tls_ctx(w: dataplane::WorkerRuntime&) -> bool {
     return true;
 }
 
-fn worker_has_openssl_server_ctx(
+abortfree fn worker_has_openssl_server_ctx(
     w:            const dataplane::WorkerRuntime&,
     listener_idx: i32,
 ) -> bool {
@@ -1415,7 +1415,7 @@ fn slot_tls_has_pending_local_work(
     });
 }
 
-fn relay_buffers_have_local_work(
+abortfree fn relay_buffers_have_local_work(
     w:         const dataplane::WorkerRuntime&,
     slot:      const dataplane::ConnSlot&,
     c_pending: bool,
@@ -1463,7 +1463,7 @@ inline fn try_push_be_u16<B>(out: B&, val: u16) -> bool {
     return out.try_push(((val >> 8) & 0xFF) as u8) && out.try_push((val & 0xFF) as u8);
 }
 
-fn commit_retry_upstream_target(
+abortfree fn commit_retry_upstream_target(
     w:        dataplane::WorkerRuntime&,
     pool_cfg: const state::SnapshotPool&,
     slot:     dataplane::ConnSlot&,

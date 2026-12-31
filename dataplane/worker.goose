@@ -37,7 +37,7 @@ extern fn edge_epoll_wait_events(
     timeout_ms: i32,
 ) -> i32 = "wing_epoll_wait_events";
 
-fn clear_worker_pool_storage(w: WorkerRuntime&) {
+abortfree fn clear_worker_pool_storage(w: WorkerRuntime&) {
     w.conns.clear();
     w.free_slots.clear();
     w.head_4k_bufs.clear();
@@ -75,7 +75,7 @@ fn clear_worker_pool_storage(w: WorkerRuntime&) {
 }
 
 // Initializes a worker event-loop runtime, OS epoll multiplexer, and idle upstream pool.
-fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
+abortfree fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     w.worker_id = worker_id;
     w.has_snapshot = false;
     w.last_snapshot_gen = 0;
@@ -106,7 +106,7 @@ fn worker_init(w: WorkerRuntime&, worker_id: i32) -> bool {
     return true;
 }
 
-fn hash_route_limiters_sig(routes: const config::RouteConfig[:]) -> u64 {
+abortfree fn hash_route_limiters_sig(routes: const config::RouteConfig[:]) -> u64 {
     var h = (core::FNV1A_64_OFFSET ^ (routes.len as u64)) * core::FNV1A_64_PRIME;
     for i in routes.len {
         let rt .= routes[i];
@@ -309,7 +309,7 @@ fn slot_client_rx_is_empty(w: const WorkerRuntime&, slot: const ConnSlot&) -> bo
     return dataplane_internal::slot_client_rx_len(w, slot) == 0;
 }
 
-fn finish_h2_ready_conn_step(w: WorkerRuntime&, cidx: i32) {
+abortfree fn finish_h2_ready_conn_step(w: WorkerRuntime&, cidx: i32) {
     let slot_i = cidx as i64;
     guard slot_i >= 0 && slot_i < w.conns.len && w.conns[slot_i].in_use else { return; }
     if dataplane_internal::note_h2_deadlines_and_check_local_work(w, cidx, w.conns[slot_i]) {

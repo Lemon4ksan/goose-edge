@@ -21,7 +21,7 @@ namespace net = wing_net;
 namespace proxy = wing_proxy;
 namespace tls = wing_tls;
 
-fn abort_connecting_tcp_slot_for_reselect(
+abortfree fn abort_connecting_tcp_slot_for_reselect(
     w:          dataplane::WorkerRuntime&,
     slot:       dataplane::ConnSlot&,
     new_pi:     i32,
@@ -60,7 +60,7 @@ fn abort_connecting_tcp_slot_for_reselect(
     };
 }
 
-fn remap_slot_snapshot_indices(
+abortfree fn remap_slot_snapshot_indices(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     slot: dataplane::ConnSlot&,
@@ -95,7 +95,7 @@ fn remap_slot_snapshot_indices(
     remap_slot_pool_target_indices(w, snap, slot, slot.is_tcp_stream);
 }
 
-fn remap_one_h2_stream(
+abortfree fn remap_one_h2_stream(
     w:    dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
     hs:   dataplane::H2StreamSlot&,
@@ -116,7 +116,7 @@ fn h2_remap_streams_on_snapshot(w: dataplane::WorkerRuntime&, snap: const state:
     }
 }
 
-fn sync_snapshot_pool_active_conns(w: const dataplane::WorkerRuntime&, snap: state::RuntimeSnapshot&) {
+abortfree fn sync_snapshot_pool_active_conns(w: const dataplane::WorkerRuntime&, snap: state::RuntimeSnapshot&) {
     for pi in snap.pools.len {
         guard pi < dataplane::TARGET_INDEX_CAP else { break; };
         let cl .= snap.pools[pi].cluster;
@@ -247,7 +247,7 @@ fn dispatch_epoll_ready_events(
     }
 }
 
-fn sweep_worker_deadlines(w: dataplane::WorkerRuntime&, now_ns: u64) {
+abortfree fn sweep_worker_deadlines(w: dataplane::WorkerRuntime&, now_ns: u64) {
     var next_min = 0 as u64;
     for i in w.conns.len {
         let s .= w.conns[i];
@@ -275,7 +275,7 @@ fn sweep_worker_deadlines(w: dataplane::WorkerRuntime&, now_ns: u64) {
     w.earliest_deadline_ns = next_min;
 }
 
-fn enqueue_next_ready_conn(w: dataplane::WorkerRuntime&, conn_idx: i32) {
+abortfree fn enqueue_next_ready_conn(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     let ci = conn_idx as i64;
     guard ci >= 0 && ci < w.conns.len else { return; }
     let slot .= w.conns[ci];

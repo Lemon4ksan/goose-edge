@@ -161,7 +161,7 @@ fn emit_error_decision(
     );
 }
 
-fn wants_html_error_page(
+abortfree fn wants_html_error_page(
     uri:   const u8[:],
     hdrs:  const http::HeaderMap&,
     spill: const SpillSliceView&,
@@ -217,7 +217,7 @@ fn emit_redirect_decision(
     );
 }
 
-fn resolve_snapshot_pool_idx(
+abortfree fn resolve_snapshot_pool_idx(
     snap:      const state::RuntimeSnapshot&,
     route_idx: i32,
     pool_name: const u8[:],
@@ -256,7 +256,7 @@ fn ensure_route_rate_limiter(
     return true;
 }
 
-fn calc_ceil_div_u64(n: u64, d: u64) -> u64 {
+abortfree fn calc_ceil_div_u64(n: u64, d: u64) -> u64 {
     guard d > 0 && n > 0 else { return 0; }
     return ((n - 1) / d) + 1;
 }
@@ -406,7 +406,7 @@ inline fn append_entries_into_spill(
     return true;
 }
 
-fn build_retry_hash_key(
+abortfree fn build_retry_hash_key(
     pool_cfg: const state::SnapshotPool&,
     peer_ip:  const u8[:],
     uri:      const u8[:],
@@ -576,7 +576,7 @@ inline fn is_fast_up_head_complex_header(hn: const u8[:]) -> bool {
         (hn.len == 19 && hn.eq_ascii_fold("proxy-authorization"));
 }
 
-fn validate_fast_up_head_entries(
+abortfree fn validate_fast_up_head_entries(
     head:         const dataplane::ProxyRequestHead&,
     host_ent_idx: i64&,
 ) -> bool {
@@ -614,7 +614,7 @@ fn validate_fast_up_head_entries(
     return true;
 }
 
-inline fn append_fast_up_head_trailers(
+abortfree inline fn append_fast_up_head_trailers(
     pol:          const RouteSerializePolicy&,
     head:         const dataplane::ProxyRequestHead&,
     host_ent_idx: i64,
@@ -972,7 +972,7 @@ inline fn resolve_request_preferred_encoding(
 }
 
 // Finds the best matching non-default SNI cert index in `certs` for normalized `norm_name`.
-fn find_matching_sni_cert_idx(
+abortfree fn find_matching_sni_cert_idx(
     certs:     const state::SniCertMeta[:],
     norm_name: const u8[:],
 ) -> i64 {
@@ -1335,7 +1335,7 @@ fn finalize_upstream_head_spill(
 // Example:
 //   params = "q=0.8" -> returns (800, true)
 //   params = ""      -> returns (1000, true)
-fn parse_encoding_qvalue_milli(params: const u8[:]) -> i32, bool {
+abortfree fn parse_encoding_qvalue_milli(params: const u8[:]) -> i32, bool {
     var rem = params;
     while rem.len > 0 {
         let head, _, tail = rem.partition_byte(';');
