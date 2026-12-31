@@ -4,7 +4,7 @@
   <a href="https://github.com/Lemon4ksan/goose-edge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-edge/ci.yml?branch=main&style=flat-square" alt="CI"></a>
   <a href="https://github.com/Lemon4ksan/goose-edge/releases"><img src="https://img.shields.io/github/v/release/Lemon4ksan/goose-edge?style=flat-square" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square" alt="License"></a>
-  <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/goose-v2026.5+-1f2328.svg?style=flat-square" alt="Goose"></a>
+  <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/goose-v2026.8+-1f2328.svg?style=flat-square" alt="Goose"></a>
 </p>
 
 Multi-threaded HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3 reverse proxy and load balancer written in [Goose](https://github.com/aardappel/goose) on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) (`v0.8.0`). Tested on Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
