@@ -309,7 +309,12 @@ abortfree fn find_pool_index(st: const CoordinatorState&, pool_name: const u8[:]
 }
 
 // Returns the 0-based index of `target_id` in `pool.target_ids`, or -1 if missing.
-abortfree fn find_target_index(pool: const CoordinatorPool&, target_id: const u8[:]) -> i32 {
+abortfree fn find_target_index(
+    pool:      const CoordinatorPool&,
+    target_id: const u8[:],
+) -> at: i32
+    ensures at >= -1 && at < pool.target_ids.len
+{
     for &tid, i in pool.target_ids {
         if tid[..] == target_id {
             return i as i32;

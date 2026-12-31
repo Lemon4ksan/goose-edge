@@ -147,7 +147,13 @@ abortfree fn reset_h2_stream_slot(w: dataplane::WorkerRuntime&, stream: dataplan
     stream = dataplane::H2StreamSlot { .. };
 }
 
-abortfree fn find_h2_stream_slot(w: const dataplane::WorkerRuntime&, conn_idx: i32, stream_id: u32) -> i32 {
+abortfree fn find_h2_stream_slot(
+    w:         const dataplane::WorkerRuntime&,
+    conn_idx:  i32,
+    stream_id: u32,
+) -> at: i32
+    ensures at >= -1 && at < w.h2_streams.len
+{
     let ci: i64 = conn_idx;
     guard ci >= 0 && ci < w.conns.len && w.conns[ci].in_use else { return -1; }
     var cur = w.conns[ci].h2_stream_head;
@@ -224,7 +230,9 @@ fn eval_req_body_budget(
     win_start_ns:  u64&,
     win_bytes:     i64&,
     now_ns:        u64,
-) -> i32 {
+) -> at: i32
+    ensures at >= -1 && at <= 1
+{
     let abs_ms = snap.runtime.max_body_timeout_ms;
     if abs_ms > 0 && body_start_ns > 0 {
         let abs_dl = dataplane_internal::calc_deadline_ns(body_start_ns, abs_ms);

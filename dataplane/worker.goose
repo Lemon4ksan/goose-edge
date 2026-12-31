@@ -293,7 +293,9 @@ fn calc_effective_poll_timeout_ms(
     w:          const WorkerRuntime&,
     timeout_ms: u32,
     now_ns:     u64,
-) -> i64 {
+) -> at: i64
+    ensures at >= 0
+{
     if w.ready_conns.len > 0 { return 0; }
     var min_ms: i64 = timeout_ms;
     if w.earliest_deadline_ns > 0 {

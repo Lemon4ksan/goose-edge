@@ -21,11 +21,16 @@ checkfree fn dispatch_accepted_conn(
     rr_cursor: u64&,
     cfd:       i64,
 ) {
-    guard (cfd as u64) <= FD_PACK_MASK && args.num_workers > 0 else {
+    guard (cfd as u64) <= FD_PACK_MASK else {
         net::tcp_close(cfd);
         return;
     }
-    let w_idx = (rr_cursor % (args.num_workers as u64)) as i64;
+    let num_workers = args.num_workers;
+    guard num_workers > 0 else {
+        net::tcp_close(cfd);
+        return;
+    }
+    let w_idx = (rr_cursor % (num_workers as u64)) as i64;
     rr_cursor = goose_core::add_sat_u64(rr_cursor, 1);
     guard w_idx >= 0 && w_idx < config::MAX_WORKERS else {
         net::tcp_close(cfd);
