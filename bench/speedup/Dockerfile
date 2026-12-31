@@ -37,11 +37,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Goose v2026.5 compiler
+# Install Goose v2026.8 compiler
 RUN curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
-    https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz \
+    https://github.com/aardappel/goose/releases/download/v2026.8/goose-v2026.8-linux-x64.tar.gz \
     | tar -xz -C /opt && \
-    ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose && \
+    ln -sf /opt/goose-v2026.8-linux-x64/goose /usr/local/bin/goose && \
     goose --version
 
 # Pre-fetch transitive packages into GOOSE_HOME once so local --build-context wing works offline

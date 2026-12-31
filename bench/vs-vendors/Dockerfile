@@ -23,9 +23,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install Goose compiler (pinned release matching CI)
 RUN curl -sSL --retry 5 --retry-delay 2 --retry-connrefused \
-    https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz \
+    https://github.com/aardappel/goose/releases/download/v2026.8/goose-v2026.8-linux-x64.tar.gz \
     | tar -xz -C /opt && \
-    ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose && \
+    ln -sf /opt/goose-v2026.8-linux-x64/goose /usr/local/bin/goose && \
     goose --version
 
 # Build multi-threaded Linux epoll + SO_REUSEPORT origin server and monotonic wrk clock shim (cached independently)
