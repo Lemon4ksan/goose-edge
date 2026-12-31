@@ -44,7 +44,8 @@ fn enter_sni_passthrough_tunnel(
     slot.target_idx = -1;
     slot.route_idx = -1;
     slot.indices_orphaned = false;
-    let _ = slot.pool_name.try_set(snap.pools[pi].name[..]);
+    let pool_name = snap.pools[pi].name;
+    let _ = slot.pool_name.try_set(pool_name[..]);
     slot.upstream_keep_alive = false;
     slot.client_keep_alive = false;
     slot.allow_retry_connect = true;
