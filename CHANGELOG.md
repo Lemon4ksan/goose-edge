@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.1](https://github.com/Lemon4ksan/goose-edge/compare/v0.4.0...v0.4.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* **ci:** pass attestations and id-token permissions to release-artifacts ([#30](https://github.com/Lemon4ksan/goose-edge/issues/30)) ([3a3a4b4](https://github.com/Lemon4ksan/goose-edge/commit/3a3a4b4e3ebbe1492d853d17278f4fb0e7b37758))
+* **lint:** allow Goose 8 index and bound type aliases ([77b5e26](https://github.com/Lemon4ksan/goose-edge/commit/77b5e267f15a9c2790a7e61e139f1201c0404248))
+
+
+### Performance Improvements
+
+* **deps,dataplane:** upgrade to goose-wing@v0.9.0 and add opt-in Brotli compression ([46877e2](https://github.com/Lemon4ksan/goose-edge/commit/46877e26dda47bc11efc9544c2e0acc10673b6e2))
+* **goose8:** add ensures bounds to index search helpers ([cfd9599](https://github.com/Lemon4ksan/goose-edge/commit/cfd95997de9e214e31626af81b7dde5dc730eb73))
+* **goose8:** add internal requires and remove redundant bounds guards ([06deb0c](https://github.com/Lemon4ksan/goose-edge/commit/06deb0c4ae70bf2f6eefc4011c05670fa1d8fcd6))
+* **goose8:** mark abortfree local functions ([0554576](https://github.com/Lemon4ksan/goose-edge/commit/0554576a575d0c0e3e0875227f82ac3f59dfaed2))
+* **goose8:** mark checkfree local functions ([e842c9f](https://github.com/Lemon4ksan/goose-edge/commit/e842c9fc280e70a5ce36dc48805f0ec11d8d8dea))
+* **goose8:** mark enclosing and SPSC helpers abortfree ([1b872c9](https://github.com/Lemon4ksan/goose-edge/commit/1b872c9b1220cf5b3d23ca3deaf6593dc791eda0))
+* **goose8:** mark newly abortfree and checkfree helpers ([08a4a8d](https://github.com/Lemon4ksan/goose-edge/commit/08a4a8d4ffce33b4b2dc37853db694325a561571))
+* **goose8:** narrow remaining local bounds guards and slice copies ([135228b](https://github.com/Lemon4ksan/goose-edge/commit/135228b62b7a2629eb28e61b1246b22e1952995e))
+* **goose8:** refine requires call placement and host normalization capacity guard ([7076793](https://github.com/Lemon4ksan/goose-edge/commit/707679310a3a1dee307e55e7427061f9e9efd0db))
+* **goose8:** use optional index types for SPSC partial slab links ([e741b95](https://github.com/Lemon4ksan/goose-edge/commit/e741b9504057f4471b49f3033b18ac406cc34cf7))
+
 ## [0.4.0](https://github.com/Lemon4ksan/goose-edge/compare/v0.3.0...v0.4.0) (2026-12-28)
 
 
