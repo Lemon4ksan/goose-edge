@@ -248,7 +248,7 @@ abortfree fn zeroize_acme_event(ev: AcmeCoordinatorEvent&) {
 }
 
 // Releases worker-local SNI arena entries, zeroizes PEM keys, and resets `snap`.
-fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
+checkfree fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
     server::clear_sni_registry(snap.sni);
     core::secure_zeroize_slice(snap.sni_key_arena[..]);
     snap.config_version = 0;
@@ -271,7 +271,7 @@ fn zeroize_runtime_snapshot(snap: RuntimeSnapshot&) {
 }
 
 // Releases coordinator SNI arena entries, zeroizes keys and control tokens, and resets `st`.
-fn zeroize_coordinator_state(st: CoordinatorState&) {
+checkfree fn zeroize_coordinator_state(st: CoordinatorState&) {
     server::clear_sni_registry(st.sni);
     core::secure_zeroize_slice(st.sni_key_arena[..]);
     core::secure_zeroize_slice(st.control.bearer_token[..]);

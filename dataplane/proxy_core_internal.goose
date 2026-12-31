@@ -68,7 +68,7 @@ fn format_listener_altsvc_value(listener_cfg: const config::ListenerConfig&, out
     http::format_altsvc_header(out, "h3", listener_cfg.bind_port, H3_ALTSVC_MAX_AGE_SEC, false);
 }
 
-fn finalize_local_response(
+checkfree fn finalize_local_response(
     status_code: i32,
     action:      dataplane::CoreAction,
     body:        const u8[:],
@@ -122,7 +122,7 @@ fn finalize_local_response(
     }
 }
 
-fn emit_local_body_decision(
+checkfree fn emit_local_body_decision(
     out_dec:         dataplane::CoreDecision&,
     action:          dataplane::CoreAction,
     status_code:     i32,
@@ -174,7 +174,7 @@ abortfree fn wants_html_error_page(
     return acc.contains_fold("text/html");
 }
 
-fn emit_gateway_error_decision(
+checkfree fn emit_gateway_error_decision(
     snap:        const state::RuntimeSnapshot&,
     head:        const dataplane::ProxyRequestHead&,
     spill:       const SpillSliceView&,
@@ -360,7 +360,7 @@ fn fill_route_proxy_config(pol: const RouteSerializePolicy&, out_cfg: proxy::Con
     let _ = out_cfg.via_pseudonym.try_set(pol.via_name);
 }
 
-fn find_matching_listener_sni_idx(
+checkfree fn find_matching_listener_sni_idx(
     lcfg: const config::ListenerConfig&,
     sni:  const u8[:],
 ) -> i64 {
@@ -377,7 +377,7 @@ fn find_matching_listener_sni_idx(
     return best_wild;
 }
 
-fn resolve_effective_client_cert_header(
+checkfree fn resolve_effective_client_cert_header(
     lcfg: const config::ListenerConfig&,
     sni:  const u8[:],
 ) -> bool {
@@ -664,7 +664,7 @@ abortfree inline fn append_fast_up_head_trailers(
 
 // Fast single-pass HTTP/1.1 upstream request serializer for clean GET/HEAD requests,
 // avoiding the 10-20 KiB stack HeaderMap and 4.7 KiB proxy::Config allocations on the hot path.
-fn try_fast_serialize_upstream_head(
+checkfree fn try_fast_serialize_upstream_head(
     pol:           const RouteSerializePolicy&,
     target:        const proxy::UpstreamTarget&,
     head:          const dataplane::ProxyRequestHead&,
@@ -780,7 +780,7 @@ fn select_and_serialize_upstream_head(
     return t_idx, rfc::STATUS_OK;
 }
 
-fn try_match_acme_http01(
+checkfree fn try_match_acme_http01(
     snap:     const state::RuntimeSnapshot&,
     head:     const dataplane::ProxyRequestHead&,
     via_name: const u8[:],
@@ -1211,7 +1211,7 @@ inline fn append_rewritten_url_header_spill(
     return http::append_header_spill(out_hdrs, out_arena, name, rewritten);
 }
 
-fn append_filtered_special_resp_header_spill(
+checkfree fn append_filtered_special_resp_header_spill(
     raw_hdrs:     const http::HeaderMap&,
     raw_arena:    const http::OverflowArena&,
     entry_idx:    i64,
@@ -1279,7 +1279,7 @@ fn filter_single_upstream_resp_entry_spill(
     );
 }
 
-fn finalize_upstream_head_spill(
+checkfree fn finalize_upstream_head_spill(
     raw_hdrs:    const http::HeaderMap&,
     raw_arena:   const http::OverflowArena&,
     sc:          i32,
@@ -1532,7 +1532,7 @@ fn vary_header_has_token(vary_val: const u8[:], token: const u8[:]) -> bool {
 // Updates `resp_hdrs`/`resp_arena` for a compressed response: sets `Content-Encoding`, merges
 // `Vary: Accept-Encoding`, weakens strong `ETag` (RFC 9110 §8.8.3.3), and updates or strips
 // `Content-Length`.
-fn apply_compressed_response_headers_spill(
+checkfree fn apply_compressed_response_headers_spill(
     enc:             dataplane::ResponseEncoding,
     new_content_len: i64,
     resp_hdrs:       http::HeaderMap&,

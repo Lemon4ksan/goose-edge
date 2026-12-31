@@ -73,7 +73,7 @@ fn build_runtime_snapshot(st: const CoordinatorState&, out: RuntimeSnapshot&) ->
 //
 // Example:
 //   encode_runtime_snapshot(snap, wire_out) -> true
-fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool {
+checkfree fn encode_runtime_snapshot(snap: const RuntimeSnapshot&, out: u8[>..]&) -> bool {
     core::secure_zeroize_slice(out[..]);
     out.clear();
     var committed = false;

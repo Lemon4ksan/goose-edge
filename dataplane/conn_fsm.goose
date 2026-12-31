@@ -112,7 +112,7 @@ fn select_retry_upstream_target(
 // Example:
 //   client_ip = "203.0.113.10", dst_port = 1080
 //   returns: true (appends 28-byte IPv4 PROXY v2 header to `out`)
-fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -> bool {
+checkfree fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -> bool {
     let saved_len = out.len;
     var committed = false;
     defer if !committed { out.resize(saved_len); };
@@ -157,7 +157,7 @@ fn encode_proxy_protocol_v2<B>(client_ip: const u8[:], dst_port: u16, out: B&) -
 // Example:
 //   raw = <28-byte IPv4 PROXY v2 header for 203.0.113.10:54321 -> 127.0.0.1:443>
 //   returns: ProxyV2ParseStatus.Ok, out.src_ip = "203.0.113.10", out.consumed = 28
-fn parse_proxy_protocol_v2(raw: const u8[:], out: ProxyV2Header&) -> ProxyV2ParseStatus {
+checkfree fn parse_proxy_protocol_v2(raw: const u8[:], out: ProxyV2Header&) -> ProxyV2ParseStatus {
     out = ProxyV2Header { .. };
     guard raw.len > 0 else { return ProxyV2ParseStatus.NeedMore; }
     let sig_check = min(raw.len, PROXY_V2_SIG.len);

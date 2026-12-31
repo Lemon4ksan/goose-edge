@@ -40,7 +40,7 @@ inline fn append_2digit_dec(out: u8[..16]&, v: i64) -> bool {
 //
 // Example:
 //   unix_sec = 1704067200 -> appends UTCTime TLV "240101000000Z"
-fn append_x509_time_tlv(out: u8[>..]&, unix_sec: i64) -> bool {
+checkfree fn append_x509_time_tlv(out: u8[>..]&, unix_sec: i64) -> bool {
     let y, m, d, hh, mm, ss = core::civil_parts(core::unix(unix_sec, 0));
     guard y >= 1950 && y <= 9999 else { return false; }
     var ts: u8[..16] = [];
@@ -116,7 +116,7 @@ fn encode_alpn01_extensions(
     return tls::csr_append_tlv(out, ASN1_TAG_CTX3_CONSTRUCTED, exts_seq[..]);
 }
 
-fn encode_der_cert_to_pem(der: const u8[:], out_pem: u8[>..]&) -> bool {
+checkfree fn encode_der_cert_to_pem(der: const u8[:], out_pem: u8[>..]&) -> bool {
     var b64: u8[>..] = [];
     core::base64_encode(der, b64);
     guard b64.len > 0 else { return false; }

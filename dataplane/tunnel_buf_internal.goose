@@ -38,7 +38,7 @@ abortfree fn tcp_c2u_pending_len(w: const dataplane::WorkerRuntime&, slot: const
     return total;
 }
 
-fn append_tcp_dir_buf(
+checkfree fn append_tcp_dir_buf(
     w:       dataplane::WorkerRuntime&,
     idx_ref: i32&,
     data:    const u8[:],

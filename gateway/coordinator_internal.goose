@@ -130,7 +130,7 @@ abortfree fn emit_coordinator_log_buffer(
     sink.buf.clear();
 }
 
-fn drain_coordinator_access_logs(
+checkfree fn drain_coordinator_access_logs(
     st:   const state::CoordinatorState&,
     sink: CoordinatorLogSink&,
 ) -> bool {
@@ -157,7 +157,7 @@ fn drain_all_coordinator_access_logs(
     }
 }
 
-fn query_workers_live_conns(
+checkfree fn query_workers_live_conns(
     st:         state::CoordinatorState&,
     gw:         const GatewayHandles&,
     drain_seq:  u64&,
@@ -209,7 +209,7 @@ fn query_workers_live_conns(
     return clamped, true;
 }
 
-fn resolve_delete_live_conns(
+checkfree fn resolve_delete_live_conns(
     st:        state::CoordinatorState&,
     cmd:       const state::ControlCmd&,
     gw:        const GatewayHandles&,
@@ -303,7 +303,7 @@ abortfree fn capture_cmd_rollback(
     return mark;
 }
 
-fn revert_scalar_cmd_mutation(
+checkfree fn revert_scalar_cmd_mutation(
     st:   state::CoordinatorState&,
     cmd:  const state::ControlCmd&,
     mark: const CmdRollbackMark&,

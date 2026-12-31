@@ -240,7 +240,7 @@ fn step_stage_tcp_tunnel(
     }
 }
 
-fn feed_tunnel_side_inputs(
+checkfree fn feed_tunnel_side_inputs(
     w:       dataplane::WorkerRuntime&,
     slot:    dataplane::ConnSlot&,
     fed_any: bool&,
@@ -415,7 +415,7 @@ abortfree fn init_tcp_stream_accept_slot(
     return true;
 }
 
-fn select_tcp_stream_target(
+checkfree fn select_tcp_stream_target(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,
@@ -460,7 +460,7 @@ fn select_tcp_stream_target(
     return true;
 }
 
-fn try_select_tcp_stream_retry(
+checkfree fn try_select_tcp_stream_retry(
     w:      dataplane::WorkerRuntime&,
     snap:   state::RuntimeSnapshot&,
     slot:   dataplane::ConnSlot&,

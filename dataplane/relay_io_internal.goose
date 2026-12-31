@@ -12,7 +12,7 @@ import .runtime_types;
 namespace core = wing_core;
 namespace proxy = wing_proxy;
 
-fn drain_relay_to_upstream_buf<B>(
+checkfree fn drain_relay_to_upstream_buf<B>(
     rel: proxy::StreamRelayState&,
     utx: B&,
 ) -> bool {
@@ -30,7 +30,7 @@ fn drain_relay_to_upstream_buf<B>(
     return true;
 }
 
-fn drain_relay_to_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+checkfree fn drain_relay_to_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     let ri = slot.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return true; }
     let bi = slot.h1_buf_idx as i64;
@@ -38,7 +38,7 @@ fn drain_relay_to_upstream_tx(w: dataplane::WorkerRuntime&, slot: dataplane::Con
     return drain_relay_to_upstream_buf(w.relay_bufs[ri], w.h1_bufs[bi].upstream_tx);
 }
 
-fn drain_relay_to_client_buf<B>(
+checkfree fn drain_relay_to_client_buf<B>(
     rel:   proxy::StreamRelayState&,
     ctx:   B&,
     added: i64&,
@@ -58,7 +58,7 @@ fn drain_relay_to_client_buf<B>(
     return true;
 }
 
-fn drain_relay_to_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+checkfree fn drain_relay_to_client_tx(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     let ri = slot.relay_buf_idx as i64;
     guard ri >= 0 && ri < w.relay_bufs.len else { return true; }
     var added: i64 = 0;

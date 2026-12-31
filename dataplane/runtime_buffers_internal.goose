@@ -226,7 +226,7 @@ abortfree fn release_idle_client_tls_buf_if_empty(w: dataplane::WorkerRuntime&, 
         free_tls_side_buf(w, slot.client_tls_buf_idx);
     }
 }
-inline fn drain_head_64k_spill_into_buf<B>(
+checkfree inline fn drain_head_64k_spill_into_buf<B>(
     w:    dataplane::WorkerRuntime&,
     slot: dataplane::ConnSlot&,
     dst:  B&,

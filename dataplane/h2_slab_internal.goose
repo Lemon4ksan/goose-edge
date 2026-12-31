@@ -321,7 +321,7 @@ fn apply_h2_pseudo_field(
     return false;
 }
 
-fn apply_h2_regular_field(
+checkfree fn apply_h2_regular_field(
     name:          const u8[:],
     val:           const u8[:],
     max_val_bytes: i64,
@@ -352,7 +352,7 @@ fn apply_h2_regular_field(
     return http::append_header_spill(out_head.headers, out_arena, name, val);
 }
 
-fn apply_h2_header_view_entry(
+checkfree fn apply_h2_header_view_entry(
     ev_hdrs:       const http::HeaderView&,
     entry:         http::HeaderEntry,
     max_uri_bytes: i64,
@@ -424,7 +424,7 @@ fn extract_h2_request_meta(
 
 // ---- H2 Session Wire Draining & TLS App Pumping --------------------------
 
-fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
+checkfree fn drain_h2_session_into_slabs(w: dataplane::WorkerRuntime&, slot: dataplane::ConnSlot&) -> bool {
     guard slot.h2_sess.slot_idx >= 0 else { return true; }
     w.h2_drain_scratch.clear();
     let n = http2::h2_edge_drain_wire(slot.h2_sess, w.h2_drain_scratch);

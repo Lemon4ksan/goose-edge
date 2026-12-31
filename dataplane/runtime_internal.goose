@@ -818,7 +818,7 @@ fn resolve_local_err_code(action: dataplane::CoreAction, status_code: i32) -> co
 
 // Appends one structured access-log entry to `w.access_log_queue` if permitted by `log_level`
 // and queue capacity (< 1024). Drops silently on full queue to avoid dataplane backpressure.
-fn emit_access_log(
+checkfree fn emit_access_log(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     proto:        state::AccessLogProto,
@@ -864,7 +864,7 @@ fn emit_access_log(
     w.access_log_queue.push(entry);
 }
 
-fn emit_h1_slot_access_log(
+checkfree fn emit_h1_slot_access_log(
     w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     slot:        dataplane::ConnSlot&,
@@ -1409,7 +1409,7 @@ abortfree fn score_evict_h3_candidate(
     );
 }
 
-fn evict_one_idle_conn_slot(
+checkfree fn evict_one_idle_conn_slot(
     w:        dataplane::WorkerRuntime&,
     conn_idx: i32,
 ) {
@@ -1598,7 +1598,7 @@ fn admit_worker_conn_capacity(
     return true;
 }
 
-fn release_aborted_accept_slot(w: dataplane::WorkerRuntime&, conn_idx: i32) {
+checkfree fn release_aborted_accept_slot(w: dataplane::WorkerRuntime&, conn_idx: i32) {
     let ci = conn_idx as i64;
     guard ci >= 0 && ci < w.conns.len else { return; }
     let slot .= w.conns[ci];

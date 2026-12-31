@@ -128,7 +128,7 @@ fn is_valid_acme_challenge_token(tok: const u8[:]) -> bool {
     return true;
 }
 
-fn build_http01_challenge_paths(
+checkfree fn build_http01_challenge_paths(
     storage_dir: const u8[:],
     token:       const u8[:],
     out_dir:     u8[..600]&,
@@ -167,7 +167,7 @@ fn build_http01_challenge_paths(
 //
 // Example:
 //   save_http01_challenge_file("/var/lib/acme", "tok123", "tok123.thumb") -> true
-fn save_http01_challenge_file(
+checkfree fn save_http01_challenge_file(
     storage_dir: const u8[:],
     token:       const u8[:],
     key_auth:    const u8[:],
@@ -188,7 +188,7 @@ fn save_http01_challenge_file(
 //
 // Example:
 //   load_http01_challenge_file("/var/lib/acme", "tok123", buf) -> true, buf = "tok123.thumb"
-fn load_http01_challenge_file(
+checkfree fn load_http01_challenge_file(
     storage_dir:  const u8[:],
     token:        const u8[:],
     out_key_auth: u8[..512]&,
@@ -219,7 +219,7 @@ fn load_http01_challenge_file(
 //
 // Example:
 //   delete_http01_challenge_file("/var/lib/acme", "tok123") -> true
-fn delete_http01_challenge_file(storage_dir: const u8[:], token: const u8[:]) -> bool {
+checkfree fn delete_http01_challenge_file(storage_dir: const u8[:], token: const u8[:]) -> bool {
     var chall_dir:  u8[..600] = [];
     var chall_file: u8[..600] = [];
     guard build_http01_challenge_paths(storage_dir, token, chall_dir, chall_file) else {
@@ -235,7 +235,7 @@ fn delete_http01_challenge_file(storage_dir: const u8[:], token: const u8[:]) ->
 //
 // Example:
 //   try_acquire_acme_leader_lock("/var/lib/acme", "node-a", 1000, 300) -> true
-fn try_acquire_acme_leader_lock(
+checkfree fn try_acquire_acme_leader_lock(
     storage_dir: const u8[:],
     node_id:     const u8[:],
     now_unix:    i64,
@@ -277,7 +277,7 @@ fn try_acquire_acme_leader_lock(
 //
 // Example:
 //   release_acme_leader_lock("/var/lib/acme", "node-a") -> true
-fn release_acme_leader_lock(storage_dir: const u8[:], node_id: const u8[:]) -> bool {
+checkfree fn release_acme_leader_lock(storage_dir: const u8[:], node_id: const u8[:]) -> bool {
     guard acme_mgr_internal::is_valid_storage_path_chars(
         storage_dir, acme_mgr_internal::MAX_STORAGE_DIR_LEN,
     ) && acme_mgr_internal::is_valid_acme_leader_node_id(node_id) else {

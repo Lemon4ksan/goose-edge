@@ -23,7 +23,7 @@ namespace rfc = wing_rfc;
 namespace server = wing_server;
 namespace tls = wing_tls;
 
-fn resolve_slot_altsvc_val(
+checkfree fn resolve_slot_altsvc_val(
     snap: const state::RuntimeSnapshot&,
     slot: const dataplane::ConnSlot&,
     out:  u8[..64]&,
@@ -34,7 +34,7 @@ fn resolve_slot_altsvc_val(
     format_listener_altsvc_value(snap.listeners[li], out);
 }
 
-fn queue_slot_local_error(
+checkfree fn queue_slot_local_error(
     w:           dataplane::WorkerRuntime&,
     snap:        const state::RuntimeSnapshot&,
     dec:         dataplane::CoreDecision&,
@@ -72,7 +72,7 @@ fn queue_slot_local_error(
 //
 // Example:
 //   enable_h2 = true, alpn_protocols = ["http/1.1"] -> out = "\x02h2\x08http/1.1", returns true
-fn encode_listener_alpn_wire(lcfg: const config::ListenerConfig&, out: u8[..64]&) -> bool {
+checkfree fn encode_listener_alpn_wire(lcfg: const config::ListenerConfig&, out: u8[..64]&) -> bool {
     out.clear();
     if lcfg.enable_h2 {
         guard out.try_push(2) && out.try_append("h2") else {
@@ -191,7 +191,7 @@ inline fn scan_framed_head_presence(hdrs: const http::HeaderMap&) -> FramedHeadP
     return p;
 }
 
-fn serialize_framed_proxy_head<B>(
+checkfree fn serialize_framed_proxy_head<B>(
     up_res:      const proxy::UpstreamHeadResult&,
     req_head:    const dataplane::ProxyRequestHead&,
     eff_via:     const u8[:],
@@ -324,7 +324,7 @@ fn flush_raw_wire_buf<B>(fd: i64, wire_buf: B&) -> bool {
     return true;
 }
 
-fn drain_tls_to_wire_buf<W>(
+checkfree fn drain_tls_to_wire_buf<W>(
     ep:           tls::TlsEndpoint&,
     wire_buf:     W&,
     scratch:      u8[:],
@@ -702,7 +702,7 @@ fn pump_tls_side_rx<B, R, W>(
     );
 }
 
-fn drain_tls_spill_from_head_64k(
+checkfree fn drain_tls_spill_from_head_64k(
     w:           dataplane::WorkerRuntime&,
     slot:        dataplane::ConnSlot&,
     out_stalled: bool&,
@@ -907,7 +907,7 @@ abortfree fn load_listener_sni_and_acme_certs(
     return loaded_any;
 }
 
-fn build_listener_openssl_server_ctx(
+checkfree fn build_listener_openssl_server_ctx(
     snap:         const state::RuntimeSnapshot&,
     listener_idx: i32,
 ) -> tls::TlsServerCtx, bool {
@@ -983,7 +983,7 @@ inline fn tls_sig_backend_rank(p: config::TlsBackendPolicy) -> u64 {
     };
 }
 
-fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
+checkfree fn tls_sig_mix_alpn(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     var h = tls_sig_mix_u64(h_in, lcfg.alpn_protocols.len as u64);
     for &tok in lcfg.alpn_protocols {
         h = tls_sig_mix_slice(h, tok[..]);
@@ -1006,7 +1006,7 @@ abortfree fn tls_sig_mix_sni_config(h_in: u64, sc: const config::SniCertConfig&)
     return tls_sig_mix_u64(h, tls_sig_flag(sc.client_cert_header));
 }
 
-fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
+checkfree fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     var h = tls_sig_mix_u64(h_in, tls_sig_flag(lcfg.protocol == config::ListenerProtocol.Https));
     h = tls_sig_mix_u64(h, if lcfg.tls_min_version == tls::TlsMinVersion.Tls12 { 1 } else { 2 });
     h = tls_sig_mix_u64(h, tls_sig_flag(lcfg.tls_enable_mlkem));
@@ -1025,7 +1025,7 @@ fn tls_sig_mix_listener(h_in: u64, lcfg: const config::ListenerConfig&) -> u64 {
     return h;
 }
 
-fn calc_worker_tls_ctxs_sig(
+checkfree fn calc_worker_tls_ctxs_sig(
     w:    const dataplane::WorkerRuntime&,
     snap: const state::RuntimeSnapshot&,
 ) -> u64 {
@@ -1135,7 +1135,7 @@ inline fn listener_allows_openssl_server_ctx(
     return true;
 }
 
-fn try_open_openssl_server_for_slot(
+checkfree fn try_open_openssl_server_for_slot(
     w:            dataplane::WorkerRuntime&,
     snap:         const state::RuntimeSnapshot&,
     lcfg:         const config::ListenerConfig&,

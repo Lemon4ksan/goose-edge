@@ -62,7 +62,7 @@ inline fn append_json_kv_bool(out: u8[>..]&, pre_key: const u8[:], val: bool) {
     out.append(if val { "true" } else { "false" });
 }
 
-fn append_status_listeners_json(st: const state::CoordinatorState&, out: u8[>..]&) {
+checkfree fn append_status_listeners_json(st: const state::CoordinatorState&, out: u8[>..]&) {
     out.append(",\"listeners\":[");
     for &l, i in st.listeners {
         if i > 0 { out.push(','); }
@@ -92,7 +92,7 @@ fn append_status_certs_json(st: const state::CoordinatorState&, out: u8[>..]&) {
     out.push(']');
 }
 
-fn append_status_target_json(
+checkfree fn append_status_target_json(
     tid:   const u8[:],
     tgt:   const proxy::UpstreamTarget&,
     stats: const state::TargetStats&,
@@ -118,7 +118,7 @@ fn append_status_target_json(
     out.push('}');
 }
 
-fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
+checkfree fn append_status_pools_json(st: const state::CoordinatorState&, out: u8[>..]&) {
     out.append(",\"pools\":[");
     for &p, i in st.pools {
         if i > 0 { out.push(','); }
@@ -265,7 +265,7 @@ inline fn append_prom_target_class_u64(
     out.push('\n');
 }
 
-inline fn each_pool_target_stat<F>(st: const state::CoordinatorState&) {
+checkfree inline fn each_pool_target_stat<F>(st: const state::CoordinatorState&) {
     for &p in st.pools {
         let cnt = min(p.target_ids.len, p.target_stats.len);
         for j in cnt {
@@ -287,7 +287,7 @@ abortfree inline fn each_pool_cluster_target<F>(st: const state::CoordinatorStat
     }
 }
 
-fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
+checkfree fn append_prom_pool_metrics(st: const state::CoordinatorState&, out: u8[>..]&) {
     out.append(
         "# HELP edge_pool_requests_total Total requests routed to each upstream pool.\n# TYPE edge_pool_requests_total counter\n",
     );

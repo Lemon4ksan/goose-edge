@@ -83,7 +83,7 @@ fn unpack_and_parse_slab_up_head(
         http::HeaderParseError.None;
 }
 
-fn commit_slab_retry_up_head(
+checkfree fn commit_slab_retry_up_head(
     w:             dataplane::WorkerRuntime&,
     new_tgt:       const proxy::UpstreamTarget&,
     preserve_host: bool,
@@ -129,7 +129,7 @@ fn commit_slab_retry_up_head(
     return true;
 }
 
-fn emit_stream_access_log_common<S>(
+checkfree fn emit_stream_access_log_common<S>(
     w:             dataplane::WorkerRuntime&,
     snap:          const state::RuntimeSnapshot&,
     stream:        S&,
@@ -452,7 +452,7 @@ inline fn stream_upstream_plaintext_drained_len<S>(
         dataplane_internal::tls_side_rx_len(w, s.upstream_tls_buf_idx) == 0;
 }
 
-fn feed_stream_unframed_resp_buf<S>(
+checkfree fn feed_stream_unframed_resp_buf<S>(
     w:      const dataplane::WorkerRuntime&,
     stream: S&,
     urx:    u8[..16384]&,
@@ -480,7 +480,7 @@ inline fn ring_free_space(ring: const proxy::StreamRing&) -> i64 {
     return max(0, ring.buf.cap - unread);
 }
 
-fn feed_one_stream_chunked_resp_slice_buf<S>(
+checkfree fn feed_one_stream_chunked_resp_slice_buf<S>(
     stream: S&,
     urx:    u8[..16384]&,
     rel:    proxy::StreamRelayState&,
@@ -624,7 +624,7 @@ fn validate_proxy_v2_tlvs(tlvs: const u8[:]) -> bool {
 // Example:
 //   payload = [203, 0, 113, 10, 127, 0, 0, 1, 0xD4, 0x31, 0x01, 0xBB]
 //   returns: (12, true), out.src_ip = "203.0.113.10", out.dst_port = 443
-fn parse_proxy_v2_ipv4_addrs(
+checkfree fn parse_proxy_v2_ipv4_addrs(
     payload: const u8[:],
     out:     dataplane::ProxyV2Header&,
 ) -> i64, bool {
@@ -649,7 +649,7 @@ fn parse_proxy_v2_ipv4_addrs(
 //
 // Example:
 //   payload = <36-byte IPv6 src/dst + ports> -> returns (36, true), out.has_addr = true
-fn parse_proxy_v2_ipv6_addrs(
+checkfree fn parse_proxy_v2_ipv6_addrs(
     payload: const u8[:],
     out:     dataplane::ProxyV2Header&,
 ) -> i64, bool {

@@ -90,7 +90,7 @@ fn parse_http1_request_head(
 // Example:
 //   raw = "GET /app HTTP/1.1\r\nHost: example.com\r\nCookie: <16 KiB>\r\n\r\n", max_header_bytes = 32768
 //   returns: 1, out_head populated, large headers spilled to `out_arena`
-fn parse_http1_request_head_spill(
+checkfree fn parse_http1_request_head_spill(
     raw:                  const u8[:],
     max_header_bytes:     i64,
     client_ip:            const u8[:],
